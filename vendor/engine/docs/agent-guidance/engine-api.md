@@ -204,7 +204,10 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   `AccountProgress`, `ProgressSnapshot`, `SyncScope`, `SyncWindow`, `MailboxWindows`,
   `CalendarDate`, and `MessageMetadata` and `RawMime` for a draft's save and a message's
   source) are re-exported so a host depends on `engine-api` alone. The concrete provider still
-  comes from the adapter crate.
+  comes from the adapter crate. So are the capabilities a host reaches through `Provider` and
+  drives itself: an account's mail rules and reply (`MailRules`, `Vacation`, the
+  `engine_core::rules` and `engine_core::vacation` models, `plan_rules`, `RuleSetVersion`,
+  `RawRules`, and `ProviderError`, which each of their calls fails with).
 - **Display-side timezone resolution.** `resolve_instant` / `resolve_instant_in` /
   `is_supported_zone` (with `ExpandError`) are re-exported from `engine-recurrence`
   so a host can resolve a stored event's start to its absolute UTC instant for
@@ -351,7 +354,9 @@ Step 6 lands in small, tested slices. Order and status:
    once the denominator is known, `folder_sync_finished` per folder, and
    `account_sync_finished` — which is what a host renders "syncing, 5 of 10" from. All
    three default to nothing, so an observer that only splices rows implements
-   `committed` alone. A closure is a `SyncObserver` via the blanket impl, and
+   `committed` alone. `sync_calendar` takes an observer too, for one word:
+   `calendar_list_synced(calendars)`, once the list is stored and before any events are
+   fetched, which is when a host can draw a new account's calendars. A closure is a `SyncObserver` via the blanket impl, and
    `IgnoreCommits` is the no-op sink.
 
    Each `FolderSync` also carries a `SyncTiming` — how long that folder spent **fetching**
