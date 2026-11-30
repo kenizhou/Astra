@@ -41,6 +41,10 @@ mod expansion;
 mod folder_scopes;
 #[path = "sync/interrupted.rs"]
 mod interrupted;
+#[path = "sync/mailbox_counts.rs"]
+mod mailbox_counts;
+#[path = "sync/mailbox_window.rs"]
+mod mailbox_window;
 #[path = "sync/mailbox_windows.rs"]
 mod mailbox_windows;
 #[path = "sync/reach.rs"]

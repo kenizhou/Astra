@@ -88,11 +88,23 @@ stays the canonical normalized record and is off the list path entirely: opening
 message reads it, showing a message in a list does not.
 
 `StoreRead::list_mail(accounts, selector, limit)` is that read, and the only one a
-mailbox list is built from. Three selectors, one projection:
+mailbox list is built from. Five selectors, one projection:
 
 - `Newest` — one ordered statement over every account named. **A unified inbox is a
   predicate, not a loop with a merge above it**: the ordering across accounts is the
   backend's, so two accounts cannot be interleaved differently by two callers.
+- `FiledIn(&[(AccountId, MailboxId)])` — the newest rows filed in any named mailbox, each matched
+  within **its own account** (a mailbox id is the account's own), a message in several of them
+  once, ordered exactly like `Newest` (ties on account, scope, key): **a folder's list, and a
+  unified inbox**. The SQLite read walks the partial index
+  `membership_mailbox_date (value, scope_key, date_utc, provider_key) WHERE kind = 'mailbox'`
+  newest-first, key-only and covering, one seek per mailbox and account scope; the walks are
+  merged, de-duplicated on `(account, scope, key)` and cut at `limit`, and only then are the
+  survivors projected. No sort, and it costs the rows returned, not the folder or the account.
+  The index needs the message's date on the junction row, `membership.date_utc` (v24), a copy of
+  `message.date_utc` that **triggers** keep (a membership insert, a message insert, and a change of
+  its date), so no write path has to remember it. `Engine::mailbox_window` is the facade.
+- `Mailbox { mailbox, since, until }` — one mailbox over a span of time.
 - `Threads(&[ThreadId])` and `Keys(&[ProviderKey])` — targeted seeks, one cached
   statement per value, against `message_account_thread` / `message_account_key`.
 
@@ -817,6 +829,20 @@ contacts) and leaves the other two with their objects, scopes and cursors, for a
 stops syncing that domain. Either way the purged domain's next sync is a full snapshot rather
 than a delta off a cursor over rows that are gone.
 
+- **Garbage collection of unlisted accounts.** `forget_accounts_except(keep)`
+  (`Engine::forget_unlisted_accounts`) purges, with the same per-account purge, every account the
+  store holds that the host does not list, and returns the ids it purged. The accounts it chooses
+  from come from `stored_accounts` (`Engine::stored_accounts`): the distinct accounts of
+  `sync_scope` and of every `ACCOUNT_TABLES` table, so an account whose scopes are gone but whose
+  caches or queued writes remain is still found. It is for rows under an account's *earlier* id
+  (a host that changes how it derives ids) and for accounts removed while the app was not
+  running. Each account is its own transaction, so a failure leaves a prefix purged and a second
+  call finishes. The facade **refuses an empty keep-set** (`ApiError::InvalidInput`): a host
+  that lost its account list would otherwise erase the store; the store method reads an empty
+  set as "purge nothing", so a direct caller cannot erase it by the same mistake. The purge
+  clears the people index wholesale, so when it purged anything the facade rebuilds it from the
+  kept accounts' contacts (`rebuild_people_index`), as `forget_account_domain` does for
+  contacts. Not lease-gated, like `forget_account`.
 - **Scopes are placed by `SyncScope::domain()`**, one exhaustive match over every variant,
   containers and discovery scopes included, and JMAP's `Thread` and `EmailSubmission` (which
   `object_kind` leaves out) as mail. It answers `None` only for a JMAP data type the build does
@@ -1339,10 +1365,15 @@ trait is **encryption-agnostic** — at-rest encryption is a `store-sqlite`
 construction detail (plain SQLite over OS file encryption by default, SQLCipher
 opt-in), so the same contract holds either way. A small `StoreRead` companion
 (lease-free object/key inspection, plus `account_scopes` to enumerate an account's
-claimed scopes, `scope_objects` to batch-read a scope's objects, and `list_mail` to read
-a mailbox list — a window, a conversation, named messages, or one mailbox over a span of time —
+claimed scopes, `scope_objects` to batch-read a scope's objects, `object_payloads` to read the
+named ones of a scope in one statement per 500 keys (what `Engine::messages_by_keys` asks of each
+mail scope, so resolving a set of keys is a query per scope, not one per key and scope), and `list_mail` to read
+a mailbox list — a window, a conversation, named messages, one mailbox over a span of time, or the newest mail filed in chosen mailboxes —
 without reading the mail around it, beside `oldest_in_mailbox`, how far back the store holds a
-mailbox) backs the contract suite and the read path.
+mailbox, and `mailbox_counts`, each mailbox's total and unread count: one grouped read of the
+`message` rows joined to their mailbox memberships, grouped by the `flags` bits so the unread rule
+stays `MailFlags::is_unread`; a message in two mailboxes counts in both and an empty mailbox has
+no entry) backs the contract suite and the read path.
 
 Supporting types (abbreviated):
 

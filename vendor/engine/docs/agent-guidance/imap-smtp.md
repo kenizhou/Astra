@@ -413,16 +413,17 @@ is authoritative for the `provider-caldav` calendar client.
   attributes. `list_command` builds the clause, and asks for `SPECIAL-USE` only where the
   capability was advertised: an unadvertised return option is a `BAD`, which costs the
   whole folder list rather than only its roles.
-- **Unread counts** (`Mailbox::unread_count`, `listing.rs`/`unseen.rs`). `LIST` carries none,
-  so the folder-list sync asks for `UNSEEN` too: one round trip via
-  `LIST "" "*" RETURN (SPECIAL-USE STATUS (UNSEEN))` where the server advertised
-  **LIST-STATUS** (RFC 5819), else one `STATUS <mailbox> (UNSEEN)` per selectable mailbox — capped at
+- **Unread and total counts** (`Mailbox::unread_count`, `Mailbox::total_count`,
+  `listing.rs`/`unseen.rs`). `LIST` carries none, so the folder-list sync asks for `MESSAGES`
+  and `UNSEEN` in the same `STATUS` — the total costs no round trip of its own: one round trip via
+  `LIST "" "*" RETURN (SPECIAL-USE STATUS (MESSAGES UNSEEN))` where the server advertised
+  **LIST-STATUS** (RFC 5819), else one `STATUS <mailbox> (MESSAGES UNSEEN)` per selectable mailbox — capped at
   `MAX_STATUS_PROBES`, so a pathological account cannot turn a folder list into a
   minutes-long stall. `\Noselect` containers are never probed (`STATUS` on one is an
   error, not a zero); a mailbox the server refuses (`NO`/`BAD`) is left uncounted
   rather than failing the whole list; a transport error still propagates, because
   every later probe would go down a dead connection. A mailbox with no answer keeps
-  `unread_count: None` — **absent is not zero**, and a host must not render it as one.
+  `unread_count: None` and `total_count: None` — **absent is not zero**, and a host must not render it as one.
   Note `UNSEEN` in a `STATUS` response is a *count*, while the same word in a `SELECT`
   response code is the first unseen message's sequence number; only the former is read.
   Both parsers read **untagged lines only** (`Response::untagged`, never `into_all_lines`,
@@ -973,7 +974,8 @@ connection budget (`docs/design/filters-and-out-of-office.md`, decision 7, and "
   (authentication, no replacement).
 - **Rules and reply.** `managesieve::state` picks the script (as JMAP does) and hashes the list and
   the script into the version; `rules` and `vacation` implement the traits over
-  `engine_sieve::dialect`, the reply as Roundcube's reply rule (`dialect::reply`). The guard is
+  `engine_sieve::dialect`, the reply as Roundcube's reply rule (`dialect::reply`), an HTML reply
+  as `vacation :mime` with a `multipart/alternative` of a text and an HTML part. The guard is
   `Absent`; a stale base is refused in the write's own session. The receipt says whether the
   rules written run (`RulesReceipt::activation`): a write never switches the script on or off.
   **No rule files by id here**: `fileinto :mailboxid` names an RFC 8474 `MAILBOXID`, and this
@@ -995,8 +997,9 @@ connection budget (`docs/design/filters-and-out-of-office.md`, decision 7, and "
   running reply here either: the write refuses where the server's reply script runs and it lists
   no `include`, as an edit does, and the reply's own write refuses to switch stored rules on.
 - **Proven live** on both harness servers (`managesieve/live_tests.rs`,
-  `live_provider_tests.rs`, and `live_import_tests.rs` for the import, which CI's Dovecot job runs
-  with `--features import`); offline over the captured responses in
+  `live_provider_tests.rs`, `live_reply_html_tests.rs` for an HTML reply, which on Stalwart is
+  delivered and answered with both parts, and `live_import_tests.rs` for the import, which CI's
+  Dovecot job runs with `--features import`); offline over the captured responses in
   `tests/fixtures/managesieve/`. Stalwart's `HAVESPACE` says yes to any size (STALWART-10), so
   nothing asks it before storing.
 

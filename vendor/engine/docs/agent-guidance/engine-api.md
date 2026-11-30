@@ -18,8 +18,11 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   ([`SystemClock`]), and exposes high-level operations over it.
 - Hosts call `Engine::open` / `open_in_memory`, then `sync_mail` / `sync_calendar`; build a mailbox
   list with `mail_window` (the projected rows a list renders, across any set of accounts
-  in one ordered answer), complete its conversations with `mail_on_threads` and resolve
-  a named message with `mail_by_keys`; read one mailbox's messages between two instants with
+  in one ordered answer) for an account-wide window, or `mailbox_window` (the newest rows filed in
+  chosen `(account, mailbox)` pairs, each matched within its own account) for **a folder's list or
+  a unified inbox**: filtering `mail_window` to a folder shows nothing for a quiet folder whose
+  mail is older than the account's newest `limit` rows. Complete its conversations with
+  `mail_on_threads` and resolve a named message with `mail_by_keys`; read one mailbox's messages between two instants with
   `mail_in_mailbox_between` (newest first, capped, with the oldest date the store holds for that
   mailbox beside them, so a host can tell "nothing older exists here" from "nothing older was
   synced"); read `mailboxes` / `messages` /
@@ -68,6 +71,18 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   as a host-facing destination — unbound, it offers no destination at all.
   `Person::display_name` is an `Option`: a person with no name and no address
   has none, and the host — not the engine — chooses what to call them.
+- `message_previews(account, keys, max_chars)` reads short text previews from the body text
+  already cached in the store: no provider, no network; a key with no cached body is absent from
+  the map. It is not a second source of the list snippet: a row's `preview` stays the provider's
+  or the one derived (200 chars) when the body was first cached, and both come from
+  `engine_mime::preview_from_body_capped`.
+- `mailbox_counts(account)` gives each mailbox's total and unread message count from the index
+  alone, for a folder list's badges (an empty mailbox has no entry; counts are of the mail this
+  device holds, not the server's totals; the server's own counts are `Mailbox::total_count` and
+  `Mailbox::unread_count` on the mailbox itself, `None` where the provider reports none).
+- `forget_account(account)` removes one account's stored data; `forget_unlisted_accounts(keep)`
+  garbage-collects every stored account the host does not list (`stored_accounts()` names what
+  the store holds) and refuses an empty keep-set; see `store-and-sync.md`, "Forgetting an account".
 - **A calendar grid reads `occurrences_in`, not `events`.** `events` returns the
   projected envelope — a recurring series is one object, at its series start — so a host
   that lays *that* out shows a weekly meeting in exactly one week. `occurrences_in(account,

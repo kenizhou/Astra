@@ -1,7 +1,10 @@
 //! The [`StoreRead`](crate::StoreRead) query path for `MemStore`: scope and
 //! object reads, the mail list, op state, and index-row counts.
 
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use async_trait::async_trait;
 use engine_core::{
@@ -21,7 +24,7 @@ use crate::{
     error::Result,
     lease::Clock,
     outbox::{PendingOpRow, PendingOpState},
-    read::{IndexRowCounts, MailListRow, MailSelector, SchemaStatus, StoreRead},
+    read::{IndexRowCounts, MailListRow, MailSelector, MailboxCounts, SchemaStatus, StoreRead},
     settle::stays_listed,
 };
 
@@ -100,6 +103,22 @@ impl<C: Clock> StoreRead for MemStore<C> {
             .and_then(|c| c.objects.get(key).cloned()))
     }
 
+    async fn object_payloads(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<Vec<(ProviderKey, Value)>> {
+        let inner = self.lock();
+        let Some(cell) = inner.scopes.get(scope) else {
+            return Ok(Vec::new());
+        };
+        let wanted: BTreeSet<&ProviderKey> = keys.iter().collect();
+        Ok(wanted
+            .into_iter()
+            .filter_map(|key| Some((key.clone(), cell.objects.get(key)?.clone())))
+            .collect())
+    }
+
     async fn scope_objects(&self, scope: &SyncScope) -> Result<Vec<(ProviderKey, Value)>> {
         let inner = self.lock();
         let mut objects: Vec<(ProviderKey, Value)> = inner
@@ -127,7 +146,7 @@ impl<C: Clock> StoreRead for MemStore<C> {
         // The reference store has no index to seek into, so it scans every scope of every named
         // account and orders in memory. What it pins is the *answer*; a backend that stores an
         // ordered index on the date column reads only the rows it returns.
-        let mut rows: Vec<MailListRow> = Vec::new();
+        let mut rows: Vec<(&SyncScope, MailListRow)> = Vec::new();
         for (scope, cell) in &inner.scopes {
             if !wanted.contains(scope.account()) {
                 continue;
@@ -135,24 +154,32 @@ impl<C: Clock> StoreRead for MemStore<C> {
             // Mail rows are cleared on tombstone (`remove_derived`), so the stored ones are
             // exactly the scope's live mail objects — no separate liveness join needed.
             for (key, mail) in &cell.messages {
-                if !selects(select, cell, key, mail) {
+                if !selects(select, scope.account(), cell, key, mail) {
                     continue;
                 }
-                rows.push(MailListRow {
-                    account: scope.account().clone(),
-                    mailboxes: mailboxes_of(cell, key),
-                    keywords: keywords_of(cell, key),
-                    mail: mail.clone(),
-                });
+                rows.push((
+                    scope,
+                    MailListRow {
+                        account: scope.account().clone(),
+                        mailboxes: mailboxes_of(cell, key),
+                        keywords: keywords_of(cell, key),
+                        mail: mail.clone(),
+                    },
+                ));
             }
         }
-        // Newest first, undated last, ties broken on the row's own identity so the sequence — and
-        // so the window `limit` cuts — is the same on every read of an unchanged store.
-        rows.sort_by(|a, b| {
-            Reverse(a.mail.date_utc)
-                .cmp(&Reverse(b.mail.date_utc))
-                .then_with(|| (&a.account, &a.mail.key).cmp(&(&b.account, &b.mail.key)))
+        // Newest first, undated last, ties broken on the row's own identity, descending like the
+        // SQLite store's `ORDER` (`date_utc, account, scope_key, provider_key`), so the sequence —
+        // and so the window `limit` cuts — is the same on every read of an unchanged store.
+        rows.sort_by(|(sa, a), (sb, b)| {
+            Reverse((a.mail.date_utc, &a.account, sa, &a.mail.key)).cmp(&Reverse((
+                b.mail.date_utc,
+                &b.account,
+                sb,
+                &b.mail.key,
+            )))
         });
+        let mut rows: Vec<MailListRow> = rows.into_iter().map(|(_, row)| row).collect();
         rows.truncate(limit);
         Ok(rows)
     }
@@ -174,6 +201,28 @@ impl<C: Clock> StoreRead for MemStore<C> {
                     .filter_map(|(_, mail)| mail.date_utc)
             })
             .min())
+    }
+
+    async fn mailbox_counts(
+        &self,
+        account: &AccountId,
+    ) -> Result<BTreeMap<MailboxId, MailboxCounts>> {
+        let inner = self.lock();
+        let mut counts: BTreeMap<MailboxId, MailboxCounts> = BTreeMap::new();
+        for (_, cell) in inner
+            .scopes
+            .iter()
+            .filter(|(scope, _)| scope.account() == account)
+        {
+            for (key, mail) in &cell.messages {
+                for mailbox in mailboxes_of(cell, key) {
+                    let entry = counts.entry(mailbox).or_default();
+                    entry.total += 1;
+                    entry.unread += usize::from(mail.flags.is_unread());
+                }
+            }
+        }
+        Ok(counts)
     }
 
     async fn scope_occurrences(
@@ -267,7 +316,13 @@ impl<C: Clock> StoreRead for MemStore<C> {
 
 /// Whether one stored row is named by `select`. An empty `Threads`/`Keys` slice names nothing,
 /// which is what makes "complete these conversations" with no conversations a no-op.
-fn selects(select: MailSelector<'_>, cell: &ScopeCell, key: &ProviderKey, mail: &MailRow) -> bool {
+fn selects(
+    select: MailSelector<'_>,
+    account: &AccountId,
+    cell: &ScopeCell,
+    key: &ProviderKey,
+    mail: &MailRow,
+) -> bool {
     match select {
         MailSelector::Newest => true,
         MailSelector::Threads(threads) => mail
@@ -284,6 +339,9 @@ fn selects(select: MailSelector<'_>, cell: &ScopeCell, key: &ProviderKey, mail: 
                 .is_some_and(|date| since <= date && date < until)
                 && mailboxes_of(cell, key).contains(mailbox)
         }
+        MailSelector::FiledIn(pairs) => mailboxes_of(cell, key)
+            .iter()
+            .any(|mailbox| pairs.iter().any(|(a, m)| a == account && m == mailbox)),
     }
 }
 
