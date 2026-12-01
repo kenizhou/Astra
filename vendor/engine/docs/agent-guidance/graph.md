@@ -645,8 +645,8 @@ answers `200` (and does carry `userPurpose`) while `/users/{shared}/mailboxSetti
 `403 ErrorAccessDenied` even with Full Access — re-observed 2026-09-22, and reported upstream
 with the identical symptom in
 [OfficeDev/office-js#6057](https://github.com/OfficeDev/office-js/issues/6057). So the engine
-has no mailbox *kind* and cannot have one on this credential model; that would need an
-application permission, a different credential model and a separate decision.
+has no mailbox *kind* on this credential model. The application credential has one
+(`GraphClient::list_directory_mailboxes`, below).
 
 An **application** token is another matter (observed 2026-11-24, client credentials with the one
 application permission `MailboxSettings.Read`): `/users/{address}/mailboxSettings` answers `200`
@@ -657,6 +657,32 @@ Graph grants Full Access all-or-nothing per mailbox and reports no folder rights
 folder is `MailboxAccess::owner()` (`modeling.md`). Folder-level Outlook delegation (one
 shared Inbox rather than the whole mailbox) is not reported by Graph at all — a documented
 limitation, not a silent one.
+
+### Listing a tenant's mailboxes (`GraphClient::list_directory_mailboxes`)
+
+Under an **application** token with `User.Read.All` and `MailboxSettings.Read`, the client pages
+`GET /users?$select=id,mail,displayName&$top=999` (`GraphClient::all_values`, the one reader of a
+`value` and `@odata.nextLink` collection, which refuses a `nextLink` seen twice) and asks
+`GET /users/{id}/mailboxSettings/userPurpose` for each user with a `mail` address. The transport's
+gate for the account (four requests) bounds the lookups in flight; the first failure ends the
+listing, so no lookup starts after it. The kind is `MailboxKind` (`#[non_exhaustive]`): `user`,
+`linked`, `shared`, `room`, `equipment`, `others`, `Unknown` for a value we do not name,
+`NoMailbox` for any `404` on the lookup (a guest answered `404 MailboxNotEnabledForRESTAPI`,
+observed 2026-11-30), and `NoAccess` for a `403 ErrorAccessDenied` (an application scoped to a group
+by an access policy or RBAC for Applications is refused the rest; not observed, the test uses a
+captured `ErrorAccessDenied` body). The same code answers a grant without `MailboxSettings.Read`,
+so a listing in which no lookup succeeded and at least one was denied fails as `Authentication`
+(guests answer `404` whatever the grant is, so they do not count as a success). Giving up earlier would
+fail a tenant that scopes the application to a pilot group whose members come late in the
+directory; the cost of the setup mistake, one fast `403` per user, is accepted (the deploy guide
+prevents it, #446 cuts it). Any other failure ends the listing with its class; a `403` elsewhere, and on
+`/users`, is `Authentication`. A bare `401` is an error here, unlike `contact.rs`, where it
+means "no directory for this account". Entries without `mail` are left out. `DirectoryMailbox`
+redacts its name and address in `Debug`. A `ProviderError`'s detail can carry Graph's body text:
+a host shows its class only. It costs one request per user: a large tenant waits for the whole
+list. Fixtures: `tests/fixtures/directory/`; live: `tests/live_directory.rs`. `room`, `equipment`
+and `linked` were not on the test tenant, so their offline tests use bodies written to the
+documented shape.
 
 ## Mail rules and the out-of-office reply
 
@@ -926,6 +952,17 @@ Layers: `cal_fetch` (calendar list + `calendarView/delta` paging), `cal_normaliz
   the IANA name), which the adapter stores. Windows zone names (a read without the header)
   still map through the CLDR `windowsZones` table (`windows_zones`, CLDR 49); an unknown
   or `tzone://Microsoft/Custom` zone is preserved as a custom zone, never guessed.
+- **A timed event is stored in the zone it was authored in.** Every endpoint comes back in
+  the display zone, whatever zone the event was written in, so `event_from_json` (and an
+  exception, which shares `cal_zone::parse_span`) moves a timed event to the same instants in its
+  `originalStartTimeZone` when the bundled tzdb places that zone (Graph's own UTC name, a
+  Windows name through `resolve_zone_name`, an IANA name). The end follows the start into that
+  zone, so the duration is measured on one zone's wall clock; `originalEndTimeZone` is not
+  used. Nothing is requested for it. The endpoints stay as read for a zone the tzdb cannot place
+  (a legacy `tzone://Microsoft/Custom`, an unknown name), for one with the same offsets as the
+  zone read in (a Windows name is one IANA zone of its territory: `W. Europe Standard Time` is
+  `Europe/Berlin`, and an Amsterdam host keeps `Europe/Amsterdam`), and for an all-day event.
+  A series master is re-read in its own zone (below), so it already agrees.
 - **Bodies as text via `Prefer: outlook.body-content-type="text"`.** The delta carries it
   beside the zone. Exchange then renders each body itself: whole, line by line, each link's
   target kept as `label<url>`. Without it an HTML body (every body Outlook writes) reaches the
@@ -935,7 +972,50 @@ Layers: `cal_fetch` (calendar list + `calendarView/delta` paging), `cal_normaliz
   the block keeps the meeting (measured on a work tenant, both the rich block a meeting made
   with an HTML body gets and the line-by-line one a text body gets;
   `tests/live_calendar_conference.rs`). The write stays `contentType: text`, so an edit
-  flattens the formatting of the notes it replaces.
+  flattens the formatting of the notes it replaces. Written out as iCalendar
+  (`calendar-semantics.md`, "Writing an event as iCalendar") that text is the `DESCRIPTION`,
+  a plain `TEXT` value; Graph's HTML is not read, so its formatting is not carried.
+- **A reminder is an alert, importance a priority.** `isReminderOn` with
+  `reminderMinutesBeforeStart` is one display alert that many minutes (absolute, not calendar
+  days) before the start, after it when negative, and to the second when fractional;
+  `importance` `high` is priority 1, `low` 9, and `normal` none (0).
+- **An exception is read whole.** An `exception` entry states the whole occurrence, so its
+  override carries what the occurrence is beyond its time, title, notes and room: its
+  attendees with each one's answer for it, `showAs`, `sensitivity`, `importance`,
+  `categories` and reminder (`OverrideBuilder`, `calendar-semantics.md`). An invitee who
+  declined one occurrence of a series they accepted reads that way.
+- **A window spans at most a hundred years.** `calendarView/delta` opens a cursor over a window
+  whose end is at most 100 calendar years after its start: `2000-03-01T12:00:00Z` to
+  `2100-03-01T12:00:00Z` opens, one second more answers `500 ErrorInternalServerError`, on a work
+  tenant and a personal account alike (measured November 2026). The limit is calendar years,
+  not days: 36,525 days from `2000-03-01` is past it. A `500` reads as a passing fault, so
+  `sync_events` refuses a wider window before sending it (`cal_fetch::MAX_WINDOW_YEARS`). A
+  host that wants a whole calendar, as a migration does, opens a hundred years round it.
+  1990 to 2040 drained a work calendar of 13,716 entries in 64 pages with no cap met. The limit
+  is on opening a cursor, so it is checked only when none is passed (a cursor's link carries the
+  window it was opened with) and when an expired one restarts the pass; from 29 February the
+  last day is 28 February a hundred years on. (Plain
+  `calendarView`, which the adapter does not use, refuses more than 1,825 days with `400
+  ErrorInvalidRequest`.)
+- **A series in a legacy custom zone is not expanded, and the sync report lists it.** Graph
+  refuses `Prefer: outlook.timezone="tzone://Microsoft/Custom"` on the master re-read with `400
+  TimeZoneNotSupportedException` (measured; `tzone://Microsoft/Utc` is accepted), which failed
+  the calendar's whole pass. Such a series' recurrence pattern (`daysOfWeek`) and its occurrence
+  ids are in that zone, and nothing here can read them there, so reading it in the display zone
+  would put occurrences and overrides on the wrong days without a sign. The master is read in
+  UTC instead (its instants are exact) and its start and end keep the custom zone's name: the
+  expander refuses a zone it cannot place (`UnsupportedZone`), the series is stored with no
+  occurrences, and the sync report carries it in `unexpandable` (the contract's item-level
+  channel, `calendar-semantics.md`) while every other event of the calendar syncs. The iCalendar
+  writer refuses it for the same reason. `tzone://Microsoft/Utc` is UTC, not custom.
+- **Which calendars are the account's own.** Provenance (`calendar-semantics.md`, "Calendar
+  provenance") is decided from `isSharedWithMe`, `owner` and `canEdit`. Measured on a work tenant and a personal account:
+  `/me/calendars` lists the user's own calendars with `owner` set to the user's own address and
+  `canEdit: true`, and an internet calendar subscription (an `.ics` feed added in Outlook) with
+  `owner: null`, `canEdit: false`, `isRemovable: true`. Neither account listed a Birthdays or
+  holiday calendar. The calendar group (`groupClassId`) is where the user filed it, not what it
+  is. The adapter keeps the owner's address as Graph gives it, so a host tells a calendar
+  shared in by someone else by an owner that is not the account's address.
 - **Recurrence mapping.** `patternedRecurrence` `pattern`+`range` → one `RecurrenceRule`:
   `daily`/`weekly`/`absoluteMonthly`(BYMONTHDAY)/`relativeMonthly`(BYDAY+`index`)/
   `absoluteYearly`/`relativeYearly` → `FREQ`+`BY*`; `range` `noEnd`/`numbered`/`endDate`
@@ -1003,19 +1083,17 @@ Layers: `cal_fetch` (calendar list + `calendarView/delta` paging), `cal_normaliz
 
 ### Calendar limitations (documented, not bugs)
 
-- **One display zone per provider — except a series master.** All events are read in the
-  provider's `display_zone` (Outlook's own behavior), so a *non-recurring* event authored in
-  another zone is correct to the instant but carries the display zone's name. A
-  `seriesMaster` is re-read in its own `originalStartTimeZone` (above), so a recurring event
-  expands in the zone it was written in and its DST transitions are its own.
 - **Windowed coverage.** Sync covers the window the cursor was opened over; events outside
   it are not synced until a host reaches them (`Engine::reach_calendar`, which reopens the
   cursor over the union and records it). The window does not roll forward by itself: a host
   whose horizon moves on reaches the new range, or the cursor keeps the window it opened
   with.
-- **No alerts / `SEQUENCE`.** Graph reminders → engine `Alert`s, and iTIP `SEQUENCE`, are
-  not yet mapped (the reminder rides the preserved raw). `create_event` rejects a
+- **No `SEQUENCE`, and a write sets no reminder.** Graph exposes no iTIP `SEQUENCE`, so it
+  reads as 0. The reminder is read (above), not yet written. `create_event` rejects a
   floating-time start (Graph has no floating events).
+- **What iCalendar has no peer for stays in the raw event.** `showAs` `tentative`, `oof` and
+  `workingElsewhere` read as busy (JSCalendar and iCalendar know free and busy alone);
+  `hideAttendees`, `allowNewTimeProposals` and `responseRequested` are not projected.
 
 ## Testing
 
@@ -1063,7 +1141,9 @@ providers. Personal root/folder contacts use per-collection delta links and are
 writable; contact folders are discovered recursively. Organizational contacts
 and directory users use global Graph endpoints and degrade to source-level
 `Unavailable` on missing optional permission, so personal contacts still sync.
-Every normalized card preserves raw JSON and `changeKey`.
+Every normalized card preserves raw JSON and `changeKey`. Personal contacts are read with every
+property of v1.0's `contact`; what each becomes, and the vCard a migration writes from it, is in
+`contacts.md` → "vCard".
 
 **The tenant sources do not answer `403` on a personal account.** A personal MSA
 refuses them by *shape*, not by permission: `/contacts/delta` answers

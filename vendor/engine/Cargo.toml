@@ -95,7 +95,7 @@ async-stream = "0.3.6"
 tokio = { version = "1.52.3", features = ["macros", "rt", "rt-multi-thread"] }
 # SQLite backend: `bundled` compiles a pinned SQLite amalgamation (FTS5 enabled),
 # so the build needs no system libsqlite3 and every platform agrees on one engine.
-rusqlite = { version = "0.40.1", features = ["bundled", "functions"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 tempfile = "3.27.0"
 # Recurrence expansion resolves wall-clock times through IANA zones. We force the
 # bundled, version-pinned tzdb and disable jiff's defaults so it never reads the
@@ -206,6 +206,9 @@ engine-html = { path = "crates/engine-html" }
 # The iCalendar layer is transport-neutral: iMIP carries it over *mail* on every
 # account type, so it cannot live inside the CalDAV adapter (see the crate docs).
 engine-ical = { path = "crates/engine-ical" }
+# The vCard layer, transport-neutral for the same reason: a host exports and imports `.vcf`
+# files with no CardDAV in the picture.
+engine-vcard = { path = "crates/engine-vcard" }
 engine-store = { path = "crates/engine-store" }
 engine-search = { path = "crates/engine-search" }
 engine-recurrence = { path = "crates/engine-recurrence" }

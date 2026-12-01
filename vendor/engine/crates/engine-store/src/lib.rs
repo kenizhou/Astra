@@ -134,4 +134,33 @@ pub use store::Store;
 ///   none. A stored card keeps the provider id posing as a UID (it loads as a valid one), and both
 ///   sources are read by token or delta, so an unchanged card would keep it indefinitely; the
 ///   re-snapshot re-reads every card without it.
-pub const NORMALIZER_VERSION: u32 = 18;
+/// - `19`: a calendar's [`is_visible`](engine_core::calendar::Calendar::is_visible) is an
+///   `Option<bool>`: `Some` where the provider reports it (JMAP `isVisible`, Google `selected` and
+///   `hidden`), `None` where it does not (Graph, CalDAV). A stored calendar's `true` loads as
+///   `Some(true)`, so every stored Graph and CalDAV calendar would claim it was reported shown, and
+///   the JMAP calendar list is a delta that never re-reads an unchanged calendar; the re-snapshot
+///   rewrites each one.
+/// - `20`: an event carries its reminders
+///   ([`Event::alerts`](engine_core::calendar::Event::alerts)), read from iCalendar `VALARM`s and
+///   Graph's `isReminderOn`, and a Graph event its importance as a priority; an overridden
+///   occurrence carries its own parties, free/busy, privacy, priority, categories and reminders,
+///   from a `RECURRENCE-ID` component and a Graph exception alike; an iCalendar participant its
+///   `CUTYPE`; and a series read from iCalendar ends at the wall clock its UTC `UNTIL` is in the
+///   series' zone (Google's `RRULE`s too, read through the same function); an override restates its
+///   instance, so one without `VALARM`, `ATTENDEE`, `CLASS`, `PRIORITY` or `CATEGORIES` reads as
+///   having none; a Graph reminder after the start or in part minutes is read, and a Graph series
+///   in a legacy custom zone is kept in that zone (unexpandable); and a calendar carries its
+///   [`provenance`](engine_core::calendar::Calendar::provenance). A stored event or calendar lacks
+///   these until the re-snapshot re-reads it.
+/// - `21`: a Graph contact carries every field of Graph's `contact` (nickname, instant messaging,
+///   the people it names, profession, timestamps, and the Outlook fields kept as `vCardProps`), and
+///   its home page is a link in the `work` context; a CardDAV card carries every property the model
+///   has a field for (`IMPP`, `RELATED`, `LANG`, `KEY`, the calendar and directory URIs, an
+///   address's label and country code, phone features by their JSContact names, dates in the
+///   model's form), with the rest in `vCardProps`. A stored card keeps the older reading until the
+///   re-snapshot re-reads it.
+/// - `22`: a timed Graph event is stored in the zone it was authored in (`originalStartTimeZone`),
+///   as the same instants, when the bundled tzdb places that zone, rather than in the zone the sync
+///   read it in. A stored non-recurring event keeps the display zone's name until the re-snapshot
+///   re-reads it.
+pub const NORMALIZER_VERSION: u32 = 22;

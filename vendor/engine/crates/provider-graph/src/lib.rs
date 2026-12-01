@@ -43,12 +43,15 @@ mod cal_override;
 mod cal_recur;
 mod cal_recur_render;
 mod cal_write;
+mod cal_zone;
 mod calendar;
 mod categories;
 mod contact;
+mod contact_details;
 mod contact_normalize;
 mod contact_photo;
 mod contact_write;
+mod directory;
 mod drafts;
 mod drafts_attachments;
 mod drafts_patch;
@@ -61,6 +64,7 @@ mod mailbox_write;
 mod mutate;
 mod normalize;
 mod normalize_state;
+mod paging;
 mod principal;
 mod provider;
 mod report;
@@ -75,6 +79,8 @@ mod transport;
 mod vacation;
 
 #[cfg(test)]
+mod cal_export_tests;
+#[cfg(test)]
 mod contact_fixture_tests;
 #[cfg(test)]
 mod contact_tests;
@@ -87,6 +93,7 @@ mod write_outcome_tests;
 
 pub use calendar::GraphCalendarProvider;
 pub use contact::{GraphContactProvider, GraphContactSource};
+pub use directory::{DirectoryMailbox, MailboxKind};
 pub use error::GraphError;
 pub use principal::{MailboxAddress, MailboxPrincipal};
 pub use provider::GraphProvider;
