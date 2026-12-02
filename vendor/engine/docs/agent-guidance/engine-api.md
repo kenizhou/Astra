@@ -100,8 +100,9 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   its delta *changed*, so reading a window no sync ever materialized returns empty —
   permanently, no matter how often the host re-syncs. `expand_horizon` re-derives the
   stored events over a new window with no network, and is also the path for a display-zone
-  or tzdata change. Both it and `sync_calendar` report the events they could **not**
-  expand (`unexpandable`): those materialize zero occurrences and so render nowhere, and
+  or tzdata change. Call it on launch even over an unchanged window: a calendar expanded
+  under an older tzdata release is redone then, and every other one is skipped. Both it and
+  `sync_calendar` report the events they could **not** expand (`unexpandable`): those materialize zero occurrences and so render nowhere, and
   the host is expected to surface that rather than lose them silently. A calendar another
   pass holds is **waited for**, not answered `Busy`: the holder expands only what it changes,
   so nothing else would widen it, and a host has nothing better to do than ask again.
@@ -230,11 +231,13 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   `engine_core::rules` and `engine_core::vacation` models, `plan_rules`, `RuleSetVersion`,
   `RawRules`, and `ProviderError`, which each of their calls fails with).
 - **Display-side timezone resolution.** `resolve_instant` / `resolve_instant_in` /
-  `is_supported_zone` (with `ExpandError`) are re-exported from `engine-recurrence`
+  `is_supported_zone` / `available_zones` / `primary_zone` (with `ExpandError`) are
+  re-exported from `engine-recurrence`
   so a host can resolve a stored event's start to its absolute UTC instant for
   local-zone display (`resolve_instant`), get a total-order sort key for a
   mixed-kind agenda in a chosen display zone (`resolve_instant_in`), and validate a
-  picked/device zone before adopting it (`is_supported_zone`) — without depending on
+  picked/device zone before adopting it (`is_supported_zone`, then `primary_zone` so it
+  matches an `available_zones` entry) — without depending on
   `engine-recurrence` or bundling tzdata itself (`calendar-semantics.md`).
 
 ## Slice plan
