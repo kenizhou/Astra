@@ -146,16 +146,22 @@ fn a_hostile_value_cannot_inject_vcard_properties() {
     );
 }
 
+/// A card named only by its full name is written with an empty `N` in 4.0 too, as in 3.0, where
+/// it is required: Google's CardDAV refuses a card without `N` (`400`) and fills it in from `FN`
+/// (GOOGLE-4). An empty `N` adds no name the card does not have, and reads back as none.
 #[test]
-fn a_name_without_components_writes_no_n_in_4_0_and_an_empty_one_in_3_0() {
+fn a_name_without_components_writes_an_empty_n_in_both_versions() {
     let mut plain = writable_card();
     plain.name = Some(ContactName {
         full: Some("Ada".into()),
         ..ContactName::default()
     });
-    let v4 = written(&plain, VcardVersion::V4);
-    assert!(!v4.contains("\r\nN:") && !v4.contains("\r\nN;"), "{v4}");
-    assert!(written(&plain, VcardVersion::V3).contains("\r\nN:;;;;\r\n"));
+    for version in [VcardVersion::V4, VcardVersion::V3] {
+        let text = written(&plain, version);
+        assert!(text.contains("\r\nFN:Ada\r\n"), "{text}");
+        assert!(text.contains("\r\nN:;;;;\r\n"), "{version}: {text}");
+        assert_eq!(read(&text).name, plain.name, "{text}");
+    }
 
     // A card with no name still has the `FN` both versions require.
     let mut nameless = writable_card();
@@ -313,4 +319,20 @@ fn an_upper_case_data_scheme_is_an_inline_photo() {
     card.media.values_mut().next().unwrap().value.uri = "DATA:image/png;base64,iVBORw==".into();
     let text = written(&card, VcardVersion::V3);
     assert!(text.contains("LOGO;ENCODING=b;TYPE=PNG:iVBORw=="), "{text}");
+}
+
+/// A vCard 4.0 `UID` is a URI unless it says otherwise (RFC 6350 §6.7.6), and a URI's `,` and `;`
+/// are not escaped; a 3.0 `UID` is text (RFC 2426 §3.6.7), and they are. Fastmail reads a 4.0 `UID`
+/// without unescaping it, so a `UID` written `a\,b` is a different card there (FASTMAIL-1).
+#[test]
+fn a_uid_is_written_as_a_uri_in_4_and_as_text_in_3() {
+    let mut card = writable_card();
+    card.uid = Some(engine_core::ids::Uid::new("q!$&'*,;\\x").unwrap());
+    let four = written(&card, VcardVersion::V4);
+    assert!(four.contains("\r\nUID:q!$&'*,;\\\\x\r\n"), "{four}");
+    let three = written(&card, VcardVersion::V3);
+    assert!(three.contains(r"UID:q!$&'*\,\;\\x"), "{three}");
+    for text in [four, three] {
+        assert_eq!(read(&text).uid, card.uid, "{text}");
+    }
 }

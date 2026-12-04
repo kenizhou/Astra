@@ -58,10 +58,18 @@ cached; photo upload and deletion are deferred.
   mints another, so an outbox create persisted before an upgrade does not meet its earlier
   write. A host with an identity (a migration host: its pair and the source `ContactId`) sets
   `uid` itself. Stalwart stores a JMAP Card sent without a `uid` as it is (STALWART-11). A
-  retry after a lost answer is refused on JMAP as `invalidProperties` (RFC 9610 §3) where
-  CardDAV answers `Conflict`; aligning them (as `mailbox_write.rs` reclassifies by the
-  property named) is a follow-up. **An import does not mint**: a card without a `UID` is stored
-  as sent, against RFC 6352 §5.1 (Stalwart keeps it so; Nextcloud gives it one of its own).
+  retry after a lost answer is refused on JMAP as `invalidProperties` naming only `uid`
+  (RFC 9610 §3). A malformed `uid` draws the same answer, so the adapter looks the `uid` up
+  (`ContactCard/query`, filtered by `uid`, in the create's account) and answers `Conflict`, as
+  CardDAV does, only where a copy is found (`JmapError::UidHeld`); with none it stays
+  `Permanent`, and so does a refusal naming more than `uid`. A JMAP event create meets the same
+  refusal on Stalwart and is answered the same way, the lookup (`CalendarEvent/query`)
+  filtered by `uid` and `inCalendar`, which is Stalwart's name for the filter
+  (`inCalendars` is `unsupportedFilter`). A lookup that itself fails (a throttle, a refused
+  credential, a lost connection) is that failure, with its own class, not a `Permanent`
+  refusal. Live: `provider-jmap/tests/live_duplicate_uid.rs`; Stalwart accepts a 100 000 byte
+  `uid`, so the none-found branch is pinned offline. **An import does not mint**: a card
+  without a `UID` is stored as sent, against RFC 6352 §5.1 (Stalwart keeps it so; Nextcloud gives it one of its own).
 
 ## Normalized card and raw preservation
 
@@ -177,6 +185,9 @@ mail/calendar/identity scopes.
 ### JMAP Contacts
 
 - Advertise and use `urn:ietf:params:jmap:contacts`.
+- A shared account's address books are reached by binding the account
+  (`JmapConfig::with_shared_account`); the listing asks `AddressBook/get` before reporting
+  contacts (`jmap.md`, "Shared stores"). A book's `myRights` decides whether it takes writes.
 - Sync `AddressBook/get|changes` before `ContactCard/query|get|changes`, paging the cards
   within `maxObjectsInGet` (`jmap.md`).
 - Preserve the server-assigned card `id`, its `uid`, non-empty multi-address-book
@@ -203,6 +214,10 @@ mail/calendar/identity scopes.
 
 - `CardDavProvider` shares DAV HTTP/TLS primitives with CalDAV but has separate
   discovery, normalization, and write code.
+- Another principal's address books (a group's, a colleague's) are a shared store
+  (`providers.md`, `caldav.md` "Shared stores"): listed from the user's principal, bound with
+  `CardDavConfig::with_shared_account`. A bound provider writes where the store's book grants
+  it and offers no destination in a read-only one.
 - Discover address-book homes, ask the home whether it advertises the
   `addressbook` class, and only then list collections: a home without it offers
   no contacts. Prefer RFC 6578 `sync-collection`; a server without it is read through
@@ -236,7 +251,7 @@ mail/calendar/identity scopes.
   looked up with `addressbook-query` (`match-type="equals"`), and a `403`/`409`
   `no-uid-conflict` names the holder, so a card the book holds is already there; a card without
   a `UID` is named by its bytes' hash. All three harness servers keep all 26 properties of a
-  rich 4.0 card, so there is no per-field `kept` yet. Names follow `href::resource_name`, as every
+  rich 4.0 card, so there is no per-field `kept` yet. Names follow `DavHref::mint`, as every
   create's do. Live in `tests/contacts/import.rs` on Stalwart, SabreDAV and Nextcloud.
 - **A create always sends a `UID`** ("A card's `UID`"), a minted one naming the resource by the
   same hash (`carddav_ops::new_card`). Live (`tests/contacts/uid_less_create.rs`): Stalwart,

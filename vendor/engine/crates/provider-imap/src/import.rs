@@ -19,19 +19,21 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use async_trait::async_trait;
 use engine_core::{
-    ids::{AccountId, MailboxId},
+    ids::{AccountId, MailboxId, ProviderKey},
     sync::SyncState,
 };
 use engine_provider::{
     ProviderError, ProviderResult,
-    import::{ImportedMessage, MailImportLimits, MailImporter, MessageImport, not_sent},
+    import::{
+        CreationMark, ImportedMessage, MailImportLimits, MailImporter, MessageImport, not_sent,
+    },
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     ImapProvider,
     cursor::{CURSOR_VERSION, MailboxCursor},
-    error::{ImapError, opens_with_code},
+    error::ImapError,
     mail::message_key,
     store_message::{FolderKeywords, store_message},
     sync::effective_uid_next,
@@ -41,6 +43,14 @@ use crate::{
 
 #[async_trait]
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> MailImporter for ImapProvider<S> {
+    fn creation_mark(&self, key: &ProviderKey) -> Option<CreationMark> {
+        let (mailbox, validity, uid) = crate::mail::parse_message_key(key.as_str())?;
+        Some(CreationMark::new(
+            format!("v{validity}@{mailbox}"),
+            u64::from(uid),
+        ))
+    }
+
     async fn mail_import_limits(&self, _account: &AccountId) -> ProviderResult<MailImportLimits> {
         let session = self.session().await?;
         Ok(limits_of(&session))
@@ -165,12 +175,10 @@ where
                 .map(|(validity, uid)| message_key(mailbox.as_str(), validity, uid));
             Ok(Ok(ImportedMessage::created(key).with_kept(stored.kept)))
         }
-        Err(AppendFailure::NotStored(ImapError::No(detail)))
-            if opens_with_code(&detail, "TOOBIG") =>
-        {
-            Ok(Err(ProviderError::item_unavailable(
+        Err(AppendFailure::NotStored(refused)) if matches!(&refused, ImapError::No(reply) if reply.opens_with("TOOBIG")) => {
+            Ok(Err(refused.carrying(ProviderError::item_unavailable(
                 "the target refused the message as too large",
-            )))
+            ))))
         }
         Err(AppendFailure::NotStored(refused @ (ImapError::No(_) | ImapError::Bad(_)))) => {
             Ok(Err(refused.into()))
@@ -179,6 +187,7 @@ where
         Err(AppendFailure::Unanswered(lost)) => Err(ProviderError::needs_confirmation(
             "the message went out and no answer came back: it may be stored",
         )
+        .with_cause(lost.cause())
         .with_source(lost)),
     }
 }

@@ -13,18 +13,21 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use engine_http::{AuthenticatedClient, Exchange, ObservedConnection, RetryConfig, send_retrying};
+use engine_core::dav_href::HrefContext;
+use engine_http::{AuthenticatedClient, Exchange, ObservedConnection, send_retrying};
 use engine_provider::{CredentialFailure, HttpVersion, TlsVersion};
 use reqwest::Method;
 
 #[allow(deprecated)]
 use crate::credential_hosts::CredentialHosts;
 use crate::{
-    credential_scope::CredentialScope,
+    credential_scope::{CredentialScope, ScopeSnapshot},
+    dav_endpoint::Staleness,
     delete_guard::refused_before_delete,
     error::CalDavError,
     href::single_encoded,
     presentation,
+    target::Target,
     transport::{DavExecutor, DavMethod, HttpResponse, Precondition, WriteRequest},
 };
 
@@ -49,6 +52,10 @@ pub(crate) struct DavClient {
     /// settles on the collection home ([`DavExecutor::settle_on`]). Behind a lock for that
     /// one move; read once per request afterwards.
     base: std::sync::RwLock<reqwest::Url>,
+    /// What an id is read against: the origin of the home the connection settled on, fixed by
+    /// [`DavExecutor::settle_on`] and never by the configured server, so a redirect to a shard
+    /// gives the ids a direct connect gives.
+    context: std::sync::RwLock<HrefContext>,
     /// Which origins receive the credential, and when ([`CredentialScope`]).
     scope: CredentialScope,
     /// The host's older say over which hosts the credential may move to, kept beside the
@@ -63,11 +70,10 @@ pub(crate) struct DavClient {
     /// this client follows *itself* may be a different origin from the calendar home
     /// that serves every real request, so the latest observation — not the first — is
     /// the one that describes the working connection.
-    connection: ObservedConnection,
-    /// How a `429`, or Stalwart's `400` concurrency refusal, is waited out. Note that `PROPFIND`
-    /// and `REPORT` are extension methods rather than ones `http` knows are idempotent, so a
-    /// `503` on them is not retried even though their own RFCs say it would be safe.
-    retry: RetryConfig,
+    connection: Arc<ObservedConnection>,
+    /// Where this connection's discovery was kept, so a refused credential drops it from that
+    /// subject's entry alone. `None` for a client built in a test.
+    stale: Option<Staleness>,
 }
 
 impl core::fmt::Debug for DavClient {
@@ -142,7 +148,7 @@ impl DavClient {
     fn target(&self, href: &str) -> Result<reqwest::Url, CalDavError> {
         self.base()
             .join(href)
-            .map_err(|e| CalDavError::protocol(format!("bad href {href:?}: {e}")))
+            .map_err(|e| CalDavError::protocol(format!("bad href: {e}")))
     }
 
     /// A request for `method` to `url`, without the credential: [`AuthenticatedClient::send`]
@@ -184,6 +190,11 @@ impl DavClient {
         let response = self
             .exchange_at(method, &url, &dress, body.as_ref())
             .await?;
+        // Only the account's own server judging its credential says what was kept is stale: a
+        // `401` from an origin remote content named (a photo URL) says nothing of it.
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && self.scope.trusts(&url) {
+            self.mark_stale();
+        }
         if !respell
             || response.status() != reqwest::StatusCode::BAD_REQUEST
             || is_throttle(&response)
@@ -235,7 +246,7 @@ impl DavClient {
                 )
                 .await;
         }
-        let response = send_retrying(build()?, &self.retry, Exchange::Ordinary).await?;
+        let response = send_retrying(build()?, self.http.retry(), Exchange::Ordinary).await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED || !self.scope.trusts(url) {
             return Ok(response);
         }
@@ -250,15 +261,23 @@ impl DavClient {
         if presentation::unanswerable_by_any(&offered) {
             return Err(CalDavError::UnsupportedAuthentication(offered.join(", ")));
         }
-        self.http
+        // A token sent to a challenge that asked only for `Basic` (GOOGLE-5).
+        let token_for_basic = std::sync::atomic::AtomicBool::new(false);
+        let sent = self
+            .http
             .send(
                 build()?,
                 Exchange::Ordinary,
                 |builder, credential| {
                     // A kind HTTP cannot carry has no scheme, and `present` refuses it.
                     if let Some(scheme) = engine_http::credential_scheme(credential) {
+                        if scheme.eq_ignore_ascii_case("bearer")
+                            && !engine_http::asks_for(&offered, "bearer")
+                        {
+                            token_for_basic.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         // A trusted origin that asked only for the method this kind of
-                        // credential is not (Basic, for a token): say so, rather than leave a
+                        // credential is not (Bearer, for a password): say so, rather than leave a
                         // `401` that reads as the credential being refused.
                         if let Some(offered) = self.scope.unanswerable(url, &challenge, scheme) {
                             return Err(CalDavError::UnsupportedAuthentication(offered));
@@ -269,7 +288,17 @@ impl DavClient {
                 },
                 engine_http::judge_by_scheme,
             )
-            .await
+            .await?;
+        // A server that wants a password refuses the token with another challenge that does not
+        // ask for one: it asks for a method this account cannot use, which another sign-in would
+        // not mend.
+        if token_for_basic.load(std::sync::atomic::Ordering::Relaxed)
+            && sent.status() == reqwest::StatusCode::UNAUTHORIZED
+            && !engine_http::asks_for(&engine_http::offered_schemes(sent.headers()), "bearer")
+        {
+            return Err(CalDavError::UnsupportedAuthentication(offered.join(", ")));
+        }
+        Ok(sent)
     }
 }
 
@@ -315,6 +344,14 @@ impl DavExecutor for DavClient {
         Ok(())
     }
 
+    fn scope_snapshot(&self) -> Option<ScopeSnapshot> {
+        Some(self.scope.snapshot())
+    }
+
+    fn href_context(&self) -> HrefContext {
+        self.context.read().expect("context lock").clone()
+    }
+
     fn settle_on(&self, home: &str) -> String {
         let Ok(url) = reqwest::Url::parse(home) else {
             return home.to_owned();
@@ -322,6 +359,9 @@ impl DavExecutor for DavClient {
         let Ok(origin) = reqwest::Url::parse(&url.origin().ascii_serialization()) else {
             return home.to_owned();
         };
+        if let Ok(context) = HrefContext::at_home(url.as_str()) {
+            *self.context.write().expect("context lock") = context;
+        }
         *self.base.write().expect("base lock") = origin;
         match url.query() {
             Some(query) => format!("{}?{query}", url.path()),
@@ -332,14 +372,14 @@ impl DavExecutor for DavClient {
     async fn send(
         &self,
         method: DavMethod,
-        href: &str,
+        target: Target<'_>,
         depth: &str,
         body: String,
     ) -> Result<HttpResponse, CalDavError> {
         let response = self
             .exchange(
                 method,
-                href,
+                target.as_str(),
                 |request| {
                     request.header("Depth", depth).header(
                         reqwest::header::CONTENT_TYPE,
@@ -353,16 +393,28 @@ impl DavExecutor for DavClient {
         self.collect(response, false).await
     }
 
-    async fn send_options(&self, href: &str) -> Result<HttpResponse, CalDavError> {
+    async fn send_options(&self, target: Target<'_>) -> Result<HttpResponse, CalDavError> {
         let response = self
-            .exchange(DavMethod::Options, href, |request| request, None, true)
+            .exchange(
+                DavMethod::Options,
+                target.as_str(),
+                |request| request,
+                None,
+                true,
+            )
             .await?;
         self.collect(response, false).await
     }
 
-    async fn get_bytes(&self, href: &str) -> Result<Vec<u8>, CalDavError> {
+    async fn get_bytes(&self, target: Target<'_>) -> Result<Vec<u8>, CalDavError> {
         let response = self
-            .exchange(DavMethod::Get, href, |request| request, None, true)
+            .exchange(
+                DavMethod::Get,
+                target.as_str(),
+                |request| request,
+                None,
+                true,
+            )
             .await?;
         self.connection.record(&response);
         let status = response.status().as_u16();
@@ -391,7 +443,7 @@ impl DavExecutor for DavClient {
             body,
         } = request;
         if method == DavMethod::Delete
-            && let Some(refused) = refused_before_delete(self, &href, &precondition).await
+            && let Some(refused) = refused_before_delete(self, href.target(), &precondition).await
         {
             return Ok(refused);
         }
@@ -399,7 +451,7 @@ impl DavExecutor for DavClient {
         let response = self
             .exchange(
                 method,
-                &href,
+                href.as_str(),
                 |mut builder| {
                     if let Some(content_type) = content_type {
                         builder = builder.header(reqwest::header::CONTENT_TYPE, content_type);

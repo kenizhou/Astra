@@ -22,6 +22,7 @@ each over its own `GraphClient` on the same token. The mail layers:
   `{ "error": { "code", "message" } }` envelope; the `code` is captured for
   diagnostics, the HTTP status drives classification (`401`→auth, `429`→rate
   limit, `410 Gone`→`NeedsResync` for an expired delta token, `5xx`→retryable).
+  What a host reads of a refusal is `ProviderError::cause()`, never the body (`providers.md`, "What a refusal answered").
 - **`json`/`normalize`** — pure `serde_json::Value` → `Mailbox`/`Message`,
   unit-tested against captured fixtures.
 - **`transport`** — a `GraphTransport` seam over bearer HTTP. `HttpTransport`
@@ -461,8 +462,17 @@ are account-level, so any folder-bound provider makes them.
   (`InvalidState`, `CreateRoleError::NotSupported`, `providers.md`), rather than making an ordinary folder a host would take for
   its Archive. A host that mirrors a role onto Graph resolves the well-known folder instead.
 - **Names are the server's to judge.** The adapter refuses none itself, a trash's included,
-  and makes no claim about which characters Exchange holds (unmeasured); a name it refuses
-  comes back as the server's own error (`providers.md`).
+  and makes no claim about which characters Exchange holds, which Graph decides (below).
+- **A name Graph refuses is `NameRefused`** (`providers.md`) when it answers a create or a
+  rename, whose body carries only `displayName`, with `400` and the code
+  `ErrorFolderSavePropertyError`; the same code on any other request, or another status or
+  code, keeps its class. Measured 2026-12-03 by the owner on a work account, a delegated token,
+  with `tests/live_folder_name_refusal.rs` (ignored, owner-run; it prints only status and
+  code): a name of 1,006 and one of 262 characters (`PROBE-` and 1,000 or 256) both answered
+  `400 ErrorFolderSavePropertyError`; a name with a control character, with a backslash and
+  with a slash each answered `201`, so Graph takes those and the server decides what a name
+  holds. The probe's folders were deleted. The adapter reads only the code, so
+  `error/folder_save_property_error.json` holds the code alone.
 - **A duplicate create is answered with the existing folder**: on `409` or
   `ErrorFolderExists` the parent's `childFolders` is read and a folder of **exactly** that
   name is the success a retry meets. One differing only in case is a `Conflict`, as are a

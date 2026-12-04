@@ -8,10 +8,10 @@
 //! and the provider classification in `providers.md`.
 
 use engine_core::error::FailureClass;
-use engine_provider::ProviderError;
+use engine_provider::{ProviderError, ServerText};
 use serde_json::Value;
 
-use crate::{request::CallId, server_text::ServerText};
+use crate::request::CallId;
 
 /// A JMAP protocol or transport failure.
 #[derive(Debug, thiserror::Error)]
@@ -44,11 +44,14 @@ pub enum JmapError {
 
     /// A response (session or API) was not the JSON the protocol requires.
     #[error("malformed JMAP JSON: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(engine_provider::JsonFault),
 
     /// A method returned an error response (`["error", { "type": .. }, callId]`,
     /// RFC 8620 §3.6.2) instead of its result.
-    #[error("JMAP method error '{error_type}' for call '{call_id}'")]
+    #[error(
+        "JMAP method error '{}' for call '{call_id}'",
+        crate::error_cause::token_or_other(error_type)
+    )]
     Method {
         /// The call the server answered with the error.
         call_id: CallId,
@@ -73,6 +76,14 @@ pub enum JmapError {
         /// the server's own prose and may quote the values it refused.
         properties: Vec<String>,
     },
+
+    /// A create refused because the account already holds an object of the `uid` it carries,
+    /// which is what a create retried after a lost answer meets (RFC 9610 §3 allows one card
+    /// of a `uid` per account; Stalwart refuses a second event too). Only set once a lookup by
+    /// `uid` has found the copy. The same answer CardDAV and CalDAV
+    /// give as a conflict.
+    #[error("JMAP create refused for object '{0}': the account already holds that uid")]
+    UidHeld(String),
 
     /// The batched response carried no answer to a call that was sent.
     #[error("no method response for call '{0}'")]
@@ -118,7 +129,7 @@ pub enum JmapError {
 
 /// ` (<type>)` where `body` names a problem type, else nothing.
 fn problem_suffix(body: &ServerText) -> String {
-    body.problem_type()
+    crate::error_cause::problem_code(body)
         .map(|kind| format!(" ({kind})"))
         .unwrap_or_default()
 }
@@ -131,6 +142,21 @@ impl JmapError {
             body: ServerText::from(body.into()),
             retry_after: None,
         }
+    }
+
+    /// Whether the server refused the request for its size (`400`, `limit: maxSizeRequest`).
+    /// Nothing in it ran, and a smaller request may be taken: servers hold requests to less than
+    /// the `maxSizeRequest` their session states (Stalwart v1.0.2 did, STALWART-13 in
+    /// `spec-deviations.md`), or a limit may change after the session was read.
+    ///
+    /// The response's content type is not checked, only the body: the problem `type` and the
+    /// `limit` it names, as for the concurrency refusal. That is safe: a body that reads so is
+    /// that refusal, and a `400` runs nothing, so a request wrongly taken for it is only sent
+    /// again smaller.
+    #[cfg(feature = "import")]
+    pub(crate) fn refuses_request_size(&self) -> bool {
+        matches!(self, Self::Status { status: 400, body, .. }
+            if names_limit(body.as_str(), "maxSizeRequest"))
     }
 
     /// Records when the server said this would clear, from [`engine_http::Sent::stated_wait`].
@@ -165,7 +191,7 @@ impl JmapError {
     pub(crate) fn set(object_id: impl Into<String>, error_type: impl Into<String>) -> Self {
         Self::Set {
             object_id: object_id.into(),
-            error_type: error_type.into(),
+            error_type: crate::error_cause::token_or_other(&error_type.into()).to_owned(),
             properties: Vec::new(),
         }
     }
@@ -175,16 +201,23 @@ impl JmapError {
     pub(crate) fn refused(object_id: impl Into<String>, set_error: &Value) -> Self {
         Self::Set {
             object_id: object_id.into(),
-            error_type: set_error_type(set_error).to_owned(),
+            error_type: crate::error_cause::token_or_other(set_error_type(set_error)).to_owned(),
             properties: set_error
                 .get("properties")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .map(str::to_owned)
+                .map(crate::error_cause::property_or_other)
                 .collect(),
         }
+    }
+
+    /// Whether this is an `invalidProperties` that names `uid` and nothing else. On a create
+    /// that is what a held `uid` draws, and so does a `uid` the server refuses for its form.
+    pub(crate) fn names_only_uid(&self) -> bool {
+        matches!(self, Self::Set { error_type, properties, .. }
+            if error_type == "invalidProperties" && *properties == ["uid"])
     }
 
     /// What this error is as the failure of a submission: the class it always has, except
@@ -204,7 +237,7 @@ impl JmapError {
         };
         if lost {
             let detail = format!("{self}; the message may have been sent");
-            ProviderError::needs_confirmation(detail).with_source(self)
+            self.carrying(ProviderError::needs_confirmation(detail))
         } else {
             self.into()
         }
@@ -218,7 +251,7 @@ impl JmapError {
             Self::Set { .. } | Self::Method { .. } => self.into(),
             _ => {
                 let detail = format!("{self}; the message may have been sent");
-                ProviderError::needs_confirmation(detail).with_source(self)
+                self.carrying(ProviderError::needs_confirmation(detail))
             }
         }
     }
@@ -244,6 +277,7 @@ impl JmapError {
             | Self::Session(_)
             | Self::Credential(_)
             | Self::Refused(_)
+            | Self::UidHeld(_)
             | Self::Unsettled(_)
             | Self::Unconfirmed(_) => false,
         };
@@ -278,6 +312,7 @@ impl JmapError {
             Self::Method { error_type, .. } => method_class(error_type),
             Self::Credential(source) => source.class(),
             Self::Set { error_type, .. } => set_error_class(error_type),
+            Self::UidHeld(_) => FailureClass::Conflict,
             Self::Unsettled(_) => FailureClass::Retryable,
             // Never retried as it stands: the first attempt may have landed.
             Self::Unconfirmed(_) => FailureClass::InvalidState,
@@ -341,12 +376,17 @@ fn status_class(status: u16, body: &str) -> FailureClass {
 /// is a body no pass fetches again. Observed against Stalwart, which applies its
 /// `maxConcurrentRequests` to blob downloads as well as to the API endpoint.
 fn is_concurrency_limit(body: &str) -> bool {
+    names_limit(body, "maxConcurrentRequests")
+}
+
+/// Whether `body` is a problem-details document naming `limit` (RFC 8620 §3.6.1).
+fn names_limit(body: &str, limit: &str) -> bool {
     let Ok(problem) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
     };
     problem.get("type").and_then(serde_json::Value::as_str)
         == Some("urn:ietf:params:jmap:error:limit")
-        && problem.get("limit").and_then(serde_json::Value::as_str) == Some("maxConcurrentRequests")
+        && problem.get("limit").and_then(serde_json::Value::as_str) == Some(limit)
 }
 
 /// Reads JMAP's concurrency refusal out of the `400` that carries it.
@@ -400,6 +440,13 @@ impl From<engine_provider::CredentialFailure> for JmapError {
 }
 
 /// A client error outside any exchange, such as a client that could not be built.
+/// A response that is not the JSON a read needs, without what it held.
+impl From<serde_json::Error> for JmapError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err.into())
+    }
+}
+
 impl From<reqwest::Error> for JmapError {
     fn from(err: reqwest::Error) -> Self {
         Self::Transport(err.into())
@@ -414,7 +461,8 @@ impl From<JmapError> for ProviderError {
             return source;
         }
         if matches!(err, JmapError::Unconfirmed(_)) {
-            return ProviderError::needs_confirmation(err.to_string()).with_source(err);
+            let detail = err.to_string();
+            return err.carrying(ProviderError::needs_confirmation(detail));
         }
         let class = err.failure_class();
         let detail = err.to_string();
@@ -425,7 +473,7 @@ impl From<JmapError> for ProviderError {
         } else {
             ProviderError::new(class, detail)
         };
-        error.with_source(err)
+        err.carrying(error)
     }
 }
 
@@ -433,25 +481,8 @@ impl From<JmapError> for ProviderError {
 #[path = "error_tests.rs"]
 mod tests;
 
-/// The `SetError` a `/set` result reports for `target` under `map` (`notCreated`,
-/// `notUpdated` or `notDestroyed`), if any (RFC 8620 §5.3).
-pub(crate) fn set_refusal<'a>(result: &'a Value, map: &str, target: &str) -> Option<&'a Value> {
-    result.get(map).and_then(|refused| refused.get(target))
-}
+pub(crate) use crate::error_cause::{named_properties, set_error_type, set_refusal};
 
-/// A `SetError`'s `type`, or `unknown` when it carries none.
-pub(crate) fn set_error_type(set_error: &Value) -> &str {
-    set_error
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-}
-
-/// The ` (properties: a, b)` suffix a [`JmapError::Set`] message carries when it names any.
-fn named_properties(properties: &[String]) -> String {
-    if properties.is_empty() {
-        String::new()
-    } else {
-        format!(" (properties: {})", properties.join(", "))
-    }
-}
+#[cfg(test)]
+#[path = "error_cause_tests.rs"]
+mod cause_tests;

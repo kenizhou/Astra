@@ -33,7 +33,7 @@ use engine_core::{
 };
 use engine_provider::{
     Capabilities, CreateRoleError, MailboxEdit, MailboxEditReceipt, MailboxWrites, Provider,
-    ProviderError, ProviderResult,
+    ProviderError, ProviderResult, TargetRefusal,
 };
 use serde_json::{Map, Value, json};
 
@@ -136,7 +136,8 @@ async fn create(
             if about_role {
                 return Err(ProviderError::invalid_state(
                     "the server will not give a folder that role",
-                ));
+                )
+                .with_cause(crate::error_cause::set_error_cause(error)));
             }
         }
         return Err(refused(NEW, error));
@@ -419,18 +420,20 @@ fn names_property(error: &Value, property: &str) -> bool {
 /// would sit inside itself), so a conflict. An `invalidProperties` naming only `name` is a
 /// name this server will not take. Every other type keeps the class RFC 8620 gives it.
 fn refused(object: &str, error: &Value) -> ProviderError {
+    let cause = crate::error_cause::set_error_cause(error);
+    refused_as(object, error).with_cause(cause)
+}
+
+fn refused_as(object: &str, error: &Value) -> ProviderError {
     let kind = error_type(error);
     let about_name_only = error
         .get("properties")
         .and_then(Value::as_array)
-        .is_some_and(|p| {
-            p.iter().any(|v| v.as_str() == Some("name"))
-                && !p.iter().any(|v| v.as_str() == Some("parentId"))
-        });
+        .is_some_and(|p| p.len() == 1 && p[0].as_str() == Some("name"));
     match kind {
         "alreadyExists" => ProviderError::conflict(format!("{object}: a sibling has that name")),
         "invalidProperties" if about_name_only => {
-            ProviderError::invalid_state(format!("{object}: the server refused the name"))
+            ProviderError::refused_by_target(TargetRefusal::NameRefused)
         }
         "invalidProperties" => {
             ProviderError::conflict(format!("{object}: the destination is not a valid parent"))

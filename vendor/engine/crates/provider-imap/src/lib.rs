@@ -81,7 +81,9 @@ mod cursor;
 mod deadline;
 mod dial;
 mod drafts;
+mod endpoint;
 mod error;
+mod error_cause;
 mod fetch;
 mod fetch_batch;
 mod fetch_stream;
@@ -111,6 +113,7 @@ mod probe;
 mod provider;
 mod provider_stream;
 mod qresync;
+mod registry;
 mod report;
 mod resync;
 mod sasl;
@@ -164,7 +167,8 @@ pub use engine_provider::CredentialSource;
 /// [`Credential`](engine_provider::Credential), whose `Bearer` variant replaces `OAuth2`.
 #[deprecated(note = "use `engine_provider::Credential`")]
 pub type Credentials = engine_provider::Credential;
-pub use error::ImapError;
+pub use endpoint::{ImapBinding, ImapEndpoint, ImapLimits};
+pub use error::{ImapError, ServerReply};
 pub use gmail::{
     GmailFolder, GmailFolderState, GmailMail, GmailMessage, GmailQuery, GmailSources, GmailState,
 };

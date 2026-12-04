@@ -47,6 +47,7 @@ mod capability_contacts;
 mod capability_mailbox;
 mod capability_submission;
 mod capability_window;
+mod cause;
 mod collection;
 mod connect_observer;
 mod connection;
@@ -71,9 +72,11 @@ mod page;
 mod provider;
 #[cfg(feature = "http")]
 mod redirect;
+mod refusal;
 mod report;
 mod rule_listing;
 mod rule_write_ending;
+mod server_text;
 mod shared;
 mod sources;
 mod stream;
@@ -92,10 +95,11 @@ pub use calendar_write::{
     EventWriteReceipt, InvitationError, Invitee, InviteePatch, InviteeRole, MeetingDraft,
     MeetingText, NewConference, Occurrence, PatchTarget, RecurrenceEdit, ReplyDelivery,
     RsvpResponse, SchedulingIdentity, TextEdit, WritePrecondition, meeting_text,
-    refuse_native_conference,
+    refuse_native_conference, respell_pending_payload,
 };
 pub use capability::Capabilities;
 pub use capability_calendar::{OverrideSurvival, RsvpControls};
+pub use cause::{CauseCode, CauseStatus, FailureCause, ReplyStatus};
 pub use collection::{AddressBookCollections, CalendarCollections, NewAddressBook, NewCalendar};
 pub use connect_observer::{ConnectObserver, ConnectService, ConnectStep, IgnoreConnectSteps};
 pub use connection::{ConnectionInfo, HttpVersion, ObservedTlsVersion, TlsVersion};
@@ -108,7 +112,8 @@ pub use contact::{
 pub use content_uid::{ContentUid, content_uid_of};
 pub use credential::{
     Credential, CredentialFailure, CredentialProtocol, CredentialRequest, CredentialSource,
-    CredentialSubject, FixedCredential, Origin, Secret, permitted, with_credential,
+    CredentialSubject, EndpointLimits, FixedCredential, Origin, Secret, SubjectCache, permitted,
+    with_credential,
 };
 pub use deadline::Deadlines;
 pub use draft_receipt::DraftReceipt;
@@ -132,6 +137,7 @@ pub use report::{
 };
 pub use rule_listing::{RuleListing, digest_hex};
 pub use rule_write_ending::RuleWriteEnding;
+pub use server_text::{JsonFault, ServerText};
 pub use shared::{SharedAccount, SharedAccounts, StoreDomains};
 pub use sources::{SourceStream, one_at_a_time};
 pub use stream::{EmailChunk, EmailStream, PassMode, split_page};

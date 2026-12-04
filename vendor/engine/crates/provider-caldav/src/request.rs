@@ -2,7 +2,11 @@
 //!
 //! All three are small, fixed XML documents (the `sync-collection` REPORT
 //! interpolates the opaque sync-token). They request exactly the properties the
-//! normalizers read, so a server returns nothing extra to parse.
+//! normalizers read, so a server returns nothing extra to parse. A multiget names its members as
+//! the listing it fills in named them: a server that matches the `<href>`s of a multiget by exact
+//! string would answer the canonical spelling `404` for an object it has just listed, and a
+//! snapshot would tombstone it. This is the one request that is not sent in the canonical
+//! spelling, and the answers are keyed canonically all the same.
 
 /// `PROPFIND` (Depth 0) for the principal, its calendar home (RFC 6764 §6) and the addresses
 /// it schedules as (RFC 6638 §2.4.1).
@@ -30,11 +34,13 @@ pub(crate) const DELEGATION_PROPFIND: &str = concat!(
 );
 
 /// `PROPFIND` describing principals (Depth 1 on a principal collection, Depth 0 on one
-/// principal): what a store is called, where its calendars are, and whose address it is.
+/// principal): what a store is called, where its calendars and its address books are, and whose
+/// address it is.
 pub(crate) const PRINCIPAL_DESCRIPTION_PROPFIND: &str = concat!(
     r#"<?xml version="1.0" encoding="utf-8"?>"#,
-    r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">"#,
-    r#"<d:prop><d:displayname/><c:calendar-home-set/>"#,
+    r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" "#,
+    r#"xmlns:a="urn:ietf:params:xml:ns:carddav">"#,
+    r#"<d:prop><d:displayname/><c:calendar-home-set/><a:addressbook-home-set/>"#,
     r#"<c:calendar-user-address-set/></d:prop></d:propfind>"#,
 );
 
@@ -107,6 +113,19 @@ pub(crate) const CTAG_PROPFIND: &str = concat!(
 pub(crate) const MEMBER_ETAGS_PROPFIND: &str = concat!(
     r#"<?xml version="1.0" encoding="utf-8"?>"#,
     r#"<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>"#,
+);
+
+/// Lists a calendar's events with their ETags, for the CTag fallback: a `calendar-query` (RFC 4791
+/// §7.8) over every time a `DATE-TIME` can name. Yahoo's Depth 1 `PROPFIND` of a calendar lists
+/// only the events of a window around today, and its query with a time range lists them all
+/// (YAHOO-20).
+pub(crate) const CALENDAR_MEMBERS_QUERY: &str = concat!(
+    r#"<?xml version="1.0" encoding="utf-8"?>"#,
+    r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">"#,
+    r#"<d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR">"#,
+    r#"<c:comp-filter name="VEVENT">"#,
+    r#"<c:time-range start="00010101T000000Z" end="99991231T235959Z"/>"#,
+    r#"</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#,
 );
 
 /// Reads a calendar object's `schedule-tag` (RFC 6638 §3.2.10), for a delete guarded by one.

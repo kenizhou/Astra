@@ -10,17 +10,22 @@
 //!   set the name, the description and the Apple `calendar-color` (surveyed live).
 //! - **The answer is the calendar as the server holds it**, read back with the listing's own
 //!   `PROPFIND`, so a value the server rewrote or dropped shows as it is stored.
+//! - **A server may file the calendar elsewhere.** Yahoo makes it under a number of its own,
+//!   whatever the request named, and says nothing of where (YAHOO-21). So the home is listed before
+//!   the create, and where the read-back finds nothing at the requested address, the calendar made
+//!   is the one the home did not hold before (of several, the one of its name).
 
 use std::hash::{BuildHasher, Hasher};
 
 use async_trait::async_trait;
-use engine_core::{calendar::Calendar, ids::AccountId};
+use engine_core::{calendar::Calendar, dav_href::DavHref, ids::AccountId};
 use engine_provider::{CalendarCollections, NewCalendar, ProviderError, ProviderResult};
 
 use crate::{
     CalDavProvider,
     calendar::calendar_from_response,
     request::{CALENDAR_LIST_PROPFIND, mkcalendar},
+    target::Target,
     transport::{DavMethod, Precondition, WriteRequest},
 };
 
@@ -31,11 +36,19 @@ impl CalendarCollections for CalDavProvider {
         _account: &AccountId,
         new: &NewCalendar,
     ) -> ProviderResult<Calendar> {
-        let href = format!("{}{}/", self.home(), fresh_segment());
+        // What the home holds now, to tell the new calendar by if the server files it elsewhere.
+        let before = self.home_calendars().await.ok();
+        let href = DavHref::collection(
+            &format!("{}/{}/", self.home().trim_end_matches('/'), fresh_segment()),
+            &self.executor().href_context(),
+        )
+        .map_err(|_| {
+            ProviderError::invalid_state("the calendar home is not a collection's href")
+        })?;
         self.executor()
             .send_write(WriteRequest {
                 method: DavMethod::Mkcalendar,
-                href: href.clone(),
+                href: href.clone().into(),
                 content_type: Some("application/xml; charset=utf-8"),
                 precondition: Precondition::None,
                 body: mkcalendar(&new.name, new.description.as_deref(), new.color.as_deref()),
@@ -51,24 +64,75 @@ impl CalendarCollections for CalDavProvider {
                  calendar list",
             )
         };
-        let listed = self
+        let target = Target::Href(&href);
+        let answer = self
             .executor()
             .send(
                 DavMethod::Propfind,
-                &href,
+                target,
                 "0",
                 CALENDAR_LIST_PROPFIND.to_owned(),
             )
             .await
-            .and_then(crate::response::HttpResponse::into_multistatus)
             .map_err(|_| created())?;
-        listed
-            .responses
-            .iter()
-            .find(|response| response.props.is_calendar())
-            .and_then(|response| calendar_from_response(response).ok())
-            .ok_or_else(created)
+        let here = match answer.status {
+            404 => Vec::new(),
+            _ => calendars_in(
+                &answer
+                    .into_listing(&self.executor().reader(&target))
+                    .map_err(|_| created())?,
+            ),
+        };
+        if let Some(calendar) = here.into_iter().next() {
+            return Ok(calendar);
+        }
+        let before = before.ok_or_else(created)?;
+        let after = self.home_calendars().await.map_err(|_| created())?;
+        // The one calendar the home did not hold before; of several, the one of this name, in
+        // case another client made one meanwhile. A server may rewrite the name, so it only
+        // chooses among several.
+        let mut made: Vec<Calendar> = after
+            .into_iter()
+            .filter(|calendar| !before.iter().any(|held| held.id == calendar.id))
+            .collect();
+        if made.len() > 1 {
+            made.retain(|calendar| calendar.name == new.name);
+        }
+        match <[Calendar; 1]>::try_from(made) {
+            Ok([calendar]) => Ok(calendar),
+            Err(_) => Err(created()),
+        }
     }
+}
+
+impl CalDavProvider {
+    /// The calendars the home lists.
+    async fn home_calendars(&self) -> Result<Vec<Calendar>, crate::error::CalDavError> {
+        let home = DavHref::collection(self.home(), &self.executor().href_context())
+            .map_err(|_| crate::error::CalDavError::protocol("the calendar home is no href"))?;
+        let target = Target::Href(&home);
+        let listing = self
+            .executor()
+            .send(
+                DavMethod::Propfind,
+                target,
+                "1",
+                CALENDAR_LIST_PROPFIND.to_owned(),
+            )
+            .await?
+            .into_listing(&self.executor().reader(&target))?;
+        Ok(calendars_in(&listing))
+    }
+}
+
+/// The calendars a listing holds, as the calendar list reads them.
+fn calendars_in(listing: &crate::dav::MultiStatus) -> Vec<Calendar> {
+    listing
+        .responses
+        .iter()
+        .filter(|response| response.props.is_calendar())
+        .filter_map(|response| calendar_from_response(response).ok())
+        .collect()
 }
 
 /// A path segment no earlier create chose (a calendar's or an address book's): 128 bits from two

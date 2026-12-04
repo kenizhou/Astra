@@ -8,7 +8,7 @@
 //! The status mapping follows the WebDAV/CalDAV RFCs (4918 §11, 4791, 6578 §3.2).
 
 use engine_core::error::FailureClass;
-use engine_provider::ProviderError;
+use engine_provider::{ProviderError, ServerText};
 
 /// A CalDAV protocol or transport failure.
 #[derive(Debug, thiserror::Error)]
@@ -19,14 +19,15 @@ pub enum CalDavError {
     #[error("CalDAV transport error: {0}")]
     Transport(#[from] engine_http::SendError),
 
-    /// The server returned a non-success HTTP status. The body is captured for
-    /// diagnostics and for detecting the RFC 6578 `valid-sync-token` precondition.
-    #[error("CalDAV HTTP {status}: {body}")]
+    /// The server returned a non-success HTTP status. The body is kept, for detecting the
+    /// RFC 6578 `valid-sync-token` precondition and the like, but shown nowhere
+    /// ([`ServerText`]): it can echo what the request carried.
+    #[error("CalDAV HTTP {status}")]
     Status {
         /// The HTTP status code.
         status: u16,
         /// The response body (possibly a WebDAV `DAV:error` document).
-        body: String,
+        body: ServerText,
         /// When the server said to come back, from [`engine_http::Sent::stated_wait`]. Stalwart
         /// names one on a quota refusal (`Retry-After: 2688` on a full blob store); no DAV
         /// RFC requires it, so this is frequently `None` and a derived backoff decides.
@@ -53,10 +54,20 @@ pub enum CalDavError {
     #[error("the server listed only part of the collection: {0}")]
     Incomplete(String),
 
+    /// A create (`PUT` with `If-None-Match: *`) answered with a `2xx` other than `201`, after which
+    /// nothing is at the address: the server stored no object of its own. Yahoo's CardDAV folds a
+    /// card into another of the same name so (YAHOO-19). Permanent: sent again, it is folded again.
+    /// Carries the status the server answered.
+    #[error("the server answered the create with HTTP {0} and stored nothing")]
+    NotStored(u16),
+
     /// The server asked for credentials only in schemes this account's credential cannot answer:
-    /// a `401` whose challenges are all, say, `Digest` or `Negotiate` for a password, or `Basic`
-    /// for a token. The credential was never sent, so this says nothing about whether it is good,
-    /// and asking the person for it again would not help. Carries the schemes offered.
+    /// a `401` whose challenges are all, say, `Digest` or `Negotiate`, or `Bearer` for a password;
+    /// the credential was never sent. Or it asked for `Basic` and refused the token it was given
+    /// (a token answers `Basic`, since Google asks so and takes one, GOOGLE-5) with another
+    /// challenge that does not ask for one. Either way this says nothing about whether the
+    /// credential is good, and asking the person for it again would not help. Carries the schemes
+    /// offered.
     #[error("the server asks for an authentication method this account cannot use: {0}")]
     UnsupportedAuthentication(String),
 
@@ -95,7 +106,7 @@ impl CalDavError {
     pub(crate) fn status(status: u16, body: impl Into<String>) -> Self {
         Self::Status {
             status,
-            body: body.into(),
+            body: ServerText::from(body.into()),
             retry_after: None,
         }
     }
@@ -155,6 +166,7 @@ impl CalDavError {
             | Self::Ical(_)
             | Self::Protocol(_)
             | Self::Incomplete(_)
+            | Self::NotStored(_)
             | Self::UnsupportedAuthentication(_)
             | Self::Credential(_)
             | Self::Unconfirmed(_) => false,
@@ -171,7 +183,7 @@ impl CalDavError {
     pub fn failure_class(&self) -> FailureClass {
         match self {
             Self::Transport(e) => transport_class(e),
-            Self::Status { status, body, .. } => status_class(*status, body),
+            Self::Status { status, body, .. } => status_class(*status, body.as_str()),
             // A malformed response/object is a protocol-level incompatibility:
             // retrying the same request will not fix it.
             // An authentication method the credential cannot answer is permanent too: neither
@@ -180,6 +192,7 @@ impl CalDavError {
             | Self::Ical(_)
             | Self::Protocol(_)
             | Self::Incomplete(_)
+            | Self::NotStored(_)
             | Self::UnsupportedAuthentication(_) => FailureClass::Permanent,
             // The source's own class: a broker that is down is retried, consent that is gone is
             // the person's to give again.
@@ -267,7 +280,7 @@ impl CalDavError {
             return source;
         }
         if matches!(self, CalDavError::Unconfirmed(_)) {
-            return ProviderError::needs_confirmation(detail).with_source(self);
+            return self.carrying(ProviderError::needs_confirmation(detail));
         }
         let class = self.failure_class();
         // A rate limit is the one class that carries *when*: the outbox obeys a provider's
@@ -277,7 +290,7 @@ impl CalDavError {
         } else {
             ProviderError::new(class, detail)
         };
-        error.with_source(self)
+        self.carrying(error)
     }
 }
 
@@ -297,6 +310,9 @@ impl CalDavError {
                 format!("{what}: the server's answer was malformed")
             }
             Self::Incomplete(_) => format!("{what}: the server listed only part of the collection"),
+            Self::NotStored(status) => {
+                format!("{what}: the server answered HTTP {status} and stored nothing")
+            }
             Self::Ical(_) => format!("{what}: the object is not valid iCalendar"),
             Self::UnsupportedAuthentication(_) => {
                 format!("{what}: the server asks for an authentication method this account lacks")
@@ -312,16 +328,22 @@ impl CalDavError {
         if let Self::Credential(source) = &self {
             return source.reworded(detail);
         }
+        let cause = self.cause();
         if matches!(self, Self::Unconfirmed(_)) {
-            return ProviderError::needs_confirmation(detail);
+            return ProviderError::needs_confirmation(detail).with_cause(cause);
         }
         let class = self.failure_class();
         if class == FailureClass::RateLimited {
-            return ProviderError::rate_limited(detail, self.retry_after().map(Into::into));
+            return ProviderError::rate_limited(detail, self.retry_after().map(Into::into))
+                .with_cause(cause);
         }
-        ProviderError::new(class, detail)
+        ProviderError::new(class, detail).with_cause(cause)
     }
 }
+
+#[cfg(test)]
+#[path = "error_cause_tests.rs"]
+mod cause_tests;
 
 #[cfg(test)]
 mod tests {

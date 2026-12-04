@@ -10,40 +10,55 @@
 
 use std::num::NonZeroU64;
 
-use engine_core::{error::FailureClass, sync::SyncState};
+use engine_core::{dav_href::DavHref, error::FailureClass, sync::SyncState};
 use engine_provider::{ProviderError, ProviderResult};
 
 use crate::{
+    created::{Created, created},
     ctag_sync::ctag_cursor,
     dav::{MultiStatus, has_precondition},
     error::CalDavError,
     precondition::precondition_href,
     response::HttpResponse,
+    target::Target,
     transport::{DavExecutor, DavMethod},
 };
 
 /// What a `PUT` with `If-None-Match: *` came back as.
 #[derive(Debug)]
 pub(crate) enum PutAnswer {
-    /// Stored, with the `ETag` the server reported.
-    Stored(Option<String>),
+    /// Stored, under the id and with the `ETag` the answer gave ([`created`]).
+    Stored(Created),
     /// Our own name is taken (a bare `412`): by an earlier attempt of this import, or by an
     /// object that has nothing to do with it, which [`name_held_by`] tells apart.
     NameTaken,
-    /// The server refused a second object with the `UID`, naming the holder where it did.
-    HeldBy(Option<String>),
+    /// The server refused a second object with the `UID`, naming the holder where it did and
+    /// where the name reads.
+    HeldBy(Option<DavHref>),
     /// Anything else, classified as a write's answer (`CalDavError::after_write`): turn it
     /// into the caller's error with `CalDavError::refused_write`.
     Failed(CalDavError),
 }
 
-/// Reads `response`, the answer to an import's `PUT`.
-pub(crate) fn read_put(response: HttpResponse) -> PutAnswer {
+/// Reads `response`, the answer to an import's `PUT` to `requested`: a `2xx` as every create
+/// reads one ([`created`]), a refusal naming the holder of the `UID` with the holder read against
+/// the request.
+pub(crate) async fn read_put(
+    exec: &dyn DavExecutor,
+    requested: &DavHref,
+    response: HttpResponse,
+) -> PutAnswer {
     if (200..300).contains(&response.status) {
-        return PutAnswer::Stored(response.etag);
+        return match created(exec, requested, response).await {
+            Ok(stored) => PutAnswer::Stored(stored),
+            Err(err) => PutAnswer::Failed(err),
+        };
     }
     if matches!(response.status, 403 | 409) && has_precondition(&response.body, "no-uid-conflict") {
-        return PutAnswer::HeldBy(precondition_href(&response.body, "no-uid-conflict"));
+        return PutAnswer::HeldBy(
+            precondition_href(&response.body, "no-uid-conflict")
+                .and_then(|raw| exec.reader(&Target::Href(requested)).member(&raw)),
+        );
     }
     let failed = CalDavError::status(response.status, response.body)
         .with_retry_after(response.retry_after)
@@ -63,11 +78,11 @@ pub(crate) fn read_put(response: HttpResponse) -> PutAnswer {
 /// [`FailureClass::Conflict`] when another object holds the name.
 pub(crate) async fn name_held_by(
     exec: &dyn DavExecutor,
-    href: &str,
+    href: &DavHref,
     holds: impl Fn(&str) -> bool,
 ) -> ProviderResult<()> {
     let response = exec
-        .send(DavMethod::Get, href, "0", String::new())
+        .send(DavMethod::Get, Target::Href(href), "0", String::new())
         .await
         .map_err(|err| err.content_free("reading the name an import found taken"))?;
     if !(200..300).contains(&response.status) {
@@ -93,13 +108,14 @@ pub(crate) async fn name_held_by(
 /// answers the object, since an unanswered lookup is not one that found nothing.
 pub(crate) async fn holder(
     exec: &dyn DavExecutor,
-    collection: &str,
+    collection: &DavHref,
     query: String,
     data: &str,
     holds: impl Fn(&str) -> bool,
-) -> ProviderResult<Option<String>> {
+) -> ProviderResult<Option<DavHref>> {
+    let target = Target::Href(collection);
     let response = exec
-        .send(DavMethod::Report, collection, "1", query)
+        .send(DavMethod::Report, target, "1", query)
         .await
         .map_err(|err| err.content_free("looking up a UID"))?;
     if response.status != 207 {
@@ -111,13 +127,13 @@ pub(crate) async fn holder(
         };
     }
     let found = response
-        .into_multistatus()
+        .into_listing(&exec.reader(&target))
         .map_err(|err| err.content_free("looking up a UID"))?;
     Ok(found
         .responses
         .iter()
         .find(|object| object.props.get(data).is_some_and(&holds))
-        .map(|object| object.href().to_owned()))
+        .and_then(|object| object.member().cloned()))
 }
 
 /// The import cursor a collection's `PROPFIND` names: its `sync-token`, which a

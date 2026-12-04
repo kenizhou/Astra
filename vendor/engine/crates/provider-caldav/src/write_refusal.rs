@@ -38,7 +38,8 @@ pub(crate) fn names_object_precondition(body: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteRefusal {
     /// This object, and only it, will never be taken as it is: a CalDAV or CardDAV object
-    /// precondition, or a `400`, `413` or `415` that is not a throttle.
+    /// precondition, a `400`, `413` or `415` that is not a throttle, or a create the server
+    /// answered without storing the object ([`CalDavError::NotStored`]).
     Object,
     /// The target's own state refuses every object until it changes ([`TargetRefusal`]):
     ///
@@ -58,9 +59,13 @@ impl CalDavError {
     /// What this error says about a refused write: the object's refusal, the target's, or `None`
     /// where it is no refusal (a throttle, a conflict, a server error, no answer).
     pub(crate) fn write_refusal(&self) -> Option<WriteRefusal> {
+        if matches!(self, Self::NotStored(_)) {
+            return Some(WriteRefusal::Object);
+        }
         let Self::Status { status, body, .. } = self else {
             return None;
         };
+        let body = body.as_str();
         let names = |name| crate::dav::has_precondition(body, name);
         let target = WriteRefusal::Target;
         Some(match status {
@@ -79,12 +84,12 @@ impl CalDavError {
         })
     }
 
-    /// This failure, the answer to a sync create, as a [`ProviderError`]: a refusal judged by
-    /// [`write_refusal`](Self::write_refusal), the rule an import reads too, as
+    /// This failure, the answer to a sync host's write of `what`, as a [`ProviderError`]: a
+    /// refusal judged by [`write_refusal`](Self::write_refusal), the rule an import reads too, as
     /// [`refused_write`](Self::refused_write) answers it, and anything else as before.
-    pub(crate) fn into_write_error(self) -> ProviderError {
+    pub(crate) fn into_write_error(self, what: &str) -> ProviderError {
         if self.write_refusal().is_some() {
-            self.refused_write("writing an event")
+            self.refused_write(what)
         } else {
             self.into()
         }
@@ -95,10 +100,11 @@ impl CalDavError {
     /// [`ProviderError::refused_by_target`], and anything else is
     /// [`content_free`](Self::content_free).
     pub(crate) fn refused_write(self, what: &str) -> ProviderError {
-        match self.write_refusal() {
+        let cause = self.cause();
+        let refused = match self.write_refusal() {
             Some(WriteRefusal::Object) => {
                 let status = match &self {
-                    Self::Status { status, .. } => *status,
+                    Self::Status { status, .. } | Self::NotStored(status) => *status,
                     _ => 0,
                 };
                 ProviderError::item_unavailable(format!(
@@ -106,8 +112,9 @@ impl CalDavError {
                 ))
             }
             Some(WriteRefusal::Target(reason)) => ProviderError::refused_by_target(reason),
-            None => self.content_free(what),
-        }
+            None => return self.content_free(what),
+        };
+        refused.with_cause(cause)
     }
 }
 

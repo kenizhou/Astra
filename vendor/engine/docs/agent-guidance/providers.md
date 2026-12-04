@@ -111,7 +111,8 @@ If product pressure changes the order, the domain model tests still need JMAP an
 - The streaming primitive is `stream_email(account, cursor, window, fetch_batch, chunk_size) -> EmailStream`: a pull stream of `EmailChunk`s for one sync pass. Each chunk carries a `PassMode` (additive or reconcile, constant across the pass), its `changed` upserts and explicit `removed` keys, a `present` id set (reconcile only — the orchestrator accumulates it to tombstone at end of pass), an optional `total`, and an `advance_to` cursor disposition: additive chunks checkpoint the cursor on **every** commit (so a killed cold backfill resumes where it stopped), reconcile chunks hold it until a final tombstoning chunk. The two knobs are decoupled (`store-and-sync.md`): `fetch_batch` bounds each network round trip, `chunk_size` bounds how many messages a chunk commits/reports — a large batch with a small chunk gives *both* few round trips *and* row-as-it-arrives commits. `sync_email` is a **default drain** over the stream (one combined `SyncUpdate`), so a new adapter implements one streaming method and gets both incremental streaming and whole-scope fetch for free; it drains under `default_sync_window` (the provider's default depth, e.g. an IMAP/Graph `with_since`), while the streaming path takes its `window` **per sync** so a host changes depth without reconnecting. That `window` is a `MailboxWindows`, the account's `SyncWindow` with any mailbox held further back: a folder-bound adapter fetches under its folder's `window_for`, and an account-wide one fetches the account's window and each `deepened` mailbox's own beside it, never the account's older mail as a whole (`store-and-sync.md`).
 - `widen_email(account, cursor, widening, fetch_batch, chunk_size) -> EmailStream` streams what a `Widening` adds to the depth a scope's cursor covers, **keeping** that cursor. An adapter that can list a date range without giving up its delta cursor fetches only `widening.bands()` (a folder-bound one its `band_for(folder)`) as additive chunks that tombstone nothing, checkpoints its position in the band beside the kept cursor, ignores a position recorded for another band, carries a position through a delta that tombstones nothing and drops it on a reconcile, and says so with `Capabilities::with_band_widening` (IMAP, JMAP). The default **reopens**: `stream_email` with no cursor under `widening.to()`, correct for every adapter and what a transport whose cursor is bound to its window must do (Graph; Gmail until slice 2 of the design note). A caller applies either kind of chunk the same way and never branches on the capability, which exists for cost estimates (`docs/design/windows-and-widening.md`).
 - `PageToken`/`SyncPage`/`SyncKind` are provider-**internal** paging helpers (an HTTP adapter re-chunks its own whole-page fetch into the stream with `split_page`), not trait surface. Whatever resumes an adapter's fetch — a JMAP walk's anchor or `Email/changes` state, IMAP UID range, Gmail/Graph page token or delta link — the adapter encodes and decodes it itself; the engine only round-trips the opaque `SyncState` cursor.
-- Adapters own protocol pagination, retries, throttling, and provider quirks. Chunks should be ordered so the first ones are the most useful (mail newest-first), since a streaming host renders them as they commit.
+- Adapters own protocol pagination, retries, throttling, and provider quirks. Chunks should be ordered so the first ones are the most useful (mail newest-first), since a streaming host renders them as they commit. That order is a presentation order, not the order messages were created in: `MailImporter::creation_mark` is the one place a creation order is promised (below).
+- **A pass that ends before the server's changes do says so.** The last chunk of an additive delta answers `EmailChunk::is_cut_short()` true when the adapter stopped short and advanced the cursor to where it got. It is visible on the provider streams (`stream_email`) only: `engine-sync` does not need it, since a cut pass resumes from its cursor on the next one (the JMAP contact and event syncs read a whole delta and never end short). JMAP does it when `Email/changes` answers `cannotCalculateChanges` past the first page: the pass ends at the last state it applied and the next one meets the same answer on its first page and recovers with a snapshot. A host that reads a pass as the whole difference since its cursor must not for a cut one. JMAP contacts and events are read whole: a delta stuck past its first page recovers with a snapshot, delivering none of it. Graph and Gmail recover only before their first page is committed (a restart as a snapshot) and fail the pass after it, so neither ends early without an error; IMAP's cursor ends a pass at its own UID range, never short.
 - The store owns atomic application of changes, cursor persistence, and pending-op reconciliation. A streaming additive chunk commits as a delta and **checkpoints** the cursor (`ApplyBatch::with_cursor(Some)`); a reconcile pass commits intermediate chunks with the cursor held (`None`) and tombstones on the final chunk (`store-and-sync.md`).
 - On-demand content fetch is one provider-neutral method, `fetch_message_source(account, &Message) -> RawMime`, gated by the `message_source` capability (distinct from read `mail` — an adapter can sync envelopes without downloading full bodies, like `submission` vs `mail`). It returns the whole raw RFC 5322 source (headers + every part); the engine extracts displayable text, inline CID parts, and downloadable attachments with `engine-mime`, and caches the raw in the store's content-addressed blob area, so one fetch serves body, inline resources, and attachment downloads (the north-star Tier-3 path). `&Message` carries everything an adapter needs to address it — the `id` key (IMAP `UID FETCH BODY.PEEK[]`; Graph's and Gmail's message id) and the `blob_id` (a JMAP download handle). A stale IMAP target (UID under a changed `UIDVALIDITY`) is a `Conflict` → re-sync then retry. It is driven by `engine_sync::fetch_message_body` / `fetch_inline_parts` / `fetch_message_attachments` / `fetch_message_attachment` (lease-free read-through caches, **not** outbox-mediated — reads need no durable op). (Method + capability in `engine-provider`; IMAP, JMAP, Graph and Gmail implement and advertise it: IMAP by `BODY.PEEK[]` (`imap-smtp.md`), JMAP by blob download (when the session offers a download URL), Gmail by `format=raw` or its IMAP half's `BODY.PEEK[]`, Graph by `/messages/{id}/$value`, which `tests/live_message_source.rs` proves read-only on a personal account and a work/school tenant.)
 - **Storing a draft is two neutral verbs, and the key is the adapter's answer, not the caller's assumption.** `put_draft(account, &Draft, replacing: Option<&ProviderKey>, keywords: &BTreeSet<Keyword>) -> DraftReceipt` and `delete_draft(account, &ProviderKey)`, gated by the `mail_drafts` capability. A host hands over the same `Draft` it would submit, plus the draft this one supersedes and the keywords it should carry, and stores **whatever key comes back** (`DraftReceipt::key`) — because on three of the four adapters the key *moves* and on one it does not:
@@ -223,21 +224,21 @@ If product pressure changes the order, the domain model tests still need JMAP an
 - **"Can write" and "can refuse a stale write" are different promises, and only the first is universal.** So `Capabilities::calendar_write_guard() -> Option<WriteGuard>` states which an adapter can keep, and a host reads it **before** writing. `WriteGuard::Enforced` (CalDAV) means a write naming a superseded revision is rejected — `If-Match` → `412`, proven live against both harness servers. `WriteGuard::Absent` (JMAP) means it is **not**: a `CalendarEvent` carries no per-object revision at all, and RFC 8620 §5.3's `ifInState` is scoped to the account's whole type state rather than the object, so it would reject a write because an *unrelated* event changed — the wrong instrument, not merely a broken one (Stalwart enforces it — `stateMismatch`, re-verified on v1.0.2 — which is exactly what makes that over-rejection concrete; `jmap.md`). Under `Absent` a stale edit silently wins, so "the write succeeded" does not mean "no concurrent edit was lost", and a host that cares must detect it above the engine. A neutral write API that *looked* like it gave optimistic concurrency everywhere would be the worst outcome available; this is the type that prevents it.
 - **A shared store is just another account, so the seam is *discovery* and nothing else.** A credential can often open more than its own mailbox and calendar — a Microsoft 365 shared mailbox and its calendar, a JMAP account shared with the user, an IMAP store another user granted, a colleague's delegated calendar. The engine is already multi-account, so a host onboards such a store under an `AccountId` of its own, binds a provider to it with the same credential, and every sync/store/search path applies unchanged: **no new `SyncScope`, no cursor, no account kind, no SQL migration**. What was missing was the onboarding step — *which stores can I open, and what is in them?* — which is `Provider::list_shared_accounts()` and `resolve_shared_account(address)`, returning `SharedAccount { handle, domains, name, address }` (`engine-provider/src/shared.rs`; the host reaches both through `Engine::list_shared_accounts` / `resolve_shared_account`, which checks the typed address before any request). Neither takes an `&AccountId`: like `connection_info()`, what a credential can reach is a fact about the credential, identical whichever store the provider is bound to. (Named "shared mailbox" until the calendar case arrived; the seam was renamed rather than doubled, so one onboarding flow serves both.)
   - **Which verb answers is a capability, because the answer differs in kind.** `Capabilities::shared_accounts() -> SharedAccounts` is `Enumerable` (the server lists them; `resolve` then matches the list — the trait default does that, ASCII-case-insensitively, so JMAP and IMAP implement `list` alone), `ByAddress` (the server answers only for a named address), or `Unsupported`. A host reads it *before* onboarding: `Enumerable` affords a pick-from-a-list flow, `ByAddress` requires the user to type an address. Not a boolean for exactly that reason.
-  - **`domains` says what the store offers, as far as the reporting provider can tell.** `StoreDomains` is a small set over `SearchDomain`, and each provider reports only the domains **it serves**: a JMAP provider, serving mail and calendars, can report both; an IMAP provider reports mail; a CalDAV or Graph calendar provider reports calendars. A host that wants both domains of a Graph mailbox asks the Graph mail provider and the Graph calendar provider and onboards the store once, under one `AccountId`. It is never empty: a store offering nothing a provider serves is not listed by it.
+  - **`domains` says what the store offers, as far as the reporting provider can tell.** `StoreDomains` is a small set over `SearchDomain`, and each provider reports only the domains **it serves**: a JMAP provider, serving mail, calendars and contacts, can report all three; an IMAP provider reports mail; a CalDAV or Graph calendar provider reports calendars; a CardDAV provider reports contacts. A host that wants both domains of a Graph mailbox asks the Graph mail provider and the Graph calendar provider and onboards the store once, under one `AccountId`. It is never empty: a store offering nothing a provider serves is not listed by it.
   - **The list never contains the credential's own store, and `resolve` never returns it.** A host renders the list as "add another account" without filtering, and cannot onboard its own store twice by typing its own address.
-  - **Binding is per adapter, under one name.** Each adapter takes back the `SharedAccountId` it handed out: `JmapConfig::with_shared_account`, `ImapAccount::with_shared_account`, `MailboxPrincipal::shared`. IMAP's is on the connected account rather than its config because an IMAP account is a connection budget (`imap-smtp.md`): the store is opened by the same login, so it must borrow the same pool, not dial a second one. The handle is opaque — a JMAP account id, an IMAP namespace path, a Graph address — and a URL or path detail must not leak into a neutral type. An address is not identity: a Microsoft 365 alias resolves to its target mailbox.
+  - **Binding is per adapter, under one name.** Each adapter takes back the `SharedAccountId` it handed out: `JmapConfig::with_shared_account`, `ImapAccount::with_shared_account`, `CalDavConfig::with_shared_account`, `CardDavConfig::with_shared_account`, `MailboxPrincipal::shared`. IMAP's is on the connected account rather than its config because an IMAP account is a connection budget (`imap-smtp.md`): the store is opened by the same login, so it must borrow the same pool, not dial a second one. The handle is opaque — a JMAP account id, an IMAP namespace path, a Graph address — and a URL or path detail must not leak into a neutral type. An address is not identity: a Microsoft 365 alias resolves to its target mailbox.
   - **In a bound store, the calendar user is the store's owner, not the credential.** `calendar_user_addresses` on a provider bound to a shared account answers for that store, and a meeting created there is organised as its owner. An answer naming the credential's own addresses would have a host recognise the wrong person's invitations; where the user may read the store but not schedule as its owner, the honest answer names nobody. `CalendarUserAddresses::is_for_store(owner, credential)` states the rule once, and each adapter's live test against a bound store holds its answer to it. Each adapter decides "may schedule as the owner" from what its protocol says: JMAP, whether one of the user's participant identities is the owner's; CalDAV, whether the store's home lists a calendar the user may write; Graph, whether the shared mailbox's default calendar reads `canEdit`. So dave's read-only calendar answers `NotEnabled` over JMAP and CalDAV alike.
   - **A `SharedAccount` carries no rights and no kind.** Rights, because the account-level signal is too coarse — live against Stalwart v1.0.2 a JMAP account sharing one writable and one read-only folder reports `isReadOnly: false` (v0.16 said `false` even when its only mailbox granted `lr`) — so rights live on each folder and each calendar, `Mailbox::access` and `Calendar::access` (`modeling.md`), once the store is bound and synced. Kind, because Graph's `userPurpose` is the only such vocabulary any adapter publishes and a delegated credential cannot read it for any mailbox but its own (`graph.md`).
   - **The survey, per provider** (every adapter, per "Provider-neutral by default"):
 
     | Adapter | Mechanism | `SharedAccounts` | Domains reported | Binding |
     |---|---|---|---|---|
-    | JMAP | the session's `accounts` map, `isPersonal: false` (RFC 8620 §1.6.2); on a JMAP Sharing server, the shares the user subscribed to (RFC 9670). Each claimed domain is then **asked** (`Mailbox/get` / `Calendar/get`, `ids: []`, one request), because `accountCapabilities` overclaims (STALWART-1) | `Enumerable` when the server serves mail or calendars and an `accounts` map | mail, calendars — each where the store answers | every domain the shared account exposes is addressed at it |
+    | JMAP | the session's `accounts` map, `isPersonal: false` (RFC 8620 §1.6.2); on a JMAP Sharing server, the shares the user subscribed to (RFC 9670). Each claimed domain is then **asked** (`Mailbox/get` / `Calendar/get` / `AddressBook/get`, `ids: []`, one request), because `accountCapabilities` overclaims (STALWART-1) | `Enumerable` when the server serves mail, calendars or contacts and an `accounts` map | mail, calendars, contacts — each where the store answers | every domain the shared account exposes is addressed at it |
     | IMAP | the other-users' and shared namespaces (RFC 2342), one store per owner below each | `Enumerable` when the session has `NAMESPACE` **and** `ACL` — a server without ACLs has no way for one user to share with another | mail | the folder list, every placement and a folder write's top level are scoped to that store; its connections come from the credential's pool |
     | Graph (mail) | none that lists; `/users/{address}` answers or does not | `ByAddress` | mail | `MailboxPrincipal::shared` roots every request at `/users/{address}` |
     | Gmail | delegation is real but needs a service account with domain-wide delegation, never a user token | `Unsupported` | — | — |
     | CalDAV | the user principal's CalendarServer proxy sets, and the principals its `principal-collection-set` lists, each kept only when its home lists a calendar the credential may read (`caldav.md`) | `Enumerable` when discovery knows the user's principal | calendars | discovery asks the store's principal: its home, and its address set as the calendar user |
-    | CardDAV | the same gap for address books, surveyed and not closed (`caldav.md`) | `Unsupported` | — | — |
+    | CardDAV | the same two routes as CalDAV, each candidate kept only when its `addressbook-home-set` lists an address book the credential may read (`caldav.md`) | `Enumerable` when discovery knows the user's principal | contacts | discovery asks the store's principal for its address-book home, and fails the connect when it names none |
     | Graph (calendar) | none that lists; `/users/{address}/calendar` answers or does not (`graph.md`) | `ByAddress` | calendars | `MailboxPrincipal::shared` roots every calendar request at `/users/{address}` |
     | Google Calendar | a share arrives in the user's own `calendarList`; another user's store needs domain-wide delegation (`google.md`) | `Unsupported` | — | — |
 - Provider errors should classify retryable, authentication, rate-limit, invalid-state, conflict, and permanent failures.
@@ -278,6 +279,19 @@ it. An adapter that can import implements the trait; there is no capability flag
   accessor on `Provider` that defaults to `None`, delegated by the `Box<dyn Provider>` impl.
   `Box<dyn MailImporter>` and `Arc<dyn MailImporter>` are importers too, for code generic over
   `I: MailImporter`.
+- **Which of a folder's messages is the newest one stored: `MailImporter::creation_mark(&key)`.**
+  A pure, defaulted method (`None`) giving a `CreationMark`: opaque, comparable only within one
+  epoch (one folder under one validity of its ids; across epochs `partial_cmp` is `None`, so no
+  order is read out of keys that have none between them). A host compares the marks of identical
+  messages to link a write in flight to the newest copy, not the owner's older one. It is about
+  the key, not the dates (an import keeps the source's `received_at`). IMAP reads it from the key
+  (`imap:v<validity>:u<uid>@<folder>`: UIDs only grow within one `UIDVALIDITY`, RFC 9051
+  §2.3.1.1; proven live on Stalwart and both Dovecot servers with received dates reversed,
+  `live_imap_creation_mark.rs`). JMAP answers `None`: ids are opaque, and no sort `Email/query`
+  offers is creation (`receivedAt` is the carried date). Graph and Gmail do not import, so have
+  no importer to ask; a Graph `createdDateTime` is not read until a target needs it. A host
+  that needs an order on a target that answers `None` has none to use, and must not mark the
+  message to make one: an import stores the bytes as they were.
 - **Who implements it:** IMAP (`APPEND`, `imap-smtp.md` → "Import") and JMAP (`Email/import`,
   `jmap.md` → "Import"); Graph and Gmail are sources only. Rules and the reply import through a
   sibling, `RulesImporter` (below, "Importing rules and the reply").
@@ -330,6 +344,7 @@ it. An adapter that can import implements the trait; there is no capability flag
   | `StorageFull` | The account's storage is full. | Freeing space, or a larger quota. |
   | `NoSuchContainer` | The container the object names (mailbox, calendar, address book) does not exist. | Creating it, or naming one that does. |
   | `ReadOnlyContainer` | The credential may not write into the container (read-only or shared). | Granting the right, or another container. |
+  | `NameRefused` | The target will not make a folder of that name: its transport cannot carry it (refused before anything is sent, `ProviderError::refused_name`, which `From<MailboxNameError>` uses) or the server refused it. | Another name. |
 
   Each adapter's mapping, one line per adapter:
 
@@ -338,6 +353,22 @@ it. An adapter that can import implements the trait; there is no capability flag
   | IMAP (any `NO`, `error.rs`) | `NO [OVERQUOTA]` (RFC 9208) | `NO [TRYCREATE]` (RFC 3501), `NO [NONEXISTENT]` (RFC 5530) | `NO [NOPERM]` (RFC 5530) |
   | JMAP (`Email/import`, `import/wire.rs`) | `overQuota`, as a `SetError` or a method error (RFC 8621 §4.8) | `invalidProperties` naming only `mailboxIds`; a mailbox the import cursor cannot find | `forbidden` |
   | CalDAV, CardDAV (a write's answer, `write_refusal.rs`) | `507`; `DAV:quota-not-exceeded` (RFC 4331) | `404`; a `409` naming no precondition (RFC 4918 §9.7.1: Stalwart's missing calendar) | `403` naming `DAV:need-privileges` (SabreDAV); a plain `403` (Stalwart's read-only share, Nextcloud's birthday calendar, observed) |
+
+  `NameRefused` comes from a folder create or rename, not an import. Where the server's answer
+  can be told from any other refusal, it maps; where it cannot, the refusal stays what it was:
+
+  | Adapter | Maps to `NameRefused` | Stays as it was |
+  |---|---|---|
+  | IMAP (`CREATE`, `RENAME`) | `NO [CANNOT]` (RFC 5530; Dovecot, a name too long or malformed); the adapter's own refusals before sending (empty, the delimiter, a top-level `INBOX`) | a bare `NO` (Stalwart answers one to a name too long or too deep, and equally to a permission or a quota, so there a refused name cannot be told from any other refusal), `[LIMIT]`, `[CONTACTADMIN]` |
+  | JMAP (`Mailbox/set`) | `invalidProperties` naming exactly `["name"]` (Stalwart, over its length limit) | any other `invalidProperties` (a parent, a role) |
+  | Gmail (`labels.create`, `labels.patch`) | `400 invalidArgument` (over 225 characters, or a system label's name); the adapter's own refusals before sending (empty, `/`) | everything else |
+  | Graph (`POST childFolders`, `PATCH` of the name) | `400 ErrorFolderSavePropertyError` on a request carrying only `displayName` (names of 262 and 1,006 characters) | the same code on any other request, every other folder write error, by status |
+
+  The mapped answers are proven live: `live_mailbox_name_refusal.rs` (IMAP: Dovecot maps, Stalwart
+  does not), and `live_mailbox_writes.rs` for JMAP and Gmail, and for Graph the owner-run
+  `live_folder_name_refusal.rs` (2026-12-03, `graph.md`). Like the other reasons, a mapped
+  error keeps the server's own error as its `source` where the adapter had one, and its detail
+  is the engine's words; the `source` chain is still the server's text (an open follow-up).
 - **Every other situation an import meets has one class too**, the same on every adapter:
 
   | Situation | Answer |
@@ -605,6 +636,56 @@ Run the first deterministic IMAP/SMTP/CalDAV tests against Stalwart. Add externa
 - CalDAV/CardDAV sync uses RFC 6578 sync-token where supported; otherwise CTag plus per-resource ETag diffing. (**Implemented** for the sync-token path in `provider-caldav`; the CTag fallback is a documented follow-up — `caldav.md`.)
 - CalDAV writes use ETags and `If-Match`; conflicts refetch before merge. (**Implemented** in `provider-caldav` — the neutral create/patch/delete verbs render as a conditional `PUT` (`If-None-Match`/`If-Match`) + `DELETE`, outbox-driven by `engine_sync::create_calendar_event`/`patch_calendar_event`/`delete_calendar_event`, a `412` → `Conflict`; `caldav.md`. This is the transport that can actually promise the guard — `WriteGuard::Enforced`.)
 - iTIP/iMIP scheduling is distinct from ordinary event storage. (**Implemented** for the inbound half: detect (`find_calendar_part`) → parse (`provider_caldav::imip::parse`) → `reconcile`/trust → apply, and the outbound half as the neutral `rsvp_event` verb across all four adapters. The CalDAV Scheduling-Inbox `REPORT`, client-iMIP SMTP delivery, and `ClientImip` local-origin persistence stay deferred; `calendar-semantics.md`.)
+
+## What a refusal answered (`ProviderError::cause`)
+
+The class says what to do, and the detail is the engine's own words. What the server answered is
+`ProviderError::cause()`, a `FailureCause` (`engine-provider`, `cause.rs`): a status
+(`CauseStatus::Http(u16)`, `Reply(No | Bad | Bye)` for IMAP and ManageSieve, `Smtp(u16)`), the
+machine code the server named, and a qualifier that narrows it. It is the same shape on every
+adapter, safe to log, show and send on, and `None` where no answer is behind the failure (a
+credential that could not be had, a connection that never opened). A host that has to say why a
+server refused reads it; it never reads a server's text, which no engine error carries.
+
+**It cannot hold server text.** A code is a `CauseCode`, which only exists as a token: ASCII
+letters, digits and `_ . : -`, starting with a letter, at most 64 bytes (an RFC 3463 enhanced
+status code has its own checked constructor, `CauseCode::enhanced`). Prose a server echoes (a
+subject, an address, a name) is not of that shape and is dropped, and the status is kept. Where a
+protocol has a closed registry the adapter maps into it, and a value outside it reads as `other`,
+so a server cannot choose the word: IMAP and ManageSieve response codes, DAV preconditions, and JMAP's problem types. `Display` shows the same value as the cause, never a looser reading of the body. Where
+the vocabulary is open (Graph `error.code`, Google `reason`, JMAP error types) only the shape
+rule applies, so a server can still choose which well-formed token it sends; it cannot send
+anything with a space, `@` or `/`, but a single word could pass. Real servers send fixed
+identifiers there.
+
+Each adapter reads its answer in one place, and every error it builds from a refusal goes through
+it (`carrying`, or the `From` into `ProviderError`):
+
+| Adapter | Read in | Status | Code and qualifier |
+|---|---|---|---|
+| Graph | `GraphError::cause` | HTTP status | `error.code` |
+| Google | `GoogleError::cause` | HTTP status | `error.errors[0].reason`, else `error.status` |
+| JMAP | `JmapError::cause` | HTTP status; `200` for a method or set error | the problem `type` of the body's top level, from RFC 8620's four (`unknownCapability`, `notJSON`, `notRequest`, `limit`) else `other`, with its `limit` as qualifier; a method or `SetError` `type`, with the one property a `SetError` names |
+| CalDAV, CardDAV | `CalDavError::cause` | HTTP status | the `DAV:error` precondition, from the RFCs' set; a concurrency refusal's `limit` |
+| IMAP | `ImapError::cause` | `NO`, `BAD`, `BYE` | the leading `[CODE]`, from the IANA registry; an OAuth error's `status` as qualifier |
+| ManageSieve | `SieveError::cause` | `NO` | the response code; a quota's kind as qualifier |
+| SMTP (sign-in and submission) | `ImapError::cause`, `Disposition` | the reply code | the enhanced status code; an OAuth error's `status` |
+
+Read live, by status and code only: Stalwart JMAP `HTTP 200 accountNotFound` (a method error),
+`HTTP 400 unknownCapability` (a problem) and `HTTP 200 notFound` (a set error), and `HTTP 401`
+for a wrong password (its body says `about:blank`, which names no type);
+CalDAV `HTTP 404` (SabreDAV, Nextcloud) or `HTTP 409` (Stalwart) for a calendar that is not
+there, and `HTTP 412` for a held name (SabreDAV and Nextcloud name no precondition the RFCs
+define, so it reads `other`); IMAP `NO CANNOT` (Dovecot) against a bare `NO` (Stalwart) for a
+refused folder name; ManageSieve `NO` and `NO NONEXISTENT` on both servers; SMTP `550 5.1.1`
+(Stalwart, an unknown local recipient); Graph `HTTP 400 ErrorInvalidIdMalformed` and `HTTP 401
+InvalidAuthenticationToken`; Google `HTTP 401 authError`.
+
+Nothing else is shown from a refusal either. `Display`, `Debug` and the `source` chain of every
+adapter's error carry the status and the cause and never the body or the server's words: a body is
+a `ServerText`, whose `Debug` is its length; a JSON failure is a `JsonFault`, which names a
+position and a kind and not the value it refused; an HTTP client's own error is stripped of the
+request's address (`engine-http`).
 
 ## Credentials and remote-content URLs
 

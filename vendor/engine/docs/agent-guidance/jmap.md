@@ -21,7 +21,7 @@ body-download concurrency. Reach for it to capture a fixture from observed bytes
   one email pass as [`EmailChunk`]s, expose their post-connect facts as one
   [`ConnectionInfo`] (capabilities + negotiated transport versions — `providers.md`),
   and classify failures
-  with [`ProviderError`] over the engine-neutral `FailureClass`. The `Provider` trait
+  with [`ProviderError`] over the engine-neutral `FailureClass`; what a refusal answered is `ProviderError::cause()` (`providers.md`, "What a refusal answered"). The `Provider` trait
   is **shaped by JMAP** and kept small: only `connection_info` is required. Every
   data-domain method is **default-able** and gated by capability, so an adapter
   implements just the domains it serves — mail providers override `sync_mailboxes`
@@ -171,6 +171,18 @@ account with neither could send no message, so it imports nothing.
   that the largest blob's base64 still fits its 10 MB request. The offline suite sweeps message
   sizes and checks every request it sends is within the limit and leaves no room for another
   message beyond the budget's fixed slack.
+- **A server may hold requests to less than it states** (Stalwart v1.0.2 did, at about its
+  `maxUploadSize`: STALWART-13, resolved on v1.2.1; a limit may also change after the session
+  is read). A refused request (`400`, `limit: maxSizeRequest`) ran nothing, so it is
+  sent again smaller, not failed: the rest of the batch is packed to half its cost, and a single
+  message refused inline lowers the ceiling to just under its own cost. Messages queued over the
+  ceiling then go to the `uploadUrl` up front, so a large mailbox costs a few refused requests,
+  not one per message; one refused even by URL, or with no `uploadUrl`, is `item_unavailable`.
+  Other batch paths do not pack by size: reads are bounded by `maxCallsInRequest` and
+  `maxObjectsInGet`, and mail, mailbox, contact and event writes send one object per request.
+- **Importing the same message twice stores it twice on Stalwart**, which answers `created` for
+  the second copy. `alreadyExists` is a MAY in RFC 8621 §4.8, so a host that needs idempotence
+  keeps its own record and never relies on the server.
 - **The limits are the session's.** `mail_import_limits` states `maxSizeUpload` (or, with no
   `uploadUrl`, `maxSizeBlobSet`) and `maxMailboxesPerEmail` (`null` is no limit, RFC 8621
   §1.3.1); `MailImportLimits::check` refuses a message over either before anything is sent.
@@ -549,7 +561,10 @@ Fixtures: `sieve_get_rules_and_reply_response.json`, `sieve_set_create_rules_res
   - Paged changes apply in order, the last page to mention an object deciding whether it
     exists. A `hasMoreChanges` that does not move `newState` is treated as
     `cannotCalculateChanges` (§5.2), so the pass recovers with a snapshot rather than
-    paging forever.
+    paging forever. Past the first page of `stream_email` the same answer ends the pass at the
+    last state applied and the final chunk says so (`EmailChunk::is_cut_short`), since the
+    cursor it advances to is not the end of the server's changes. Contacts and events are read
+    whole, so a delta stuck past its first page recovers with a snapshot instead.
   - A container's one `Foo/get` is refused once a server holds more calendars or address
     books than one `/get` carries; there is no `/query` to page them by.
 
@@ -822,7 +837,9 @@ Fixtures: `sieve_get_rules_and_reply_response.json`, `sieve_set_create_rules_res
   RFC 8620 does not promise that, so a server that reorders would refuse the parent until a
   retry. Names are the server's to judge (RFC 8621 §2 asks only for a non-empty Net-Unicode
   name): the adapter refuses none itself, a trash's included, and an `invalidProperties`
-  naming only `name` is `InvalidState`. `mailbox_writes` rides the `mail_writes` gate. Live:
+  naming exactly `["name"]` is `InvalidState` with
+  `TargetRefusal::NameRefused` (Stalwart's length limit, live on a create and a rename).
+  `mailbox_writes` rides the `mail_writes` gate. Live:
   `tests/live_mailbox_writes.rs`, as the scratch account `carol@`.
 - **A create with a role** sends `role` in the same `create` (RFC 8621 §2), so
   `mailbox_create_role` rides `mailbox_writes`, and the refusal follows it: a role asked of an
@@ -1160,8 +1177,8 @@ Fixtures: `sieve_get_rules_and_reply_response.json`, `sieve_set_create_rules_res
 
 ## Shared accounts: the session's `accounts` map, asked what each holds
 
-Offered through the neutral `SharedAccounts` seam (`providers.md`). A JMAP provider serves mail
-and calendars, so it reports both domains, each only where the store answers for it.
+Offered through the neutral `SharedAccounts` seam (`providers.md`). A JMAP provider serves mail,
+calendars and contacts, so it reports all three domains, each only where the store answers for it.
 
 RFC 8620 §1.6.2's `accounts` map lists **every** account the credential can reach, the user's
 own marked `isPersonal: true`; the rest are stores shared with it (`crate::shared`,
@@ -1171,9 +1188,9 @@ the shares the user has **subscribed** to, so a share appears there once accepte
 - **The map says which stores, not what is in them.** Each account lists its domains in
   `accountCapabilities`, and Stalwart v1.0.2 lists mail *and* calendars on every shared
   account, whatever was shared: bob's INBOX-only share refuses `Calendar/get`, dave's
-  calendar-only share refuses `Mailbox/get`, both `accountNotSupportedByMethod` (STALWART-1,
+  share of a calendar and an address book refuses `Mailbox/get`, both `accountNotSupportedByMethod` (STALWART-1,
   pinned in `smoke_shared_stores.rs`). So `list_shared_accounts()` **asks**: one request
-  carrying a `Mailbox/get` and a `Calendar/get` with `ids: []` per shared account, for each
+  carrying a `Mailbox/get`, a `Calendar/get` and an `AddressBook/get` with `ids: []` per shared account, for each
   domain the server serves and the account claims, split only past `maxCallsInRequest`.
   `accountNotSupportedByMethod`, `accountNotFound` or `forbidden` means the domain is not there
   for this credential; any other method error fails the listing, because a server fault is not
@@ -1183,7 +1200,7 @@ the shares the user has **subscribed** to, so a share appears there once accepte
   each with `domains` naming those that answered. The user's own is left out (a host already
   holds it). The handle is the account id; the account `name` ("usually the primary email
   address") is offered as the address only when it has an address's shape. `Enumerable` is
-  advertised whenever the server serves mail or calendars and an `accounts` map, whatever the
+  advertised whenever the server serves mail, calendars or contacts and an `accounts` map, whatever the
   client is bound to. Resolving an address reads this list (the trait's default), so it costs
   the same request.
 - **Binding is `JmapConfig::with_shared_account(handle)`.** Every domain the bound account
