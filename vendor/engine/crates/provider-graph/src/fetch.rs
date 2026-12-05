@@ -19,16 +19,17 @@ use engine_core::{
     sync::SyncState,
     time::CalendarDate,
 };
-use engine_provider::{KeywordName, PageToken, SyncKind, SyncPage};
+use engine_provider::{KeywordName, MessageDetail, PageToken, SyncKind, SyncPage};
 use serde_json::Value;
 
 use crate::{
     error::GraphError,
     json::{req_str, wrap_id},
+    mail_cursor,
     mailbox_write::is_not_found,
     normalize::{
-        MESSAGE_EXPAND, MESSAGE_SELECT, RECORD_ROLES, WELL_KNOWN_ROLES, apply_roles,
-        folder_from_json, message_from_json, well_known_folder_id,
+        MESSAGE_EXPAND, RECORD_ROLES, WELL_KNOWN_ROLES, apply_roles, folder_from_json,
+        message_from_json, message_select, well_known_folder_id,
     },
     normalize_state::{MESSAGE_STATE_SELECT, names_only_state, state_from_json},
     transport::GraphClient,
@@ -144,20 +145,27 @@ async fn optional_well_known_id(
     }
 }
 
-/// Re-fetches one full message by id (the delta changed-id re-fetch).
-pub(crate) async fn message(
+/// How a listing reads each message: at which detail, and which categories are keywords.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Reading<'a> {
+    pub(crate) detail: MessageDetail,
+    pub(crate) names: &'a [KeywordName],
+}
+
+/// Re-fetches one message by id, at the listing's detail (the delta changed-id re-fetch).
+async fn message(
     client: &GraphClient,
     id: &MessageId,
-    names: &[KeywordName],
+    reading: Reading<'_>,
 ) -> Result<Message, GraphError> {
-    let select = MESSAGE_SELECT.join(",");
+    let select = message_select(reading.detail);
     let doc = client
         .get(&client.url(&format!(
             "/messages/{}?$select={select}&$expand={MESSAGE_EXPAND}",
             id.as_str()
         )))
         .await?;
-    message_from_json(&doc, names)
+    message_from_json(&doc, reading.names)
 }
 
 /// Fetches one message's raw RFC 822 MIME via the `$value` endpoint — the source the
@@ -198,17 +206,25 @@ pub(crate) async fn messages_page(
     cursor: Option<&SyncState>,
     page: Option<&PageToken>,
     floor: Option<CalendarDate>,
-    names: &[KeywordName],
+    reading: Reading<'_>,
     fetch_batch: usize,
 ) -> Result<SyncPage<Message>, GraphError> {
+    let names = reading.names;
     let kind = if cursor.is_none() {
         SyncKind::Snapshot
     } else {
         SyncKind::Delta
     };
+    // `stream_email` hands on only a cursor taken at its own detail.
+    let link = cursor
+        .map(|cursor| {
+            mail_cursor::link(cursor, reading.detail)
+                .ok_or_else(|| GraphError::protocol("a cursor taken at another detail"))
+        })
+        .transpose()?;
     let doc = client
         .get_with_prefer(
-            &page_url(client, folder, cursor, page, floor),
+            &page_url(client, folder, link, page, floor, reading.detail),
             Some(&page_size_prefer(fetch_batch)),
         )
         .await?;
@@ -249,7 +265,7 @@ pub(crate) async fn messages_page(
             message_from_json(entry, names)?
         } else {
             let id = MessageId::new(entry_key(entry)?);
-            match message(client, &id, names).await {
+            match message(client, &id, reading).await {
                 Ok(full) => full,
                 Err(GraphError::Status { status: 404, .. }) => continue,
                 Err(other) => return Err(other),
@@ -263,7 +279,7 @@ pub(crate) async fn messages_page(
 
     let next_page = odata_link(&doc, "@odata.nextLink").map(PageToken::new);
     let next_cursor = match odata_link(&doc, "@odata.deltaLink") {
-        Some(delta) => SyncState::new(delta),
+        Some(delta) => mail_cursor::taken(&delta, reading.detail),
         None => cursor
             .cloned()
             .unwrap_or_else(|| SyncState::new(PENDING_CURSOR)),
@@ -302,22 +318,23 @@ fn page_size_prefer(fetch_batch: usize) -> String {
     format!("odata.maxpagesize={size}")
 }
 
-/// The URL for the next page: a continuation `@odata.nextLink`, else the delta
-/// `cursor` (an `@odata.deltaLink`), else the folder's first `messages/delta` call —
+/// The URL for the next page: a continuation `@odata.nextLink`, else the cursor's
+/// `@odata.deltaLink`, else the folder's first `messages/delta` call —
 /// which, when `floor` is set, carries a `receivedDateTime` window.
 fn page_url(
     client: &GraphClient,
     folder: &MailboxId,
-    cursor: Option<&SyncState>,
+    delta_link: Option<&str>,
     page: Option<&PageToken>,
     floor: Option<CalendarDate>,
+    detail: MessageDetail,
 ) -> String {
     if let Some(page) = page {
         page.as_str().to_owned()
-    } else if let Some(cursor) = cursor {
-        cursor.as_str().to_owned()
+    } else if let Some(link) = delta_link {
+        link.to_owned()
     } else {
-        let select = MESSAGE_SELECT.join(",");
+        let select = message_select(detail);
         let mut path = format!(
             "/mailFolders/{}/messages/delta?$select={select}&$expand={MESSAGE_EXPAND}",
             folder.as_str()
@@ -371,3 +388,7 @@ mod content_tests;
 #[cfg(test)]
 #[path = "fetch_page_size_tests.rs"]
 mod page_size_tests;
+
+#[cfg(test)]
+#[path = "fetch_detail_tests.rs"]
+mod detail_tests;

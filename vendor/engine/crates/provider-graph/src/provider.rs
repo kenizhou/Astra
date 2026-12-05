@@ -23,12 +23,12 @@ use engine_core::{
 use engine_provider::{
     CalendarSync, CalendarWrites, Capabilities, ConnectionInfo, Draft, DraftReceipt, EmailChunk,
     EmailStream, IdentityControls, KeywordName, MailEdit, MailEditReceipt, MailboxEdit,
-    MailboxEditReceipt, MailboxWrites, PageToken, PassMode, Provider, ProviderResult,
-    ReportControls, ReportEvidence, ReportVerdicts, ScopeSync, SenderIdentity, SharedAccount,
-    SharedAccounts, SubmissionReceipt, SyncKind, split_page,
+    MailboxEditReceipt, MailboxWrites, MessageDetail, PageToken, PassMode, Provider,
+    ProviderResult, ReportControls, ReportEvidence, ReportVerdicts, ScopeSync, SenderIdentity,
+    SharedAccount, SharedAccounts, SubmissionReceipt, SyncKind, split_page,
 };
 
-use crate::{categories::Categories, fetch, transport::GraphClient};
+use crate::{categories::Categories, fetch, mail_cursor, transport::GraphClient};
 
 /// The folder list is re-discovered as a snapshot each pass (`GET /me/mailFolders`),
 /// so it carries no provider cursor of its own — like IMAP's folder list.
@@ -52,6 +52,8 @@ pub struct GraphProvider {
     since: Option<CalendarDate>,
     /// The keywords kept as categories ([`GraphProvider::with_keyword_names`]).
     categories: Categories,
+    /// How much of each message a listing reads ([`GraphProvider::with_message_detail`]).
+    detail: MessageDetail,
 }
 
 impl core::fmt::Debug for GraphProvider {
@@ -109,6 +111,7 @@ impl GraphProvider {
                 .with_shared_accounts(SharedAccounts::ByAddress),
             since: None,
             categories: Categories::default(),
+            detail: MessageDetail::Full,
         }
     }
 
@@ -119,6 +122,14 @@ impl GraphProvider {
     #[must_use]
     pub fn with_since(mut self, since: CalendarDate) -> Self {
         self.since = Some(since);
+        self
+    }
+
+    /// Reads `detail` of each message in a listing. A delta link remembers the fields it was
+    /// opened with, so a cursor taken at one detail keeps answering that detail.
+    #[must_use]
+    pub fn with_message_detail(mut self, detail: MessageDetail) -> Self {
+        self.detail = detail;
         self
     }
 
@@ -258,8 +269,11 @@ impl Provider for GraphProvider {
             let mut page_token: Option<PageToken> = None;
             let mut mode: Option<PassMode> = None;
             let mut total: Option<usize> = None;
-            // Shadowed, so an aged-out deltaLink can be dropped and the pass restarted below.
-            let mut cursor = cursor;
+            // Shadowed, so an aged-out deltaLink can be dropped and the pass restarted below. A
+            // cursor taken at another detail is dropped here: its link would go on reading the
+            // fields it was opened with (`mail_cursor`).
+            let mut cursor =
+                cursor.filter(|cursor| mail_cursor::link(cursor, self.detail).is_some());
             let final_cursor = loop {
                 let page = match fetch::messages_page(
                     &self.client,
@@ -267,7 +281,10 @@ impl Provider for GraphProvider {
                     cursor,
                     page_token.as_ref(),
                     floor,
-                    self.categories.names(),
+                    fetch::Reading {
+                        detail: self.detail,
+                        names: self.categories.names(),
+                    },
                     fetch_batch,
                 )
                 .await
