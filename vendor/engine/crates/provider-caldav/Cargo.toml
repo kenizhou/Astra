@@ -13,6 +13,8 @@ engine-core = { workspace = true }
 # transport-neutral (iMIP carries iCalendar over mail on accounts with no CalDAV in
 # the picture at all), so CalDAV is now one of its callers rather than its owner.
 engine-ical = { workspace = true }
+# The vCard parser, writer and patcher, transport-neutral for the same reason.
+engine-vcard = { workspace = true }
 # `http` enables `HttpVersion::from_http`, the one place a reqwest response's version is
 # mapped onto the engine's neutral `HttpVersion` (`ConnectionInfo`).
 engine-provider = { workspace = true, features = ["http"] }
@@ -31,11 +33,17 @@ thiserror = { workspace = true }
 futures-util = { workspace = true }
 # `sync` for the semaphore one provider's multigets share (`multiget::Multigets`).
 tokio = { workspace = true, features = ["sync"] }
+# Names a new object whose `UID` is too long to be its resource name by the UID's hash
+# (`href::resource_name`).
+sha2 = { workspace = true }
 
 [features]
 # Exposes `fuzz_parse` for a cargo-fuzz target driving the iCalendar parser; off
 # in normal builds (mirrors `provider-jmap`).
 fuzzing = []
+# Importing events (`engine_provider::import::CalendarImporter` for `CalDavProvider`): a `PUT` that
+# tells nobody, and a `UID` the calendar already holds answered as already there.
+import = ["engine-provider/import"]
 
 [dev-dependencies]
 # `sync` for the live tests' serialization Mutex (held across awaits); `time` for
@@ -58,6 +66,10 @@ engine-sync = { workspace = true }
 store-sqlite = { workspace = true }
 rustls = { workspace = true }
 provider-jmap = { path = "../provider-jmap" }
+# The live vCard round trip reads its cards through the Graph adapter, from Graph's fixtures, and
+# compares what comes back with what was sent (`engine_vcard::conformance`).
+provider-graph = { path = "../provider-graph" }
+engine-vcard = { workspace = true, features = ["conformance"] }
 
 [lints]
 workspace = true

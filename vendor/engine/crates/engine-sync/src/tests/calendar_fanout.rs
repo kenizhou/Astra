@@ -1,7 +1,8 @@
 //! One provider serving several calendars, each under an event scope of its own: the fan-out
 //! [`sync_calendar`] owns, the collection-tag gate that skips an unchanged calendar, the
-//! forgetting of a calendar that left the list, a failure that stays with its calendar, and a
-//! reconcile that touches only the calendar written to.
+//! forgetting of a calendar that left the list, a failure that stays with its calendar, a
+//! reconcile that touches only the calendar written to, and a calendar expanded under an older
+//! tzdata release.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +26,8 @@ struct FakeDav {
     calendars: Mutex<BTreeMap<CalendarId, DavCalendar>>,
     /// Every calendar whose events were asked for, in order.
     fetched: Mutex<Vec<CalendarId>>,
+    /// Whether reading the calendar list fails.
+    list_fails: Mutex<bool>,
 }
 
 /// An event on the fake server: its id, and the day in March 2026 it starts.
@@ -81,6 +84,10 @@ impl FakeDav {
             .fails = true;
     }
 
+    fn fail_list(&self) {
+        *self.list_fails.lock().unwrap() = true;
+    }
+
     fn take_fetched(&self) -> Vec<CalendarId> {
         core::mem::take(&mut *self.fetched.lock().unwrap())
     }
@@ -91,7 +98,10 @@ impl Provider for FakeDav {
     fn connection_info(&self) -> ConnectionInfo {
         ConnectionInfo::new(Capabilities::none().with_calendars())
     }
+}
 
+#[async_trait::async_trait]
+impl CalendarSync for FakeDav {
     fn calendar_scope(&self, account: &AccountId) -> SyncScope {
         SyncScope::DavCollectionList {
             account: account.clone(),
@@ -110,6 +120,9 @@ impl Provider for FakeDav {
         _account: &AccountId,
         _cursor: Option<&SyncState>,
     ) -> ProviderResult<CalendarListing> {
+        if *self.list_fails.lock().unwrap() {
+            return Err(ProviderError::permanent("503 Service Unavailable"));
+        }
         let calendars = self.calendars.lock().unwrap();
         let listings: Vec<Calendar> = calendars
             .values()
@@ -134,6 +147,7 @@ impl Provider for FakeDav {
         _account: &AccountId,
         calendar: &CalendarId,
         _cursor: Option<&SyncState>,
+        _window: engine_core::time::Horizon,
     ) -> ProviderResult<ScopeSync<Event>> {
         self.fetched.lock().unwrap().push(calendar.clone());
         let held = self.calendars.lock().unwrap().get(calendar).cloned();
@@ -179,6 +193,7 @@ async fn sync(provider: &FakeDav, store: &SqliteStore<ManualClock>) -> crate::Ca
         Duration::from_mins(1),
         horizon("2026-03-01T00:00:00Z", "2026-04-01T00:00:00Z"),
         &zone(),
+        &IgnoreCommits,
     )
     .await
     .unwrap()
@@ -408,6 +423,7 @@ async fn calendars_that_share_one_scope_sync_once() {
         Duration::from_mins(1),
         horizon("2026-03-01T00:00:00Z", "2026-04-01T00:00:00Z"),
         &zone(),
+        &IgnoreCommits,
     )
     .await
     .unwrap();
@@ -415,3 +431,6 @@ async fn calendars_that_share_one_scope_sync_once() {
     assert_eq!(report.scopes.len(), 1);
     assert_eq!(report.scopes[0].calendars.len(), 2);
 }
+
+mod listed;
+mod tzdata;

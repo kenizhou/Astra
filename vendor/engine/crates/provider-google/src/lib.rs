@@ -43,6 +43,7 @@ mod contact_source;
 mod contact_write;
 mod cursor;
 mod drafts;
+mod endpoint;
 mod error;
 mod fetch;
 mod http_transport;
@@ -51,9 +52,12 @@ mod imap_cursor;
 mod imap_labels;
 mod imap_mail;
 mod imap_pass;
+mod imap_sources;
 mod json;
+mod label_counts;
 mod labels_write;
 mod meet_meetings;
+mod message_fetch;
 mod mutate;
 mod named_labels;
 mod normalize;
@@ -61,9 +65,17 @@ mod pass;
 mod provider;
 mod quota;
 mod report;
+mod rules;
+mod rules_apply;
+mod rules_apply_support;
+mod rules_query;
+mod rules_read;
+mod rules_write;
 mod submit;
 mod throttle;
 mod transport;
+mod vacation;
+mod window_listing;
 
 #[cfg(test)]
 mod contact_fixture_tests;
@@ -72,14 +84,18 @@ mod contact_shape_tests;
 #[cfg(test)]
 mod contact_tests;
 #[cfg(test)]
+mod message_detail_tests;
+#[cfg(test)]
+mod rules_fake;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod write_outcome_tests;
 
-pub use cal_fetch::CalendarWindow;
 pub use calendar::GoogleCalendarProvider;
 pub use contact::GoogleContactProvider;
 pub use contact_source::GoogleContactSource;
+pub use endpoint::GoogleEndpoint;
 pub use error::GoogleError;
 pub use meet_meetings::MeetMeetings;
 pub use provider::GmailProvider;

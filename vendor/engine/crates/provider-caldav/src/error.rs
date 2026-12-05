@@ -8,7 +8,7 @@
 //! The status mapping follows the WebDAV/CalDAV RFCs (4918 §11, 4791, 6578 §3.2).
 
 use engine_core::error::FailureClass;
-use engine_provider::ProviderError;
+use engine_provider::{ProviderError, ServerText};
 
 /// A CalDAV protocol or transport failure.
 #[derive(Debug, thiserror::Error)]
@@ -19,14 +19,15 @@ pub enum CalDavError {
     #[error("CalDAV transport error: {0}")]
     Transport(#[from] engine_http::SendError),
 
-    /// The server returned a non-success HTTP status. The body is captured for
-    /// diagnostics and for detecting the RFC 6578 `valid-sync-token` precondition.
-    #[error("CalDAV HTTP {status}: {body}")]
+    /// The server returned a non-success HTTP status. The body is kept, for detecting the
+    /// RFC 6578 `valid-sync-token` precondition and the like, but shown nowhere
+    /// ([`ServerText`]): it can echo what the request carried.
+    #[error("CalDAV HTTP {status}")]
     Status {
         /// The HTTP status code.
         status: u16,
         /// The response body (possibly a WebDAV `DAV:error` document).
-        body: String,
+        body: ServerText,
         /// When the server said to come back, from [`engine_http::Sent::stated_wait`]. Stalwart
         /// names one on a quota refusal (`Retry-After: 2688` on a full blob store); no DAV
         /// RFC requires it, so this is frequently `None` and a derived backoff decides.
@@ -46,12 +47,43 @@ pub enum CalDavError {
     #[error("malformed CalDAV response: {0}")]
     Protocol(String),
 
+    /// A listing the server cut short, which cannot be continued: it stopped at a limit
+    /// (a `507` for the request-URI, RFC 6578 §3.6) and gave no token to ask for the rest with,
+    /// or kept answering the same page. What came back is a part of the collection, and a host
+    /// that took it for all would delete the rest. Permanent: asking again meets the same limit.
+    #[error("the server listed only part of the collection: {0}")]
+    Incomplete(String),
+
+    /// A create (`PUT` with `If-None-Match: *`) answered with a `2xx` other than `201`, after which
+    /// nothing is at the address: the server stored no object of its own. Yahoo's CardDAV folds a
+    /// card into another of the same name so (YAHOO-19). Permanent: sent again, it is folded again.
+    /// Carries the status the server answered.
+    #[error("the server answered the create with HTTP {0} and stored nothing")]
+    NotStored(u16),
+
     /// The server asked for credentials only in schemes this account's credential cannot answer:
-    /// a `401` whose challenges are all, say, `Digest` or `Negotiate` for a password, or `Basic`
-    /// for a token. The credential was never sent, so this says nothing about whether it is good,
-    /// and asking the person for it again would not help. Carries the schemes offered.
+    /// a `401` whose challenges are all, say, `Digest` or `Negotiate`, or `Bearer` for a password;
+    /// the credential was never sent. Or it asked for `Basic` and refused the token it was given
+    /// (a token answers `Basic`, since Google asks so and takes one, GOOGLE-5) with another
+    /// challenge that does not ask for one. Either way this says nothing about whether the
+    /// credential is good, and asking the person for it again would not help. Carries the schemes
+    /// offered.
     #[error("the server asks for an authentication method this account cannot use: {0}")]
     UnsupportedAuthentication(String),
+
+    /// The credential could not be presented, or not replaced: the account's
+    /// [`CredentialSource`](engine_provider::CredentialSource) did not permit the origin, had no
+    /// credential to give, or did not answer within the request's deadline; the engine refused
+    /// the origin (plaintext HTTP, except to loopback from an account configured there), whether
+    /// configured or one discovery would move to; or the credential is of a kind HTTP cannot
+    /// present (an administrator acting as another account). In each of those nothing was sent.
+    /// When the source fails as it is asked to replace a credential the server refused with a
+    /// `401`, a request was sent and refused, and this takes the `401`'s place. Classified as the
+    /// source classified it, and `Permanent` for a refusal. As a [`ProviderError`] it is the
+    /// source's own, which says that no credential could be had
+    /// ([`ProviderError::is_credential_failure`]).
+    #[error("no credential to present: {0}")]
+    Credential(ProviderError),
 
     /// A write that may have been applied: its request may have reached the server and no
     /// answer of the server's own came back. Becomes [`ProviderError::needs_confirmation`].
@@ -74,7 +106,7 @@ impl CalDavError {
     pub(crate) fn status(status: u16, body: impl Into<String>) -> Self {
         Self::Status {
             status,
-            body: body.into(),
+            body: ServerText::from(body.into()),
             retry_after: None,
         }
     }
@@ -107,6 +139,11 @@ impl CalDavError {
         Self::Ical(detail.into())
     }
 
+    /// Builds a [`CalDavError::Incomplete`].
+    pub(crate) fn incomplete(detail: impl Into<String>) -> Self {
+        Self::Incomplete(detail.into())
+    }
+
     /// Builds a [`CalDavError::Protocol`].
     pub(crate) fn protocol(detail: impl Into<String>) -> Self {
         Self::Protocol(detail.into())
@@ -128,7 +165,10 @@ impl CalDavError {
             Self::Xml(_)
             | Self::Ical(_)
             | Self::Protocol(_)
+            | Self::Incomplete(_)
+            | Self::NotStored(_)
             | Self::UnsupportedAuthentication(_)
+            | Self::Credential(_)
             | Self::Unconfirmed(_) => false,
         };
         if unknown {
@@ -143,7 +183,7 @@ impl CalDavError {
     pub fn failure_class(&self) -> FailureClass {
         match self {
             Self::Transport(e) => transport_class(e),
-            Self::Status { status, body, .. } => status_class(*status, body),
+            Self::Status { status, body, .. } => status_class(*status, body.as_str()),
             // A malformed response/object is a protocol-level incompatibility:
             // retrying the same request will not fix it.
             // An authentication method the credential cannot answer is permanent too: neither
@@ -151,7 +191,12 @@ impl CalDavError {
             Self::Xml(_)
             | Self::Ical(_)
             | Self::Protocol(_)
+            | Self::Incomplete(_)
+            | Self::NotStored(_)
             | Self::UnsupportedAuthentication(_) => FailureClass::Permanent,
+            // The source's own class: a broker that is down is retried, consent that is gone is
+            // the person's to give again.
+            Self::Credential(source) => source.class(),
             // Never retried as it stands: the first attempt may have landed.
             Self::Unconfirmed(_) => FailureClass::InvalidState,
         }
@@ -174,6 +219,10 @@ fn status_class(status: u16, body: &str) -> FailureClass {
         // Stalwart's concurrency refusal, which the send funnel has already waited out and is
         // still a throttle when it gives up (`throttle.rs`).
         400 if crate::throttle::is_concurrency_limit(body) => FailureClass::RateLimited,
+        // A `412` naming a CalDAV or CardDAV precondition is the server refusing the object
+        // itself, which is how Stalwart refuses one (`docs/spec-deviations.md`, STALWART-2):
+        // sending it again is refused again.
+        412 if crate::write_refusal::names_object_precondition(body) => FailureClass::Permanent,
         // `412 Precondition Failed` is an `If-Match`/ETag write conflict (RFC 4791
         // §5.3.2); a `409 Conflict` without the sync-token precondition is a
         // write-ordering conflict.
@@ -205,8 +254,19 @@ impl From<reqwest::Error> for CalDavError {
     }
 }
 
+impl From<engine_provider::CredentialFailure> for CalDavError {
+    fn from(failure: engine_provider::CredentialFailure) -> Self {
+        Self::Credential(failure.into_error())
+    }
+}
+
 impl From<CalDavError> for ProviderError {
     fn from(err: CalDavError) -> Self {
+        // The source's own error, passed through as it gave it: its class, and a rate limit's
+        // instant with it.
+        if let CalDavError::Credential(source) = err {
+            return source;
+        }
         let detail = err.to_string();
         err.into_provider_error(detail)
     }
@@ -216,8 +276,11 @@ impl CalDavError {
     /// This failure as a [`ProviderError`] saying `detail`: the classification is this
     /// error's whatever the words, so a caller that names its own service (Talk) keeps it.
     pub(crate) fn into_provider_error(self, detail: String) -> ProviderError {
+        if let CalDavError::Credential(source) = self {
+            return source;
+        }
         if matches!(self, CalDavError::Unconfirmed(_)) {
-            return ProviderError::needs_confirmation(detail).with_source(self);
+            return self.carrying(ProviderError::needs_confirmation(detail));
         }
         let class = self.failure_class();
         // A rate limit is the one class that carries *when*: the outbox obeys a provider's
@@ -227,9 +290,60 @@ impl CalDavError {
         } else {
             ProviderError::new(class, detail)
         };
-        error.with_source(self)
+        self.carrying(error)
     }
 }
+
+impl CalDavError {
+    /// This failure as a [`ProviderError`] that says what kind of failure it was and nothing
+    /// else: its class, an HTTP status, and `what` the caller was doing.
+    ///
+    /// For the import and collection paths, whose errors reach a host's logs and reports: a
+    /// server's error text can echo what it was sent (an event's summary, a card's name), so
+    /// neither it nor this error is attached. The classification is the same as
+    /// [`From<CalDavError>`](ProviderError)'s, rate-limit wait and unconfirmed write included.
+    pub(crate) fn content_free(self, what: &str) -> ProviderError {
+        let detail = match &self {
+            Self::Status { status, .. } => format!("{what}: the server answered HTTP {status}"),
+            Self::Transport(_) => format!("{what}: the exchange with the server failed"),
+            Self::Xml(_) | Self::Protocol(_) => {
+                format!("{what}: the server's answer was malformed")
+            }
+            Self::Incomplete(_) => format!("{what}: the server listed only part of the collection"),
+            Self::NotStored(status) => {
+                format!("{what}: the server answered HTTP {status} and stored nothing")
+            }
+            Self::Ical(_) => format!("{what}: the object is not valid iCalendar"),
+            Self::UnsupportedAuthentication(_) => {
+                format!("{what}: the server asks for an authentication method this account lacks")
+            }
+            Self::Credential(_) => format!("{what}: no credential could be presented"),
+            Self::Unconfirmed(_) => {
+                format!("{what}: no answer came back, so it may have been applied")
+            }
+        };
+        // The source's facts (its class, a rate limit's instant, that no credential could be
+        // had); its words are its own, and stay out of a report that must carry no server or
+        // broker text.
+        if let Self::Credential(source) = &self {
+            return source.reworded(detail);
+        }
+        let cause = self.cause();
+        if matches!(self, Self::Unconfirmed(_)) {
+            return ProviderError::needs_confirmation(detail).with_cause(cause);
+        }
+        let class = self.failure_class();
+        if class == FailureClass::RateLimited {
+            return ProviderError::rate_limited(detail, self.retry_after().map(Into::into))
+                .with_cause(cause);
+        }
+        ProviderError::new(class, detail).with_cause(cause)
+    }
+}
+
+#[cfg(test)]
+#[path = "error_cause_tests.rs"]
+mod cause_tests;
 
 #[cfg(test)]
 mod tests {
@@ -315,6 +429,40 @@ mod tests {
             CalDavError::protocol("response without href").failure_class(),
             FailureClass::Permanent
         );
+    }
+
+    /// Every kind of failure keeps its class and says nothing the server said.
+    #[test]
+    fn a_content_free_error_keeps_the_class_and_drops_the_words() {
+        let said = "SUMMARY:private";
+        let cases = [
+            (CalDavError::status(404, said), FailureClass::Permanent),
+            (CalDavError::xml(said), FailureClass::Permanent),
+            (CalDavError::protocol(said), FailureClass::Permanent),
+            (CalDavError::ical(said), FailureClass::Permanent),
+            (
+                CalDavError::UnsupportedAuthentication(said.to_owned()),
+                FailureClass::Permanent,
+            ),
+            (
+                CalDavError::Transport(engine_http::SendError::withheld(said.to_owned())),
+                FailureClass::Retryable,
+            ),
+        ];
+        for (error, class) in cases {
+            let quiet = error.content_free("importing");
+            assert_eq!(quiet.class(), class);
+            assert!(!quiet.detail().contains("private"), "{}", quiet.detail());
+            assert!(std::error::Error::source(&quiet).is_none());
+        }
+        let wait = core::time::Duration::from_secs(31);
+        let throttled = CalDavError::status(429, said)
+            .with_retry_after(Some(wait))
+            .content_free("importing");
+        assert_eq!(throttled.class(), FailureClass::RateLimited);
+        assert!(throttled.retry_after().is_some());
+        let lost = CalDavError::Unconfirmed(Box::new(CalDavError::status(504, said)));
+        assert!(lost.content_free("importing").requires_confirmation());
     }
 
     #[test]

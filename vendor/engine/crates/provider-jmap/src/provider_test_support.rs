@@ -17,12 +17,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use engine_core::ids::BlobId;
 use reqwest::Url;
 use serde_json::{Value, json};
 
 use super::*;
+// What the sibling test modules named through `provider`'s imports before the adapter handle
+// moved to `crate::adapter`; they reach them through this module's glob.
+pub(crate) use crate::{error::JmapError, executor::Executor, request::Request};
 use crate::{
-    request::Response,
+    response::Response,
     session::{Session, SessionUrlPolicy},
 };
 
@@ -38,6 +42,8 @@ pub(crate) struct FakeExecutor {
     /// *shape*, since the canned response is served regardless.
     pub(crate) requests: Mutex<Vec<Value>>,
     download_body: Option<Vec<u8>>,
+    /// Bodies served for one blob each, before `download_body`: `(blob id, body)`.
+    blob_bodies: Vec<(String, Vec<u8>)>,
     pub(crate) download_urls: Mutex<Vec<String>>,
     /// Canned `blobId`s returned by successive `upload` calls (FIFO); records the
     /// (url, media_type, bytes) it was asked to upload for assertions.
@@ -107,6 +113,7 @@ impl FakeExecutor {
             responses: Mutex::new(parsed),
             requests: Mutex::new(Vec::new()),
             download_body: None,
+            blob_bodies: Vec::new(),
             download_urls: Mutex::new(Vec::new()),
             upload_blob_ids: Mutex::new(VecDeque::new()),
             uploads: Mutex::new(Vec::new()),
@@ -149,6 +156,12 @@ impl FakeExecutor {
         self
     }
 
+    /// Serves `body` for the blob `blob` alone, every other blob getting `with_download_body`'s.
+    pub(crate) fn with_blob_body(mut self, blob: &str, body: &[u8]) -> Self {
+        self.blob_bodies.push((blob.to_owned(), body.to_vec()));
+        self
+    }
+
     /// Serves `blob_ids` (FIFO) as the results of successive `upload` calls.
     pub(crate) fn with_upload_blob_ids(
         self,
@@ -174,12 +187,16 @@ impl Executor for FakeExecutor {
 
     async fn download(&self, url: &str) -> Result<Vec<u8>, JmapError> {
         self.download_urls.lock().unwrap().push(url.to_owned());
-        self.download_body
-            .clone()
+        let blob = |id: &str| url.contains(&format!("/{id}/"));
+        self.blob_bodies
+            .iter()
+            .find(|(id, _)| blob(id))
+            .map(|(_, body)| body.clone())
+            .or_else(|| self.download_body.clone())
             .ok_or_else(|| JmapError::status(404, "no blob"))
     }
 
-    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<String, JmapError> {
+    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<BlobId, JmapError> {
         self.uploads
             .lock()
             .unwrap()
@@ -188,6 +205,7 @@ impl Executor for FakeExecutor {
             .lock()
             .unwrap()
             .pop_front()
+            .map(|id| BlobId::try_from(id.as_str()).expect("a canned blob id"))
             .ok_or_else(|| JmapError::status(413, "no upload slot"))
     }
 
@@ -219,7 +237,7 @@ impl Executor for Arc<FakeExecutor> {
         (**self).download(url).await
     }
 
-    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<String, JmapError> {
+    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<BlobId, JmapError> {
         (**self).upload(url, media_type, bytes).await
     }
 
@@ -254,4 +272,19 @@ pub(crate) fn message_with_blob(id: &str, blob: &str) -> engine_core::mail::Mess
     );
     message.blob_id = Some(BlobId::try_from(blob).unwrap());
     message
+}
+
+/// Carol's scripts with the reply's state beside them, as the adapter lists them for the rules
+/// and the reply: the captured `SieveScript/get` (`sieve_get_rules_and_reply_response.json`, the
+/// rules running, the reply's script beside them) and the `VacationResponse/get` answer at the
+/// same state, as Stalwart answers both in one request
+/// (`sieve_listing_with_reply_state_response.json`).
+pub(crate) fn sieve_listing() -> Value {
+    let mut doc = fixture("sieve_get_rules_and_reply_response.json");
+    let state = doc["methodResponses"][0][1]["state"].clone();
+    let mut reply =
+        fixture("sieve_listing_with_reply_state_response.json")["methodResponses"][1].clone();
+    reply[1]["state"] = state;
+    doc["methodResponses"].as_array_mut().unwrap().push(reply);
+    doc
 }

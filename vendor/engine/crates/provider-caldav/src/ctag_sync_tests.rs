@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use engine_core::{
-    ids::{AccountId, CalendarId},
+    ids::AccountId,
     sync::{SyncState, SyncUpdate},
 };
 use engine_provider::{ContactSourceSync, ContactsProvider, IgnoreConnectSteps};
@@ -14,9 +14,10 @@ use crate::{
     CalDavError, CardDavProvider,
     carddav_tests::{BOOKS, PRINCIPAL},
     ctag_sync::refuses_sync_collection,
+    dav_ids::DavCalendarId,
     multiget::Multigets,
     sync::sync_events,
-    test_support::{Replay, ok, options, status},
+    test_support::{Replay, dav, ok, options, status},
     transport::DavMethod,
 };
 
@@ -60,8 +61,8 @@ N:Lovelace;Ada;;;
 END:VCARD
 </C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
 
-fn calendar() -> CalendarId {
-    CalendarId::try_from(CALENDAR).unwrap()
+fn calendar() -> DavCalendarId {
+    DavCalendarId::from(dav(CALENDAR))
 }
 
 #[tokio::test]
@@ -73,7 +74,7 @@ async fn a_calendar_whose_sync_answer_has_no_token_is_read_through_its_ctag() {
         ok(EVENT),
     ]);
 
-    let result = sync_events(&exec, &Multigets::default(), CALENDAR, &calendar(), None)
+    let result = sync_events(&exec, &Multigets::default(), &calendar(), None)
         .await
         .unwrap();
 
@@ -86,7 +87,7 @@ async fn a_calendar_whose_sync_answer_has_no_token_is_read_through_its_ctag() {
         1,
         "the collection's own entry is not a member"
     );
-    assert_eq!(result.next_cursor.as_str(), "ctag:c-1");
+    assert_eq!(result.next_cursor.as_str(), "dav1:ctag:c-1");
     let reads = exec.reads();
     let steps: Vec<_> = reads
         .iter()
@@ -97,9 +98,17 @@ async fn a_calendar_whose_sync_answer_has_no_token_is_read_through_its_ctag() {
         [
             (DavMethod::Report, "1"),
             (DavMethod::Propfind, "0"),
-            (DavMethod::Propfind, "1"),
+            (DavMethod::Report, "1"),
             (DavMethod::Report, "1"),
         ]
+    );
+    // The members are listed by a query over all time: Yahoo's Depth 1 `PROPFIND` lists only the
+    // events of a window around today (YAHOO-20).
+    let members = &reads[2].3;
+    assert!(members.contains("<c:calendar-query"), "{members}");
+    assert!(
+        members.contains(r#"<c:time-range start="00010101T000000Z" end="99991231T235959Z"/>"#),
+        "{members}"
     );
     let multiget = &reads[3].3;
     assert!(multiget.contains("<c:calendar-multiget"), "{multiget}");
@@ -112,17 +121,11 @@ async fn a_calendar_whose_sync_answer_has_no_token_is_read_through_its_ctag() {
 #[tokio::test]
 async fn a_calendar_held_by_its_ctag_asks_only_for_the_ctag_while_it_stands_still() {
     let exec = Replay::new(vec![ok(&ctag(CALENDAR, "c-1"))]);
-    let cursor = SyncState::new("ctag:c-1");
+    let cursor = SyncState::new("dav1:ctag:c-1");
 
-    let result = sync_events(
-        &exec,
-        &Multigets::default(),
-        CALENDAR,
-        &calendar(),
-        Some(&cursor),
-    )
-    .await
-    .unwrap();
+    let result = sync_events(&exec, &Multigets::default(), &calendar(), Some(&cursor))
+        .await
+        .unwrap();
 
     assert!(
         matches!(&result.update, SyncUpdate::Delta { changed, removed, .. }
@@ -138,21 +141,15 @@ async fn a_calendar_whose_ctag_moved_is_read_again_in_full() {
         ok(&listing(CALENDAR, "a.ics")),
         ok(EVENT),
     ]);
-    let cursor = SyncState::new("ctag:c-1");
+    let cursor = SyncState::new("dav1:ctag:c-1");
 
-    let result = sync_events(
-        &exec,
-        &Multigets::default(),
-        CALENDAR,
-        &calendar(),
-        Some(&cursor),
-    )
-    .await
-    .unwrap();
+    let result = sync_events(&exec, &Multigets::default(), &calendar(), Some(&cursor))
+        .await
+        .unwrap();
 
     // A snapshot, so whatever the listing no longer names is removed.
     assert!(result.is_snapshot());
-    assert_eq!(result.next_cursor.as_str(), "ctag:c-2");
+    assert_eq!(result.next_cursor.as_str(), "dav1:ctag:c-2");
 }
 
 #[tokio::test]
@@ -192,7 +189,7 @@ async fn an_address_book_refusing_sync_collection_with_a_400_is_read_through_its
         1,
         "the address book's own entry is not a member"
     );
-    assert_eq!(sync.next_cursor.as_str(), "ctag:b-1");
+    assert_eq!(sync.next_cursor.as_str(), "dav1:ctag:b-1");
     let reads = replay.reads();
     let multiget = &reads[reads.len() - 1].3;
     assert!(
@@ -248,4 +245,86 @@ fn an_unsupported_report_precondition_is_a_refusal() {
             ));
         }
     }
+}
+
+/// A server that refuses the query over all time (one that cannot read a range from year 1) is
+/// listed by the `PROPFIND` every server answers, as before the query: no worse than it was.
+#[tokio::test]
+async fn a_calendar_whose_server_refuses_the_query_is_listed_by_propfind() {
+    for refusal in [400, 403, 405, 501, 500] {
+        let exec = Replay::new(vec![
+            ok(NO_SYNC_TOKEN),
+            ok(&ctag(CALENDAR, "c-1")),
+            status(refusal, ""),
+            ok(&listing(CALENDAR, "a.ics")),
+            ok(EVENT),
+        ]);
+        let result = sync_events(&exec, &Multigets::default(), &calendar(), None)
+            .await
+            .unwrap_or_else(|err| panic!("{refusal}: {err}"));
+        let SyncUpdate::Snapshot { objects, .. } = &result.update else {
+            panic!("a CTag read is a snapshot");
+        };
+        assert_eq!(objects.len(), 1, "{refusal}");
+        let steps: Vec<_> = exec
+            .reads()
+            .iter()
+            .map(|(method, _, depth, _)| (*method, depth.clone()))
+            .collect();
+        assert_eq!(steps[3], (DavMethod::Propfind, "1".to_owned()), "{refusal}");
+    }
+    // A throttle is no refusal of the query: it is the pass's error.
+    let exec = Replay::new(vec![
+        ok(NO_SYNC_TOKEN),
+        ok(&ctag(CALENDAR, "c-1")),
+        status(429, ""),
+    ]);
+    assert!(
+        sync_events(&exec, &Multigets::default(), &calendar(), None)
+            .await
+            .is_err()
+    );
+}
+
+/// Yahoo's calendar: a sync answered with no token (YAHOO-2), so the CTag path reads it, and a
+/// Depth 1 `PROPFIND` that lists only the events near today (YAHOO-20,
+/// `tests/fixtures/yahoo/cal-window-propfind.xml`). The query over all time lists every event,
+/// from 1950 to 2150 and a series begun in 1990, and the multiget reads each, the two Yahoo lists
+/// doubly encoded included.
+#[tokio::test]
+async fn a_yahoo_calendar_is_read_whole_through_its_ctag() {
+    const COLLECTION: &str = "/dav/a0b1c2d3e4f5g6h7i8j9k0l1m2n3o4p5q6r7s8t9/Calendar/307/";
+    let exec = Replay::new(vec![
+        ok(NO_SYNC_TOKEN),
+        ok(&ctag(COLLECTION, "c-1")),
+        ok(include_str!("../tests/fixtures/yahoo/cal-query-wide.xml")),
+        ok(include_str!(
+            "../tests/fixtures/yahoo/cal-multiget-wide.xml"
+        )),
+    ]);
+    let result = sync_events(
+        &exec,
+        &Multigets::default(),
+        &DavCalendarId::from(dav(COLLECTION)),
+        None,
+    )
+    .await
+    .unwrap();
+    let SyncUpdate::Snapshot { objects, .. } = &result.update else {
+        panic!("a CTag read is a snapshot");
+    };
+    let mut uids: Vec<&str> = objects.iter().map(|event| event.uid.as_str()).collect();
+    uids.sort_unstable();
+    assert_eq!(
+        uids,
+        [
+            "p+q",
+            "r1950",
+            "r2010",
+            "r2150",
+            "rnow",
+            "rrecur1990",
+            "x@example.org"
+        ]
+    );
 }

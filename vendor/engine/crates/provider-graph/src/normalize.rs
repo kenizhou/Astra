@@ -9,19 +9,19 @@
 //! state axis. `internetMessageId` is preserved (bracket-stripped) as a threading
 //! hint, never identity.
 //!
-//! Two Graph realities (captured — see `tests/fixtures/README.md`): a personal
-//! `mailFolder` carries **no** `wellKnownName` and a **localized** `displayName`,
-//! so [`MailboxRole`] is resolved by matching folder ids against the well-known
-//! aliases ([`apply_roles`]), never by name; and an incremental `delta` returns
+//! Two Graph realities (captured — see `tests/fixtures/README.md`): a `mailFolder`'s
+//! `wellKnownName` is not in v1.0's schema (selecting it `400`s) and its `displayName`
+//! is **localized**, so [`MailboxRole`] is resolved by matching folder ids against the
+//! well-known aliases ([`apply_roles`]), never by name; and an incremental `delta` returns
 //! **partial** message objects, so [`message_from_json`] is only ever fed a *full*
 //! object (a snapshot entry or a re-fetched changed message), never a delta partial.
 
 use engine_core::{
     ids::{MailboxId, MessageId, MessageIdHeader, ThreadId},
-    mail::{EmailAddress, Mailbox, MailboxRole, Message, ThreadRef},
+    mail::{EmailAddress, Importance, Mailbox, MailboxRole, Message, ThreadRef},
     membership::Memberships,
 };
-use engine_provider::KeywordName;
+use engine_provider::{KeywordName, MessageDetail};
 use serde_json::Value;
 
 use crate::{
@@ -30,9 +30,6 @@ use crate::{
     normalize_state::{keywords_from_json, revisions},
 };
 
-/// The message properties the provider requests via `$select` — exactly the fields
-/// [`message_from_json`] reads. Tier-1 metadata: the body/MIME are fetched on
-/// demand, not here.
 /// The `$expand` that carries attachment sizes alongside the metadata, so a size estimate costs
 /// no extra request. Accepted on the **delta** endpoint, which is what makes it usable at all.
 pub(crate) const MESSAGE_EXPAND: &str = "attachments($select=size)";
@@ -86,7 +83,8 @@ fn estimated_size(value: &Value) -> Option<u64> {
     (total > 0).then(|| total.saturating_mul(4) / 3 + BODY_ALLOWANCE)
 }
 
-/// The message properties every sync reads.
+/// The message properties a [`MessageDetail::Full`] listing reads: the fields
+/// [`message_from_json`] reads. The body and MIME are fetched on demand, not here.
 ///
 /// **Keep the recipients in it.** Graph resolves `sender` to an SMTP address only when the
 /// recipients are selected alongside it: live, a message sent on behalf of a shared mailbox read
@@ -113,7 +111,34 @@ pub(crate) const MESSAGE_SELECT: &[&str] = &[
     "categories",
     "bodyPreview",
     "changeKey",
+    "importance",
 ];
+
+/// The message properties a [`MessageDetail::Identity`] listing reads: identity and state, and
+/// none of the recipients. Exchange reads each message's recipient list for a page that selects
+/// one; live, that made a 512-message page about six times slower (`graph.md`). `sender` is left
+/// out with them, since without the recipients Graph names a delegate sender by X.500.
+const MESSAGE_IDENTITY_SELECT: &[&str] = &[
+    "id",
+    "internetMessageId",
+    "parentFolderId",
+    "receivedDateTime",
+    "isRead",
+    "isDraft",
+    "flag",
+    "categories",
+    "lastModifiedDateTime",
+    "changeKey",
+];
+
+/// The `$select` a listing at `detail` sends.
+pub(crate) fn message_select(detail: MessageDetail) -> String {
+    match detail {
+        MessageDetail::Identity => MESSAGE_IDENTITY_SELECT,
+        _ => MESSAGE_SELECT,
+    }
+    .join(",")
+}
 
 /// The well-known mail-folder aliases that map to a normalized [`MailboxRole`].
 ///
@@ -127,6 +152,19 @@ pub(crate) const WELL_KNOWN_ROLES: &[(&str, MailboxRole)] = &[
     ("sentitems", MailboxRole::Sent),
     ("deleteditems", MailboxRole::Trash),
     ("junkemail", MailboxRole::Junk),
+];
+
+/// The well-known folders Exchange keeps for itself, which hold no mail the user filed: Sync
+/// Issues and the three folders under it (its bookkeeping), and Conversation History (the chats
+/// it stored as messages). Resolved like [`WELL_KNOWN_ROLES`], except that an alias answering
+/// that the folder is absent *or not the caller's to see* only leaves the role unassigned: the
+/// roles are information about a folder, and a folder list never fails for want of one.
+pub(crate) const RECORD_ROLES: &[(&str, MailboxRole)] = &[
+    ("syncissues", MailboxRole::ServerRecords),
+    ("conflicts", MailboxRole::ServerRecords),
+    ("localfailures", MailboxRole::ServerRecords),
+    ("serverfailures", MailboxRole::ServerRecords),
+    ("conversationhistory", MailboxRole::ChatHistory),
 ];
 
 /// Normalizes one Graph `mailFolder` into a **roleless** [`Mailbox`].
@@ -152,9 +190,14 @@ pub(crate) fn folder_from_json(
         }
         None => None,
     };
-    // `unreadItemCount` rides along on the default `mailFolder` projection — the
-    // list and the delta both carry it, so it costs no extra request. A payload
-    // that omits it leaves the count absent rather than zeroing it.
+    // `unreadItemCount` and `totalItemCount` ride along on the default `mailFolder`
+    // projection — the list and the delta both carry them, so they cost no extra request
+    // (`mail_folder_requests_select_nothing`). A payload that omits one leaves the count
+    // absent rather than zeroing it.
+    mailbox.total_count = value
+        .get("totalItemCount")
+        .and_then(Value::as_u64)
+        .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
     mailbox.unread_count = value
         .get("unreadItemCount")
         .and_then(Value::as_u64)
@@ -224,6 +267,10 @@ pub(crate) fn message_from_json(
     envelope.to = recipients(value, "toRecipients");
     envelope.cc = recipients(value, "ccRecipients");
     envelope.bcc = recipients(value, "bccRecipients");
+    // Exchange folds a received message's `Importance` and `X-Priority` into this one property.
+    envelope.importance = opt_str(value, "importance")
+        .and_then(Importance::parse)
+        .unwrap_or_default();
     if let Some(header) = message_id_header(value)? {
         envelope.message_id = vec![header];
     }
@@ -274,9 +321,13 @@ fn message_id_header(value: &Value) -> Result<Option<MessageIdHeader>, GraphErro
     }
     MessageIdHeader::new(trimmed)
         .map(Some)
-        .map_err(|e| GraphError::protocol(format!("bad internetMessageId {raw:?}: {e}")))
+        .map_err(|e| GraphError::protocol(format!("bad internetMessageId: {e}")))
 }
 
 #[cfg(test)]
 #[path = "normalize_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "importance_shapes_tests.rs"]
+mod importance_shapes_tests;

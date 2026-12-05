@@ -34,7 +34,7 @@
 //! Stalwart's own handling of it changed under us, and neither state changes the above.
 //! v0.16.11 through v0.16.13 parsed `ifInState` and never compared it (a stale-state `/set`
 //! was applied and returned a fresh `newState`, where RFC 8620 §5.3 requires a
-//! `stateMismatch`); v0.16.14 fixed that, and the harness pins v1.0.2 — so a
+//! `stateMismatch`); v0.16.14 fixed that, and the harness pins v1.2.1 — so a
 //! stale-but-well-formed token is refused with `stateMismatch` and the write does not land on
 //! the server our live tests meet. Which only sharpens reason 2: the probe's state had moved
 //! because of an edit to a *different* property of a *different* event, exactly the spurious
@@ -56,6 +56,7 @@ use crate::{
     executor::{Executor, write},
     participant_identity::organiser_participant_id,
     request::{Request, capability},
+    uid_lookup,
 };
 
 /// The creation id for the single object a create posts. RFC 8620 §5.3 scopes it to the
@@ -133,7 +134,21 @@ pub(crate) async fn create_event(
     let result = write(executor, &req, &call).await?;
 
     if let Some(refusal) = set_refusal(&result, "notCreated", CREATION_ID) {
-        return Err(JmapError::refused(CREATION_ID, refusal).after_write());
+        let filter = json!({
+            "uid": draft.uid.as_str(),
+            "inCalendar": draft.calendar.as_str(),
+        });
+        let refusal = uid_lookup::create_refusal(
+            executor,
+            &[capability::CORE, capability::CALENDARS],
+            "CalendarEvent",
+            calendar_account,
+            filter,
+            CREATION_ID,
+            refusal,
+        )
+        .await;
+        return Err(refusal.after_write());
     }
     // The server-assigned id is the whole point of the `created` map; a create the server
     // neither confirmed nor rejected may or may not exist, never a silent success.

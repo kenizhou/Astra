@@ -14,13 +14,18 @@
 //! - a delete is `labels.delete` of the folder and every label beneath it. Gmail keeps the mail in
 //!   All Mail, so nothing is destroyed.
 //!
-//! A system label (`INBOX`, `TRASH`, …) and the synthetic All Mail are not the user's to change,
-//! and refusing them here means nothing is sent that Gmail would refuse anyway.
+//! A system label (`INBOX`, `TRASH`, …) and the synthetic archive home are not the user's to
+//! change, and refusing them here means nothing is sent that Gmail would refuse anyway. For the
+//! same reason no create gives a label a role: Gmail's role folders are its system labels, which
+//! exist already, so a create that asks for one is refused before any request
+//! ([`MailboxEdit::role_as`], on the provider's own capabilities).
 
 use std::collections::{BTreeSet, HashSet};
 
 use engine_core::ids::MailboxId;
-use engine_provider::{MailboxEdit, MailboxEditReceipt, ProviderError, ProviderResult};
+use engine_provider::{
+    Capabilities, MailboxEdit, MailboxEditReceipt, ProviderError, ProviderResult,
+};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::{Value, json};
 
@@ -58,16 +63,25 @@ struct Label {
 /// # Errors
 ///
 /// A classified [`ProviderError`]: a label that is gone, or a name another label already has,
-/// is a [`Conflict`](engine_core::error::FailureClass::Conflict); a system label is
+/// is a [`Conflict`](engine_core::error::FailureClass::Conflict); a system label, and a name
+/// that is empty or carries `/` (refused before any request), are
 /// [`InvalidState`](engine_core::error::FailureClass::InvalidState); the rest map from the
 /// HTTP status.
 pub(crate) async fn edit(
     client: &GoogleClient,
     edit: &MailboxEdit,
+    capabilities: &Capabilities,
 ) -> ProviderResult<MailboxEditReceipt> {
+    // No label is given a role: the provider's own capability is the gate.
+    edit.role_as(capabilities, |_| None)?;
+    if let MailboxEdit::Create { name, .. } | MailboxEdit::Update { name, .. } = edit {
+        own_name(name)?;
+    }
     let all = labels(client).await?;
     match edit {
-        MailboxEdit::Create { name, parent } => create(client, &all, name, parent.as_ref()).await,
+        MailboxEdit::Create { name, parent, .. } => {
+            create(client, &all, name, parent.as_ref()).await
+        }
         MailboxEdit::Update {
             target,
             name,
@@ -98,7 +112,8 @@ async fn create(
     });
     let created = client
         .post(&client.url(LABELS), "application/json", encode(&body)?)
-        .await?
+        .await
+        .map_err(name_refusal)?
         .ok_or_else(|| GoogleError::protocol("labels.create returned no label"))?;
     resolved(req_str(&created, "id")?)
 }
@@ -248,7 +263,7 @@ fn subtree<'a>(all: &'a [Label], label: &'a Label) -> Vec<&'a Label> {
     labels
 }
 
-/// A user label the edit may change: gone is a conflict, a system label (and the All Mail this
+/// A user label the edit may change: gone is a conflict, a system label (and the archive home this
 /// adapter synthesizes, which Gmail has no label for) is refused.
 fn user_label<'a>(all: &'a [Label], id: &MailboxId) -> ProviderResult<&'a Label> {
     if id.as_str() == ALL_MAIL_ID {
@@ -271,6 +286,21 @@ fn prefix(all: &[Label], parent: Option<&MailboxId>) -> ProviderResult<String> {
         None => Ok(String::new()),
         Some(parent) => Ok(user_label(all, parent)?.name.clone()),
     }
+}
+
+/// Refuses a label's own name that Gmail cannot hold as one level: an empty one, or one with
+/// a `/`, which Gmail reads as nesting and so would make a label inside another nobody asked
+/// for. Only a create's and a rename's name: a trash keeps no label.
+fn own_name(name: &str) -> ProviderResult<()> {
+    if name.is_empty() {
+        return Err(ProviderError::refused_name("a label name cannot be empty"));
+    }
+    if name.contains('/') {
+        return Err(ProviderError::refused_name(
+            "a label name cannot contain '/', which Gmail reads as nesting",
+        ));
+    }
+    Ok(())
 }
 
 fn joined(prefix: &str, name: &str) -> String {
@@ -298,8 +328,26 @@ async fn rename(client: &GoogleClient, id: &str, name: &str) -> ProviderResult<(
         .await
     {
         Ok(_) => Ok(()),
-        Err(err) if is_not_found(&err) => Err(ProviderError::conflict("the label is gone")),
-        Err(err) => Err(err.into()),
+        Err(err) if is_not_found(&err) => {
+            Err(err.carrying(ProviderError::conflict("the label is gone")))
+        }
+        Err(err) => Err(name_refusal(err)),
+    }
+}
+
+/// A `400 invalidArgument` from a label write: the only thing a create or rename sends that a
+/// server can find invalid is the name (too long, a reserved or system label's name, a control
+/// character), so that is what it refused.
+fn name_refusal(err: GoogleError) -> ProviderError {
+    match &err {
+        GoogleError::Status {
+            status: 400,
+            reason: Some(reason),
+            ..
+        } if reason == "invalidArgument" => err.carrying(ProviderError::refused_by_target(
+            engine_provider::TargetRefusal::NameRefused,
+        )),
+        _ => err.into(),
     }
 }
 

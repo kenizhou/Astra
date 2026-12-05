@@ -81,7 +81,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SmtpStream<S> {
             let code: u16 = trimmed
                 .get(0..3)
                 .and_then(|c| c.parse().ok())
-                .ok_or_else(|| ImapError::protocol(format!("malformed SMTP reply: {trimmed}")))?;
+                .ok_or_else(|| {
+                    ImapError::protocol(format!(
+                        "malformed SMTP reply: {}",
+                        crate::error_cause::echoed(trimmed)
+                    ))
+                })?;
             lines.push(trimmed.get(4..).unwrap_or("").to_owned());
             if trimmed.as_bytes().get(3) != Some(&b'-') {
                 return Ok((code, lines));
@@ -92,8 +97,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SmtpStream<S> {
         ))
     }
 
+    /// Writes `line` and its CRLF. For lines that carry no secret: it formats a copy. An `AUTH`
+    /// line is built in a zeroed buffer, CRLF included, and goes out through
+    /// [`write_raw`](Self::write_raw).
     pub(crate) async fn write_line(&mut self, line: &str) -> ImapResult<()> {
         self.write(format!("{line}\r\n").as_bytes()).await
+    }
+
+    /// Writes `bytes` as they are: a line the caller built, CRLF included.
+    pub(crate) async fn write_raw(&mut self, bytes: &[u8]) -> ImapResult<()> {
+        self.write(bytes).await
     }
 
     /// Writes the message dot-stuffed, all of it but the terminator. A server delivers

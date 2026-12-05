@@ -15,32 +15,29 @@
 //! [`encoded_word`] is the same decoding one level up, for RFC 2047 header text. It is
 //! here rather than in an adapter because two adapters read RFC 5322 headers themselves
 //! (IMAP's `ENVELOPE`, Gmail's `payload.headers`) and must agree with each other, and
-//! with a body, about what a charset label means.
+//! with a body, about what a charset label means. [`date`] is here for the same reason: those
+//! two adapters read the `Date` header themselves and must agree about when a message was sent.
 
+mod alternative;
 mod attachment;
 mod body;
+pub mod date;
 pub mod encoded_word;
+mod html_text;
 mod scheduling;
 mod structure;
 
+pub use alternative::{TextBodies, alternative_entity, read_text_entity};
 pub use attachment::{extract_attachment, extract_attachments, has_downloadable_attachment};
 pub use body::extract_body;
 use engine_core::{mail::InlinePart, raw::RawMime};
+pub use html_text::html_to_text;
 use mail_parser::{ContentType, MessageParser, PartKind};
 // The mail side of the mail↔calendar bridge: the iMIP `text/calendar` payload, and the
 // addresses the message was delivered to (which is how an invitation to an alias is
 // recognized with no configuration).
-pub use scheduling::{CalendarPart, extract_calendar_part, extract_delivery_recipients};
+pub use scheduling::{CalendarPart, MessageRecipients, extract_calendar_part, extract_recipients};
 pub use structure::is_single_text_body;
-
-/// Renders `html` as text: tags removed, entities decoded, white space collapsed, and what
-/// `<head>`, `<style>`, `<script>` and `<template>` hold left out, whatever attributes the
-/// tag carries. It is the rendering [`extract_body`] gives an HTML part with no text version,
-/// for HTML that arrives outside a message (an event's conference notes).
-#[must_use]
-pub fn html_to_text(html: &str) -> String {
-    mail_parser::decoders::html::html_to_text(html)
-}
 
 /// Extracts a message's inline (`cid:`-referenced) parts — the decoded bytes a host
 /// inlines for an `<img src="cid:…">` in the HTML body.
@@ -180,14 +177,14 @@ mod tests {
 
     #[test]
     fn every_non_text_element_is_left_out_whatever_its_attributes() {
-        // mail-parser 0.11 recognised only the bare tags, so `<style type="text/css">` put a
-        // stylesheet into the snippet and the search index; 1.0's converter handles both.
+        // A converter that recognised only the bare tags put a `<style type="text/css">`
+        // stylesheet into the snippet and the search index; an unknown `<styles>` is text.
         let body = extract_body(&raw(b"Content-Type: text/html\r\n\r\n\
               <HEAD lang=\"nl\"><meta charset=\"utf-8\"></HEAD>\
               <Style media=\"screen\">.a{color:red}</Style>\
               <script type=\"text/javascript\">track()</script>\
               <template id=\"t\">hidden</template><styles>s</styles><p>shown</p>\r\n"));
-        assert_eq!(body.plain().unwrap().trim(), "sshown");
+        assert_eq!(body.plain().unwrap(), "s\nshown");
     }
 
     #[test]
@@ -364,18 +361,33 @@ pub const PREVIEW_MAX_CHARS: usize = 200;
 /// page, the engine caching it for offline reading), which would otherwise each grow their own
 /// idea of what a snippet is and disagree on the same message.
 ///
+/// It is [`MessageBody::plain`](engine_core::mail::MessageBody::plain), whitespace folded and
+/// capped at [`PREVIEW_MAX_CHARS`]: an HTML-only body's preview is therefore
+/// [`html_to_text`]'s rendering, the one the engine has, with each line run into the next.
+///
 /// `None` when the message carries no usable text: a row with nothing to say degrades to
 /// sender-and-subject rather than showing noise.
 #[must_use]
 pub fn preview_from_body(body: &engine_core::mail::MessageBody) -> Option<String> {
+    preview_from_body_capped(body, PREVIEW_MAX_CHARS)
+}
+
+/// [`preview_from_body`] with the caller's own length: at most `max_chars` characters (not bytes),
+/// cut on a character boundary, whitespace collapsed to single spaces, never ending in a space.
+/// `None` when the body has no text, or when `max_chars` is `0`.
+#[must_use]
+pub fn preview_from_body_capped(
+    body: &engine_core::mail::MessageBody,
+    max_chars: usize,
+) -> Option<String> {
     // Built up to the cap and stopped there, rather than collapsing the whole body and cutting
     // the result down. A newsletter's text part runs to tens of kilobytes and this keeps 200
     // characters of it, so the obvious `split_whitespace().collect().join(" ")` allocates the
     // whole body twice over to discard nearly all of it — for every message whose body is read.
-    let mut preview = String::with_capacity(PREVIEW_MAX_CHARS);
+    let mut preview = String::with_capacity(max_chars.min(PREVIEW_MAX_CHARS));
     let mut chars = 0usize;
     for word in body.plain()?.split_whitespace() {
-        if chars == PREVIEW_MAX_CHARS {
+        if chars == max_chars {
             break;
         }
         if chars > 0 {
@@ -383,13 +395,15 @@ pub fn preview_from_body(body: &engine_core::mail::MessageBody) -> Option<String
             chars += 1;
         }
         for ch in word.chars() {
-            if chars == PREVIEW_MAX_CHARS {
+            if chars == max_chars {
                 break;
             }
             preview.push(ch);
             chars += 1;
         }
     }
+    // A separator written at the cap would trail; the cap counts it, so dropping it is safe.
+    preview.truncate(preview.trim_end().len());
     (!preview.is_empty()).then_some(preview)
 }
 
@@ -397,7 +411,7 @@ pub fn preview_from_body(body: &engine_core::mail::MessageBody) -> Option<String
 mod preview_tests {
     use engine_core::mail::MessageBody;
 
-    use super::{PREVIEW_MAX_CHARS, preview_from_body};
+    use super::{PREVIEW_MAX_CHARS, preview_from_body, preview_from_body_capped};
 
     #[test]
     fn a_snippet_collapses_whitespace_and_stops_on_a_char_boundary() {
@@ -405,9 +419,24 @@ mod preview_tests {
             Some(format!("  line one\n\n  line   two  {}", "é".repeat(400))),
             None,
         );
-        let preview = preview_from_body(&body).expect("text");
-        assert!(preview.starts_with("line one line two"));
-        assert_eq!(preview.chars().count(), PREVIEW_MAX_CHARS);
+        assert_eq!(
+            preview_from_body(&body).as_deref(),
+            Some(format!("line one line two {}", "é".repeat(PREVIEW_MAX_CHARS - 18)).as_str())
+        );
+    }
+
+    #[test]
+    fn an_html_only_body_s_snippet_is_its_text_rendering_folded() {
+        let body = super::extract_body(&engine_core::raw::RawMime::new(
+            b"Content-Type: text/html; charset=utf-8\r\n\r\n\
+              <style>p{color:red}</style><div>Back on Monday.</div><div><br></div>\
+              <ul><li>Ask Sam.</li><li>Or Kim.</li></ul>\r\n"
+                .as_slice(),
+        ));
+        assert_eq!(
+            preview_from_body(&body).as_deref(),
+            Some("Back on Monday. Ask Sam. Or Kim.")
+        );
     }
 
     #[test]
@@ -418,18 +447,31 @@ mod preview_tests {
         // the result is capped and the words are in order — plus a body far larger than the cap.
         let word = "alpha ";
         let body = MessageBody::new(Some(word.repeat(50_000)), None);
-        let preview = preview_from_body(&body).expect("text");
-        assert_eq!(preview.chars().count(), PREVIEW_MAX_CHARS);
-        assert!(preview.starts_with("alpha alpha"));
-        assert!(
-            !preview.ends_with(' '),
-            "no trailing separator: {preview:?}"
-        );
+        // 200 characters: 33 words, a separator after each, and the first two letters of the 34th.
+        let expected = format!("{}al", "alpha ".repeat(33));
+        assert_eq!(preview_from_body(&body).as_deref(), Some(expected.as_str()));
     }
 
     #[test]
     fn a_body_with_no_text_has_no_snippet() {
         assert!(preview_from_body(&MessageBody::new(Some(String::new()), None)).is_none());
         assert!(preview_from_body(&MessageBody::new(Some("   \n\t ".to_owned()), None)).is_none());
+    }
+
+    #[test]
+    fn a_caller_chosen_length_cuts_on_a_char_boundary_and_never_ends_in_a_space() {
+        let body = MessageBody::new(Some("héllo wörld again".to_owned()), None);
+        assert_eq!(
+            preview_from_body_capped(&body, 8).as_deref(),
+            Some("héllo wö")
+        );
+        // The cap falls right after the separator: the space is dropped, not kept.
+        assert_eq!(preview_from_body_capped(&body, 6).as_deref(), Some("héllo"));
+        assert_eq!(
+            preview_from_body_capped(&body, 1_000).as_deref(),
+            Some("héllo wörld again"),
+            "a body shorter than the cap is whole"
+        );
+        assert_eq!(preview_from_body_capped(&body, 0), None);
     }
 }

@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use engine_core::calendar::{
     Conference, ConferenceFeature, ConferenceUri, FlatEntry, Location, Participant,
-    ParticipantRole, ParticipationStatus, group_flat,
+    ParticipantKind, ParticipantRole, ParticipationStatus, group_flat,
 };
 
 use super::{
@@ -34,8 +34,11 @@ pub(crate) fn parse_participants(vevent: &Component) -> Vec<Participant> {
         );
     }
     for attendee in vevent.all_properties("ATTENDEE") {
-        let role = attendee.param("ROLE").map(map_role);
-        add_party(&mut participants, attendee, role, true);
+        // RFC 5545 §3.2.16: an absent ROLE is REQ-PARTICIPANT.
+        let role = attendee
+            .param("ROLE")
+            .map_or(ParticipantRole::Attendee, map_role);
+        add_party(&mut participants, attendee, Some(role), true);
     }
     participants
 }
@@ -115,6 +118,12 @@ fn add_party(
     }
     if participant.name.is_none() {
         participant.name = name;
+    }
+    if participant.kind.is_none() {
+        participant.kind = line
+            .param("CUTYPE")
+            .filter(|kind| !kind.trim().is_empty())
+            .map(|kind| ParticipantKind::from_wire(&kind.trim().to_ascii_lowercase()));
     }
     if let Some(role) = role {
         participant.roles.insert(role);
@@ -228,6 +237,24 @@ mod tests {
         let carol = &participants[2];
         assert!(carol.roles.contains(&ParticipantRole::Optional));
         assert_eq!(carol.participation_status, ParticipationStatus::Tentative);
+    }
+
+    #[test]
+    fn an_attendee_without_a_role_is_a_required_participant() {
+        // RFC 5545 §3.2.16: a missing ROLE is REQ-PARTICIPANT. The shape SabreDAV stores for an
+        // invitee (#94), and one the organizer also lists as an attendee, who keeps `owner`.
+        let event = vevent(
+            "ORGANIZER:mailto:dennis@example.net\r\n\
+             ATTENDEE;CN=dennis@example.org;RSVP=TRUE;SCHEDULE-STATUS=1.1:mailto:dennis@example.org\r\n\
+             ATTENDEE:mailto:dennis@example.net",
+        );
+        let participants = parse_participants(&event);
+        let organizer = &participants[0];
+        assert!(organizer.has_role(&ParticipantRole::Owner));
+        assert!(organizer.has_role(&ParticipantRole::Attendee));
+        let invitee = &participants[1];
+        assert_eq!(invitee.roles, [ParticipantRole::Attendee].into());
+        assert!(invitee.expect_reply);
     }
 
     #[test]

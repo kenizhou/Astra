@@ -4,21 +4,25 @@
 //! Split from the writer/lease/outbox half in `write.rs`,
 //! mirroring how the in-memory reference store separates `mem/read.rs` from `mem/write.rs`.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use engine_core::{
-    ids::{AccountId, ProviderKey},
+    ids::{AccountId, MailboxId, ProviderKey},
     sync::SyncScope,
-    time::{ExpansionWindow, Horizon},
+    time::{ExpansionWindow, Horizon, UtcDateTime},
     version::CollectionTag,
     write::PendingOpId,
 };
 use engine_store::{
-    Clock, IndexRowCounts, MailListRow, MailSelector, OccurrenceRow, PendingOpRow, PendingOpState,
-    Result, SchemaStatus, StoreRead,
+    Clock, IndexRowCounts, MailListRow, MailSelector, MailboxCounts, OccurrenceRow, PendingOpRow,
+    PendingOpState, Result, SchemaStatus, StoreRead,
 };
 use serde_json::Value;
 
-use crate::{SqliteStore, convert::scope_key, derived_ops, mail_ops, outbox_ops, scope_ops};
+use crate::{
+    SqliteStore, convert::scope_key, derived_ops, mail_ops, object_ops, outbox_ops, scope_ops,
+};
 
 #[async_trait]
 impl<C: Clock> StoreRead for SqliteStore<C> {
@@ -46,6 +50,12 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
             .await
     }
 
+    async fn fetch_window(&self, scope: &SyncScope) -> Result<Option<Horizon>> {
+        let key = scope_key(scope);
+        self.read(move |conn| crate::window_ops::fetch_window(conn, &key))
+            .await
+    }
+
     async fn object_keys(&self, scope: &SyncScope) -> Result<Vec<ProviderKey>> {
         let key = scope_key(scope);
         self.read(move |conn| scope_ops::object_keys(conn, &key))
@@ -56,6 +66,17 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
         let scope = scope_key(scope);
         let provider_key = key.as_str().to_owned();
         self.read(move |conn| scope_ops::object_payload(conn, &scope, &provider_key))
+            .await
+    }
+
+    async fn object_payloads(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<Vec<(ProviderKey, Value)>> {
+        let scope = scope_key(scope);
+        let keys: Vec<String> = keys.iter().map(|key| key.as_str().to_owned()).collect();
+        self.read(move |conn| object_ops::object_payloads(conn, &scope, &keys))
             .await
     }
 
@@ -84,6 +105,37 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
         };
         let accounts = accounts.to_vec();
         self.read(move |conn| mail_ops::list_mail(conn, &accounts, &select, limit))
+            .await
+    }
+
+    async fn oldest_in_mailbox(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<Option<UtcDateTime>> {
+        let account = account.clone();
+        let mailbox = mailbox.clone();
+        self.read(move |conn| mail_ops::mailbox::oldest_in_mailbox(conn, &account, &mailbox))
+            .await
+    }
+
+    async fn mailbox_counts(
+        &self,
+        account: &AccountId,
+    ) -> Result<BTreeMap<MailboxId, MailboxCounts>> {
+        let account = account.clone();
+        self.read(move |conn| mail_ops::mailbox::mailbox_counts(conn, &account))
+            .await
+    }
+
+    async fn mailbox_counts_of(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<MailboxCounts> {
+        let account = account.clone();
+        let mailbox = mailbox.clone();
+        self.read(move |conn| mail_ops::mailbox::mailbox_counts_of(conn, &account, &mailbox))
             .await
     }
 

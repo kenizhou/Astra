@@ -27,16 +27,22 @@ mod contact_reads;
 mod contacts;
 mod forget;
 mod identities;
+mod mail_depth;
+mod mailbox_reads;
 mod mailbox_writes;
+mod previews;
 mod reads;
 mod shared_accounts;
 mod sync;
 mod writes;
 
 pub use calendar_writes::{CalendarDelete, CalendarWrite, Reconciled};
+pub use contact_reads::{AddressBookPeople, PeopleList};
 pub use contacts::{
-    ContactDelete, ContactReconciled, ContactWrite, PeoplePage, PeopleQuery, RecipientSuggestions,
+    ContactDelete, ContactReconciled, ContactWrite, PeopleFilter, PeoplePage, PeopleQuery,
+    RecipientSuggestions,
 };
+pub use mailbox_reads::MailboxSpan;
 pub use mailbox_writes::MailboxWrite;
 pub use writes::queued_draft;
 

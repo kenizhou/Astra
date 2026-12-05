@@ -76,7 +76,10 @@ are split escape-aware so the writer and the parser agree.
   `reqwest` implementation), `request` (the PROPFIND/REPORT bodies),
   `discovery`/`calendar` (principal → home → collection listing), `sync` (the
   `sync-collection` REPORT snapshot/delta logic), `write` (the conditional
-  `PUT`/`DELETE` of event resources), `provider` (the `Provider` impl).
+  `PUT`/`DELETE` of event resources), `provider` (the `Provider` impl),
+  `calendar_create` (`MKCALENDAR`) and `calendar_import` (the `import` feature; "Import" below),
+  `contact_create` and `contact_import` beside them, and `dav_import`, what an import's
+  `PUT`, `UID` lookup and collection properties answer, read once for both.
 
 ## How CalDAV differs from JMAP (the shape)
 
@@ -124,11 +127,20 @@ are split escape-aware so the writer and the parser agree.
   contents. **Stalwart's sync-token is account-wide**: every collection in a home reports the
   same one and it moves when any of them changes, so on Stalwart the gate holds but skips
   only when nothing at all has changed.
-- **Identity is the resource href.** An event's `EventId` is its resource href
-  (URL-encoded, as the server returns it); the iCalendar `UID` is the separate
-  cross-system `Uid`. The `getetag` is preserved in `event.revisions` (the `ETag`
-  for a future `If-Match` write). The `DavCollectionId` (the scope's collection
-  key) and the `CalendarId` (event membership) both wrap the collection href.
+- **Identity is the canonical href, said once.** An event's `EventId` is its resource href
+  in one spelling (`engine_core::dav_href`, `docs/design/canonical-dav-hrefs.md`): per path
+  segment `A-Za-z0-9-._~` and `@ : ( )` as themselves and every other byte as upper-case `%XX`,
+  the origin dropped when it is the home's. Every id the adapter returns (a listing, a delta's
+  `404`, a CTag listing, a multiget, a create, an import's receipt, a shared account's handle)
+  is built from a `DavHref` through a wrapper in `dav_ids.rs`, and every request is sent
+  from one, so the id a write returns is the id a listing reports, on every server, and a host
+  may compare ids as strings. The iCalendar `UID` is the separate cross-system `Uid`. The
+  `getetag` is preserved in `event.revisions` (the `ETag` for a future `If-Match` write). The
+  `DavCollectionId` (the scope's collection key) and the `CalendarId` (event membership) both
+  wrap the collection href. An id a host kept in an older spelling still names its object:
+  every method canonicalises the id it is given. A listed href that does not parse is not
+  stored, and stays in a snapshot's `present` as the server wrote it, so the row stored under
+  it is not deleted.
 - **Scheduling support is discovered, not assumed** (issue #105). RFC 4791 is calendar
   *access*; RFC 6638 layers scheduling on top, and §2 makes a conforming server advertise
   the `calendar-auto-schedule` token in the `DAV:` header of an `OPTIONS` response. So
@@ -225,11 +237,22 @@ are split escape-aware so the writer and the parser agree.
   origin (`DavExecutor::settle_on`): iCloud answers the principal on `caldav.icloud.com` and
   names the home on `pNN-caldav.icloud.com`, and every collection href the home returns is
   relative to the latter. `crates/provider-caldav/README.md` draws the whole walk.
-  A host may also confine the credential with a `CredentialHosts` policy
-  (`CalDavConfig::with_credential_hosts`, the same on `CardDavConfig`): the configured base URL
-  and every origin discovery is led to must be a host it permits, or the connect fails before
-  anything is sent there. Which hosts qualify is the host's decision; for an OAuth token it is the token
-  issuer's resources, which this adapter knows nothing of.
+  The credential is never held: every request that carries it goes through the account's
+  `engine_http::AuthenticatedClient`, which asks the account's `CredentialSource` for it then
+  (`CalDavConfig::from_credential_source`, the same on `CardDavConfig`; `new` wraps a fixed
+  credential), and on a `401` to a request that carried it, whose challenge offers its scheme or
+  none, asks once for a replacement and sends the request once more
+  (`docs/design/credential-source.md`). The configured start and every origin discovery is led
+  to must be admitted (`AuthenticatedClient::admits`): plaintext only from a loopback account to
+  loopback, and only where the source's `permits` agrees, or the connect fails before anything
+  is sent there, as a `Permanent` credential failure (so `ProviderError::is_credential_failure`
+  says so, as on JMAP): `Insecure` where the configured server is plaintext off loopback,
+  `LedToInsecure` where discovery was led to plaintext from one the rule accepts, `NotPermitted`
+  where the source refuses. Which hosts qualify is the host's
+  decision; for an OAuth token it is the token issuer's resources, which this adapter knows
+  nothing of. The older `CredentialHosts` policy (`with_credential_hosts`) is deprecated and
+  still consulted beside `permits`; both must agree.
+  `Talk` (`TalkMeetings::from_credential_source`) sends through the same client.
   CalDAV emits no `Authenticated` step —
   credentials ride on every `PROPFIND` to an answered origin, so there is no discrete
   authentication exchange to observe — and no `TlsEstablished`, because an HTTP adapter learns its TLS
@@ -238,7 +261,8 @@ are split escape-aware so the writer and the parser agree.
   whose `resourcetype` marks them a `calendar`. Hrefs may be absolute paths or full
   URLs; the executor resolves them against the connection origin (the JMAP
   `RebaseToConnection` posture), and a bound-collection value that is itself an
-  absolute path or full URL (a discovered calendar href) is used verbatim.
+  absolute path or full URL (a discovered calendar href) is read as a canonical id (a bare name is
+  refused for a calendar, and a name inside the home for an address book).
 - **Access rights are asked for, never assumed.** The calendar-list `PROPFIND` requests
   **`DAV:current-user-privilege-set`** (RFC 3744 §5.4) alongside the display metadata —
   one round trip, not a second per collection — and `calendar.rs` maps it onto
@@ -280,13 +304,44 @@ are split escape-aware so the writer and the parser agree.
   at a time and four of those in flight (`multiget::fill_bodies`), asking for exactly what
   the sync asked for. Sent one after another, a first sync of 6,114 iCloud events took 55 s
   in sixty-two round trips; four in flight took 14 s, and eight saved little more. The
-  member keeps the href the sync named it by and takes only the properties, since that
-  href is the key the store holds. The collection's own entry is not a member, and a
+  member keeps the id the sync gave it and takes only the properties, since that id is the key
+  the store holds; each member is asked for once, in the spelling the sync listed it under (the one request
+  not sent canonical: a server that matches the multiget's `<href>`s by exact string would `404`
+  an object it has just listed, and the snapshot would tombstone it), and an answer lands on it
+  whatever spelling the server answers in (Stalwart answers once per spelling asked). The collection's own entry is not a member, and a
   member that is listed but cannot be read (no body even after the multiget, or iCalendar
   that does not parse) still counts as present, so a snapshot never deletes it locally.
   CardDAV does the same with `addressbook-multiget`. A member the multiget answers with a
   `404` was removed after the sync listed it, and is a removal. A failed multiget fails the
   pass: advancing the cursor without the bodies would never fetch them.
+  **A removal the same report also lists as present is dropped** (`sync::without_listed`,
+  CardDAV's `contact_update` too): Stalwart reports an href deleted and re-created between two
+  syncs as a `404` entry and then a `200` one (STALWART-12 in `docs/spec-deviations.md`), and a store
+  applies removals after upserts, so passing both on tombstones the live resource for good.
+  Pinned live by `tests/live_caldav_readd.rs`.
+- **A listing the server cuts short is continued, or refused; it is never a snapshot.** RFC 6578
+  §3.6 lets a server stop at a limit: the last `<response>` is the request-URI with
+  `507 Insufficient Storage` and the answer still carries a `sync-token`. `sync_pages::sync_report`
+  asks again with that token until a page has no such `507`, for calendars and address books
+  alike; the pages are one multistatus and the last token is the cursor. A snapshot built from the
+  first page alone would tombstone everything past it, and a migration's count check would call
+  it missing. Where nothing can be continued (a `PROPFIND` in the CTag path, a multiget, a truncated
+  answer with no token, a token the server already gave, more than 1,000 pages, or
+  a later page without a token) the pass fails with `CalDavError::Incomplete`. It is `Permanent`:
+  a retry meets the same limit, a resync reads the same short list, and a host that keeps going
+  would delete the rest, so it is neither `Retryable` nor `NeedsResync`. A `507` for a member
+  other than the request-URI is not this. Surveyed with 2,300 to 2,600 events in a calendar of its own (SabreDAV 2,600, Nextcloud 2,300):
+
+  | | **Stalwart** (v1.2.1) | **SabreDAV** | **Nextcloud** |
+  | --- | --- | --- | --- |
+  | `sync-collection`, empty token | stops at 2,000 (the collection's own entry counts, so 1,999 members) with `507` and a `sync-token`; continuing with it works, the last page has no `507` | all in one answer | all 2,300 in one answer, with a token |
+  | `sync-collection`, held token | the same | all in one answer | not probed raw; a 200-event delta through the adapter came whole |
+  | Depth 1 `PROPFIND` | 1,999 members and a `507`, no token | all | all 2,300 |
+  | `calendar-query` | 2,000 members and a `507`, no token | all | all 2,300 |
+
+  Pinned offline by `src/truncated_tests.rs` (Stalwart's pages, scrubbed, in
+  `tests/fixtures/truncated/`) and live by `tests/live_truncated_listing.rs`, which seeds more than
+  the limit into a calendar of its own on each server and deletes it.
 - **A server without `sync-collection`** is read through its CTag (`ctag_sync`), for
   calendars and address books alike. It counts as one when the report is refused with the
   `DAV:supported-report` precondition in a `403` or `409` (RFC 3253 §3.6, the answer the RFC
@@ -309,7 +364,33 @@ are split escape-aware so the writer and the parser agree.
   removed (`href::single_encoded`, `DavClient::exchange`); a `400` applied nothing, so a
   write is safe to repeat. Only a read or a guarded write is respelled: on a server that
   meant the `%25`, the once-encoded URL is another resource, which a guard refuses and an
-  unguarded write would change. The stored key stays the href the server listed.
+  unguarded write would change. The stored key stays the id the listing gave, canonical: the
+  retry acts on the request's wire target only.
+- **A `404` or `410` to a keyed write is verified, and a read that is not found is asked
+  again** (`keyed.rs`). A `DELETE`, or a `PUT` that
+  carried a guard, that answers `404`/`410` to the canonical href asks for that one member (a
+  Depth 0 `PROPFIND` for its ETag) in up to four spellings: as sent, lower-case hex,
+  sub-delimiters literal, fully encoded. The collection is never listed (Stalwart cuts a Depth 1
+  listing at 2,000 with no continuation, so a retried `DELETE` would become a permanent error on a
+  big calendar). Every rung `404`/`410` means gone: the first `404` stands; a `400` past the first
+  rung and a `207` that only names the member not found count as `404`. A rung that answers
+  `207` means the server did not take the spelling, and a guarded write is sent once more to that
+  spelling only when the ETag it gave is the one the caller's `If-Match` carries, and with that
+  ETag: the caller's guard is never weakened. A different ETag is a `412` (Conflict) with nothing
+  re-sent; a schedule-tag guard goes to that spelling as it is. An unguarded write is an error
+  (`412`), since it cannot tell the object it meant from one created since. Any other answer to
+  the lookup is an error. Nothing is logged: the engine has no logging facility, and a re-send or
+  a refused member is observable through the result alone. A second `404` is an error. A read of
+  one member (`GET`, a Depth 0 `PROPFIND`) that answers `404` or `400` is asked in the strict
+  spelling (`unreserved` literal only), then the literal one (every `pchar` literal): a read
+  changes nothing, so the ladder hides nothing. No server probed needs either; they exist so a
+  server that refuses the canonical spelling is visible and safe rather than silently wrong.
+- **Every cursor starts with `dav1:`** (`epoch.rs`), taken off first on the way in, before the
+  CTag test. A cursor without it was written under an older id rule: it is not continued, and
+  the pass is a full, unwindowed snapshot (a contact pass says `cursor_recovered`). One the
+  server cannot give whole (a truncation with no token to continue from) fails the pass with
+  nothing applied. An import's cursor carries the prefix too, since a host hands it to the next
+  sync.
 - **A guarded `DELETE` reads the resource's ETag first** (`delete_guard`), or its
   `schedule-tag` for a delete guarded by one, on every server:
   Yahoo performs a delete whatever its `If-Match` says, while refusing the same guard on a
@@ -352,12 +433,14 @@ are split escape-aware so the writer and the parser agree.
   rather than panicking on hostile input; a single malformed resource is **skipped**,
   never failing the whole sync pass.
 
-## Shared stores: other principals' calendar homes
+## Shared stores: other principals' calendar and address-book homes
 
-A colleague's delegated calendar, or a group's, lives in **another principal's home**, which
-the user's `calendar-home-set` never names. It is offered through the neutral
-`SharedAccounts` seam (`providers.md`) as a store with `StoreDomains` calendars
-(`crate::shared`).
+A colleague's delegated calendar or address book, or a group's, lives in **another principal's
+home**, which the user's `calendar-home-set` and `addressbook-home-set` never name. It is
+offered through the neutral `SharedAccounts` seam (`providers.md`): by the CalDAV provider as a
+store with `StoreDomains` calendars, by the CardDAV provider as one with contacts. Both run one
+listing (`crate::shared`), told which home to look in (`shared::Holding`), so a principal
+sharing both is listed by each under the same handle.
 
 - **Two routes, both from the user's principal** (`DELEGATION_PROPFIND`): the CalendarServer
   proxy sets `calendar-proxy-read-for` / `-write-for`, which name the principals that made the
@@ -406,12 +489,24 @@ the user's `calendar-home-set` never names. It is offered through the neutral
   with the user in the user's own home**, each naming its true owner; Nextcloud's in-home share
   (`…_shared_by_bob`) names its owner; SabreDAV names an in-home share's **sharee** as its
   owner and offers nothing else without its sharing plugin, so `bob-readonly` stays ownerless.
-- **CardDAV has the same gap, and it is not closed here.** Address books are found through the
-  principal's `addressbook-home-set` alone. The principal-collection route would carry over to
-  another principal's `addressbook-home-set`; the proxy sets would not, being a calendar
-  extension. Stalwart's JMAP shares already carry contacts (the shared accounts list
-  `urn:ietf:params:jmap:contacts`), but no harness store shares an address book, so nothing
-  here would be tested against a real server yet.
+- **Address books take the same routes** (`crate::carddav_shared`). The principal description
+  also asks `addressbook-home-set`, and a candidate is kept when that home lists an address book
+  the credential is granted properties on (`ADDRESS_BOOK_LIST_PROPFIND`). The proxy sets are a
+  calendar extension: a proxy's address-book home is offered only when it answers like any
+  other candidate's. Binding (`CardDavConfig::with_shared_account`) asks the store's principal
+  for its `addressbook-home-set` and fails the connect when it names none: the ordinary connect
+  falls back to the `current-user-principal`, which is the credential's own home, and would
+  file the store's cards in the user's own book. Live on Stalwart (`live_shared_contacts.rs`):
+  dave's read-only book is read and offers no destination, the group's takes a create and a
+  delete. Stalwart also lists both shared address books in alice's **own** home, as it does
+  calendars, so a host holding the store and the user's own account sees each book twice
+  unless it tells them apart by href.
+- **Provenance of a calendar** (`Calendar::provenance`, `calendar-semantics.md`, "Calendar
+  provenance"): `CS:subscribed` in the `resourcetype` is a subscribed feed, `CS:shared` or a
+  `DAV:owner` that is not the account's principal is shared, and a collection the account holds
+  no write privilege on is taken for shared too (all SabreDAV says of a read-only share); the
+  rest is the account's own. `Generated` is never answered: no standard property marks a
+  server's holiday or birthday calendar, and no fixed href is special-cased.
 
 ## CalDAV writes
 
@@ -444,7 +539,7 @@ the user's `calendar-home-set` never names. It is offered through the neutral
   its own copy the moment the organizer writes, and an unconditional `PUT` would erase it
   along with whatever the server had recorded about delivery. A `412` is the same
   `Conflict` as any other precondition failure — re-read and decide, never a blind retry.
-  Live on both servers (`tests/common/imip.rs`).
+  Live on Stalwart, SabreDAV and Nextcloud (`tests/common/imip.rs`).
 - **Optimistic concurrency uses the strongest scheduling revision available.** It
   advertises `Capabilities::calendar_writes(WriteGuard::Enforced)` — the *other* calendar
   transport cannot (`jmap.md`), which is why the guard is a capability a host reads rather
@@ -462,7 +557,7 @@ the user's `calendar-home-set` never names. It is offered through the neutral
   server and whose reply was lost, or never came within the `reply` bound, may have been
   applied, and is `needs_confirmation` (`CalDavError::Unconfirmed`, `providers.md`), as is a
   gateway's `502`/`504`. The classification is in `DavClient::send_write`, the one place a
-  write meets the network, and in `into_write_etag`. A write's status is its whole answer:
+  write meets the network, and in `into_write_etag`. What a refusal answered is `ProviderError::cause()` (`providers.md`, "What a refusal answered"). A write's status is its whole answer:
   the new `ETag` rides in a header, so a body lost after the status leaves the reply as the
   status says.
 - **`DELETE` is idempotent: already-gone is success.** A `DELETE` whose resource is
@@ -530,16 +625,35 @@ the user's `calendar-home-set` never names. It is offered through the neutral
     and end: the master's are the *first* occurrence's. A JMAP server materializes the
     override itself and needs neither — so the neutral `PatchTarget::Instance` must not
     promise them.
+  - **Moving the series moves its overrides and exclusions** (`patch/shift.rs`): every
+    `RECURRENCE-ID` and `EXDATE` is rewritten to the slot its occurrence has after the move, and
+    an override still at its slot moves its `DTSTART` and `DTEND` with it. Left at the old slot,
+    an override is drawn as an extra occurrence beside the one it was made for, and an
+    exclusion excludes nothing (`calendar-semantics.md`, `OverrideSurvival`). An `EXDATE` list
+    is rewritten one value per line.
   - **An event may not end before it begins.** The check is against the end the event *will
     have*, so moving the start past an unchanged end is caught too; the reader would
     otherwise reject the event as malformed and drop it, making the edit look saved while
     the event vanished.
 
   `CalDavProvider::event_href` mints the conventional `<collection>/<uid>.ics` resource href
-  for a create (percent-encoding the `UID` as one path segment) from the draft's `UID`; a
-  patch/delete reuses the stored `EventId`. A create lands in the calendar its draft names,
-  by the href the listing gave it; a bare name is refused, since it would be a second id for
-  a listed calendar, keyed to a scope of its own.
+  for a create (`DavHref::mint`: the `UID` as one path segment, written in the canonical
+  spelling) from the draft's `UID`; a patch/delete reuses the stored `EventId`. The canonical
+  spelling is the one every listing agrees with once read: Stalwart lists the sub-delimiters
+  `+ = ! $ & ' * , ;` literal and the account's `@` as `%40`, SabreDAV and Nextcloud list them
+  in lower-case hex (`%2b`), and no one listing spelling matches another, so the id a create
+  answers is the id sync reports because both are read once, not because the servers agree. A
+  name longer than 255 bytes, or a `UID` holding a `/` (SabreDAV and Nextcloud answer `%2F` `404`), is replaced by `sha256-<hex>` of the `UID`: Nextcloud stores a
+  255-byte name and answers a 260-byte one `500` (measured), while Stalwart and the SabreDAV fixture
+  took 1,004 (`DavHref::mint`). A host that holds a `dyn Provider` asks the same rule
+  through `CalendarWrites::new_event_id(calendar, uid)` before a document create
+  (`EventWrite::creating`), and never mints the href itself: a copy of the rule drifts. A host
+  copy that encoded the `@` read the event back under an id no server lists: `common::imip`
+  asserts on all three servers that the event is listed under the minted id, and failed on all
+  three with the encoding swapped in. The minted id names only copies written under this rule; a
+  copy an auto-scheduling server filed sits at its own href (below), found by `UID`. A create
+  lands in the calendar its draft names, by the href the listing gave it; a bare name is
+  refused, since it would be a second id for a listed calendar, keyed to a scope of its own.
 - **The new `ETag` is read back where the server supplies it.** A successful PUT returns the
   resource's new entity tag in the `ETag` response header (RFC 4791 §5.3.4), surfaced on the
   receipt as `revisions`; when the server omits it the receipt carries an empty
@@ -590,6 +704,59 @@ the user's `calendar-home-set` never names. It is offered through the neutral
     holds for a reserializing server and a byte-verbatim one alike. Its last leg is the
     point: the second edit's `If-Match` comes from the store, and without the reconcile the
     server refuses it with the `412` this issue is named for.
+
+## Import
+
+`CalDavProvider` is a `CalendarImporter` (behind this crate's `import` feature) and a
+`CalendarCollections` (`docs/design/calendar-and-contact-import.md` has the design and the live
+survey; `providers.md` → "Import" the contract). An event from a source that holds no
+iCalendar (Microsoft 365, Google's API, JMAP) is imported as `engine_ical::ical_document` writes
+it (`calendar-semantics.md`, "Writing an event as iCalendar").
+
+- **Creating a calendar** is one `MKCALENDAR` (`calendar_create.rs`) with `displayname`,
+  `calendar-description` and the Apple `calendar-color` (all three servers keep all three), under a
+  fresh 128-bit path segment, then the collection read back with the listing's `PROPFIND`: that
+  `Calendar` is the answer. A lost answer is "may be stored"; a read-back that fails after a `201`
+  is too, since the calendar exists.
+- **Importing an event** (`calendar_import.rs`) is: `engine_ical::import_object` (one event with
+  one `UID`; every `ORGANIZER` and `ATTENDEE` outside an alarm marked `SCHEDULE-AGENT=CLIENT`,
+  overrides included; other `SCHEDULE-AGENT` spellings, `SCHEDULE-FORCE-SEND` and `METHOD`
+  dropped; every other byte kept; anything it cannot read for certain refuses the object), the
+  calendar's `max-resource-size` checked on the rewritten text, the `UID` looked up with a
+  `calendar-query` (keeping only exact matches, since `text-match` matches substrings), then one
+  `PUT` with `If-None-Match: *` to `event_href`.
+- **Offered only where silence is promised**: `calendar_importer()` is `Some` when the home
+  advertises `calendar-auto-schedule` (RFC 6638 §7.1 binds such a server to honour the
+  parameter), or when it advertises none and the principal lists no `schedule-inbox-URL` or
+  `schedule-outbox-URL`, read by the discovery `PROPFIND` (nothing can be sent: the SabreDAV
+  fixture). Scheduling collections without the advertisement, or a principal discovery never
+  asked, answer `None` (`docs/design/calendar-and-contact-import.md`, "Where silence is promised").
+- **Already there** is three answers from the server, and the lookup: a held `UID` found by the
+  lookup; a bare `412` on our own name whose object, read back, has our `UID` (an earlier attempt
+  of this import; another `UID` there is a `Conflict`); and `no-uid-conflict` in a `403`
+  (Stalwart) or a `409` (Nextcloud), each naming the holder. SabreDAV stores a second
+  object with a held `UID` (`docs/spec-deviations.md`, SABREDAV-1), which is why the lookup runs on
+  every server: nothing tells the two kinds apart. Measured per lookup, 1,000 events in the
+  calendar: Stalwart ~10 ms, SabreDAV ~65 ms and growing with the calendar, Nextcloud ~390 ms (its
+  per-request cost).
+- **Refusals are judged once** (`CalDavError::write_refusal`, `error.rs`), for the import and the
+  sync create alike: an object precondition, `400`, `413` or `415` is the object's
+  (`item_unavailable`); `507` or `quota-not-exceeded`, `404` or a bare `409`, and a `403` naming
+  `need-privileges` or nothing are the calendar's (`ProviderError::refused_by_target` with
+  `StorageFull`, `NoSuchContainer`, `ReadOnlyContainer`); Stalwart's `400` concurrency refusal is
+  a throttle. Errors carry a class and a status, never the server's text.
+- **The import cursor** is the calendar's `sync-token`, or `ctag:<getctag>` where it has none: what
+  `sync_events` deltas from.
+- **Silence is proven live** on Stalwart with a control (`tests/scheduling/import.rs`): the plain
+  create of a meeting reaches the attendee's calendar, scheduling inbox and mailbox; the import of
+  the same meeting reaches none of them. The attendee's direction has no control there: Stalwart
+  sent the organizer no `REPLY` when the attendee stored an accepted copy plainly. The stored
+  object keeps `SCHEDULE-AGENT=CLIENT`, so the server never schedules that meeting later either
+  while a client keeps the parameter.
+- **Live on all three servers**: `tests/common/import.rs` (create, import, re-import, a `UID`
+  another client stored, the delta from the cursor), run in the scratch account Bob's home by
+  `tests/scheduling/import.rs` (in the `live_caldav` binary), and by `live_sabredav.rs` and
+  `live_nextcloud.rs`. All three need the `import` feature (`--all-features`).
 
 ## iMIP scheduling
 
@@ -770,10 +937,11 @@ what a client would assume:
   answers `429` with a `Retry-After` — 31 seconds, observed — and since the engine stopped
   sleeping through a wait that long, a `connect` or a sync that meets one fails with
   `FailureClass::RateLimited` and the instant attached (`http-throttling.md`). That is the
-  intended contract, not a regression: the caller comes back when the server said. It shows
-  up in this crate's own live suites because `tests/live_concurrency.rs` drains that limiter
-  by design, which is why it now cools down on the way out and why `tests/live_contacts.rs`
-  honours the instant at connect — the smallest version of what a host does.
+  intended contract, not a regression: the caller comes back when the server said. The
+  harness raises that limit (1,000 requests a minute per account as shipped) out of the live
+  suites' way, so only `tests/live_concurrency.rs` meets it: it sets Stalwart's own limit back
+  for its run and raises it again after (`stalwart-harness.md`). `tests/live_contacts.rs`
+  still honours the instant at connect — the smallest version of what a host does.
 
 - **iTIP/iMIP inbound parse + RSVP are implemented; delivery/persistence wiring is
   staged.** `engine_core::scheduling` (keys, `SEQUENCE` ordering, the trust
@@ -793,19 +961,19 @@ what a client would assume:
   still the caller's job is *building* the `REPLY` object — the engine has no
   `Event` → iTIP serializer, and the answer keys to a `UID`/`SEQUENCE` only the caller
   holds.
-- **Only event object resources are written, not collections.** Creating or
-  deleting a *calendar collection* (`MKCALENDAR`, RFC 4791 §5.3.1; collection
-  `DELETE`) is out of scope — the write slice manages event resources within an
-  existing collection. The host provisions calendars out of band.
+- **A calendar is created, never renamed or deleted.** `MKCALENDAR` backs
+  `CalendarCollections::create_calendar` ("Import" above); renaming a calendar or deleting a
+  collection has no verb yet.
 - **A JSCalendar→iCalendar serializer and a structural iCal patcher are separate
   concerns.** The write carries the iCalendar body as `RawIcal`; constructing it
   for a create, and applying targeted patches to the stored raw for an update, are
   the caller's job in this slice (the engine supplies the conditional-`PUT`
   transport + outbox, not the serialization). The lossy projection is never
   re-serialized to the wire.
-- **CardDAV collection mutation is out of scope.** Existing address books and
-  group cards are readable; address-book/group create, rename, delete, and
-  membership mutation remain deferred.
+- **An address book is created, never renamed or deleted.** An extended `MKCOL`
+  (RFC 5689, `contact_create.rs`) backs `AddressBookCollections::create_address_book`, and
+  cards are imported by `contact_import.rs` (`contacts.md` → "CardDAV"); group create, rename,
+  delete and membership mutation remain deferred.
 - **Custom (non-IANA) `VTIMEZONE` expansion is staged.** A `TZID` is resolved as
   an IANA zone; a genuinely custom embedded `VTIMEZONE` is preserved in `RawIcal`
   but not parsed into the expander, so such an event stores with no occurrences
@@ -914,6 +1082,7 @@ the preservation assertion is written. Observed against each:
 | `ETag` on `PUT` | Yes (create + update) | Yes (create + update) | Yes (create + update) |
 | Stale `If-Match` | `412` | `412` | `412` |
 | Master + `RECURRENCE-ID` in one resource | Accepted | Accepted | Accepted |
+| Address books | The seeded person and group cards; Bob's home for scratch books | Alice's empty `default` book; a card stored verbatim, converted to 3.0 when asked for with no version | The seeded `harness` book and two read-only ones |
 | Read-only collection | Dave's calendar, shared to Alice read-only and listed **in her home** beside her own (`live_shared_calendars.rs`) | **The privilege fixture**: Bob's calendar, shared to Alice read-only | Two **address books**: the instance's users and an app's recently contacted |
 | Another principal's home | Listed in the principal collection; a home she may not read answers `403` | Named in the proxy sets (`delegation.php`); a home she may not read answers `207` with everything `403` | Named in the proxy sets; the principal collections refuse listing `405` (observed by hand: the fixture has one user) |
 | Scheduling (RFC 6638) | **Full auto-schedule** — advertises `calendar-auto-schedule`, exposes `CALDAV:schedule-inbox-URL` | **None** — the fixture loads no `Schedule\Plugin`, so its `DAV:` header lists `calendar-access` and not `calendar-auto-schedule` | Advertises `calendar-auto-schedule` |

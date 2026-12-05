@@ -43,40 +43,64 @@
 
 mod caldav_config;
 mod calendar;
+mod calendar_create;
+#[cfg(feature = "import")]
+mod calendar_import;
 mod carddav;
 mod carddav_config;
 mod carddav_ops;
+mod carddav_shared;
+mod carddav_sync;
+mod contact_create;
+#[cfg(feature = "import")]
+mod contact_import;
+mod created;
 mod credential_hosts;
 mod credential_scope;
 mod ctag_sync;
 mod dav;
 mod dav_client;
+mod dav_endpoint;
+#[cfg(test)]
+mod dav_endpoint_tests;
+mod dav_ids;
+#[cfg(feature = "import")]
+mod dav_import;
 mod delete_guard;
 mod discovery;
+mod epoch;
 mod error;
+mod error_cause;
 mod href;
 pub mod imip;
+mod keyed;
 mod multiget;
 mod owners;
+#[cfg(feature = "import")]
+mod precondition;
+mod presentation;
 mod provider;
+mod provider_writes;
 mod request;
 mod response;
 pub mod schedule_status;
 mod shared;
+mod spelling;
 mod sync;
+mod sync_pages;
 mod talk;
+mod target;
 #[cfg(test)]
 mod test_support;
 mod throttle;
 mod transport;
-mod vcard;
-mod vcard_escape;
-mod vcard_property;
-mod vcard_write;
 mod write;
+mod write_refusal;
 
 #[cfg(test)]
 mod bound_tests;
+#[cfg(test)]
+mod canonical_edge_tests;
 #[cfg(test)]
 mod carddav_class_tests;
 #[cfg(test)]
@@ -86,6 +110,12 @@ mod carddav_unit_tests;
 #[cfg(test)]
 mod carddav_write_tests;
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
+mod credential_failure_tests;
+#[cfg(test)]
+mod credential_source_tests;
+#[cfg(test)]
 mod ctag_sync_tests;
 #[cfg(test)]
 mod delete_guard_tests;
@@ -94,14 +124,26 @@ mod discovery_start_tests;
 #[cfg(test)]
 mod double_encoding_tests;
 #[cfg(test)]
-mod vcard_tests;
+mod keyed_tests;
+#[cfg(test)]
+mod multiget_spelling_tests;
+#[cfg(test)]
+mod new_event_id_tests;
+#[cfg(test)]
+mod spelling_fixture_tests;
+#[cfg(test)]
+mod truncated_tests;
+#[cfg(test)]
+mod unlocated_tests;
 #[cfg(test)]
 mod write_outcome_tests;
 
 pub use caldav_config::CalDavConfig;
 pub use carddav::CardDavProvider;
 pub use carddav_config::CardDavConfig;
+#[allow(deprecated)]
 pub use credential_hosts::CredentialHosts;
+pub use dav_endpoint::{DavBinding, DavEndpoint, DavEndpointConfig};
 /// The product a host names in every request's `User-Agent`, required by both configs.
 pub use engine_http::UserAgent;
 pub use error::CalDavError;
@@ -118,8 +160,8 @@ pub use transport::Credentials;
 pub fn fuzz_parse(data: &[u8]) {
     use engine_core::ids::{CalendarId, EventId};
     let (Ok(id), Ok(calendar)) = (
-        EventId::try_from("/fuzz/r.ics"),
-        CalendarId::try_from("/fuzz/"),
+        EventId::try_from("/fuzz/r.ics"), // dav-id: exempt fixed fuzz name
+        CalendarId::try_from("/fuzz/"),   // dav-id: exempt fixed fuzz name
     ) else {
         return;
     };

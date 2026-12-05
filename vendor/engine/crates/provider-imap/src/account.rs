@@ -18,9 +18,11 @@ use std::{
 };
 
 use engine_core::ids::{MailboxId, SharedAccountId};
+#[cfg(test)]
+use engine_provider::TlsVersion;
 use engine_provider::{
-    Capabilities, ConnectionInfo, MimeWrapper, ProviderResult, ReportControls, ReportEvidence,
-    ReportVerdicts, SharedAccounts, TlsVersion,
+    Capabilities, ConnectionInfo, CredentialSubject, MessageDetail, ProviderResult, ReportControls,
+    ReportEvidence, ReportVerdicts, SharedAccounts,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -28,14 +30,17 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
+#[cfg(test)]
+use crate::pool::{DEFAULT_MAX_CONNECTIONS, Dial, VALIDATE_AFTER_REST};
 use crate::{
     capability::Extension,
     config::ImapConfig,
-    dial::connect_session,
+    endpoint::{ImapEndpoint, ImapLimits},
     error::ImapError,
-    filing::{SmtpSender, resolve_smtp},
+    filing::SmtpSender,
     gmail::GmailMail,
-    pool::{DEFAULT_MAX_CONNECTIONS, Dial, ImapPool, VALIDATE_AFTER_REST},
+    managesieve::Sieve,
+    pool::ImapPool,
     provider::ImapProvider,
     store::Namespaces,
     transport::Connection,
@@ -53,12 +58,11 @@ pub struct ImapAccount<S> {
     pool: Arc<ImapPool<S>>,
     /// Shared by every provider this account binds; each send dials its own SMTP connection.
     smtp: Option<Arc<SmtpSender>>,
-    /// The host-installed MIME wrapper every folder's submissions consult when a
-    /// draft asks for crypto ([`engine_provider::Draft::sign`],
-    /// [`engine_provider::Draft::encrypt`]); `None` sends plainly.
-    mime_wrapper: Option<Arc<dyn MimeWrapper>>,
     /// The sync-depth floor from `ImapConfig::with_since`, handed to every provider.
     since: Option<time::Date>,
+    /// How much of each message every listing reads
+    /// ([`with_message_detail`](Self::with_message_detail)).
+    detail: MessageDetail,
     /// The capabilities and TLS version the first connection negotiated. Every connection in
     /// the pool dials the same server as the same user, so this describes all of them.
     connection_info: ConnectionInfo,
@@ -70,6 +74,11 @@ pub struct ImapAccount<S> {
     namespaces: Arc<OnceLock<Namespaces>>,
     /// Whether the session advertised Gmail's `X-GM-EXT-1` (`crate::gmail`).
     gmail: bool,
+    /// The account's rules and reply over ManageSieve, where configured; what it offers is what
+    /// its probe found (`crate::managesieve::reach`).
+    sieve: Option<Arc<dyn Sieve>>,
+    /// Who the account's source signs in as, which every connection in the pool presents.
+    pub(crate) subject: CredentialSubject,
 }
 
 impl<S> core::fmt::Debug for ImapAccount<S> {
@@ -85,9 +94,12 @@ impl<S> core::fmt::Debug for ImapAccount<S> {
 
 impl ImapAccount<TlsStream<TcpStream>> {
     /// Connects over TLS (implicit or STARTTLS, per the config) and authenticates with the
-    /// [`Credentials`](crate::Credentials) the config's source gives, a password or an OAuth
-    /// 2.0 access token, proving them and reading the server's capabilities. The connection is kept
-    /// for the first folder that needs one.
+    /// [`Credential`](engine_provider::Credential) the config's source gives: a password, an
+    /// OAuth 2.0 access token, or an administrator's password acting as another account
+    /// ([`Credential::ActingAs`](engine_provider::Credential::ActingAs), read its warning
+    /// first). This proves the credential and reads the server's capabilities, and the
+    /// connection is kept for the first folder that needs one. Every later connection the
+    /// account opens must sign in as the same account, the one whose mailbox this one opened.
     ///
     /// The `connector` carries the host's trust policy — the library never bakes in a root
     /// store, so a mobile host (or the self-signed test fixture) injects its own
@@ -95,92 +107,86 @@ impl ImapAccount<TlsStream<TcpStream>> {
     /// too, and reports through the config's connect observer, so a host sees each socket the
     /// account opens.
     ///
+    /// This is [`ImapEndpoint`](crate::ImapEndpoint) with no ceiling of its own and one bind: a
+    /// host serving many users builds the endpoint once and binds each user to it.
+    ///
     /// # Errors
     ///
     /// [`ImapError`] on a TCP/TLS/authentication failure or a bad server name.
     pub async fn connect(config: &ImapConfig, connector: TlsConnector) -> Result<Self, ImapError> {
-        let smtp = config
-            .smtp
-            .as_ref()
-            .map(|settings| resolve_smtp(settings, &connector, config));
-        let (connection, tls_version) = connect_session(config, &connector).await?;
-        let dial = dial_tls(config.clone(), connector);
-        Ok(Self::build(
-            connection,
-            dial,
-            smtp,
-            config.mime_wrapper.clone(),
-            config.since,
-            tls_version,
-        ))
+        ImapEndpoint::new(connector, ImapLimits::unbounded())
+            .bind(config.clone())
+            .connect()
+            .await
     }
-}
-
-/// The pool's dial for a live account: the same TCP, TLS and authentication sequence as the
-/// first connection, from the same config. Each dial asks the config's
-/// [`CredentialSource`](crate::CredentialSource) afresh, so a connection opened an hour after
-/// [`ImapAccount::connect`] presents a token that is valid then.
-fn dial_tls(config: ImapConfig, connector: TlsConnector) -> Dial<TlsStream<TcpStream>> {
-    let config = Arc::new(config);
-    Arc::new(move || {
-        let config = Arc::clone(&config);
-        let connector = connector.clone();
-        Box::pin(async move {
-            connect_session(&config, &connector)
-                .await
-                .map(|(connection, _tls_version)| connection)
-        })
-    })
 }
 
 impl<S> ImapAccount<S> {
     /// Builds an account around its first `connection`, advertising submission iff SMTP is
     /// configured and recording the `tls_version` the dial negotiated (`None` when the stream
     /// is not TLS — the offline mock).
+    #[cfg(test)]
     fn build(
         connection: Connection<S>,
         dial: Dial<S>,
         smtp: Option<SmtpSender>,
-        mime_wrapper: Option<Arc<dyn MimeWrapper>>,
         since: Option<time::Date>,
         tls_version: Option<TlsVersion>,
+        subject: CredentialSubject,
     ) -> Self {
         let capabilities = capabilities(&connection, smtp.is_some());
         let gmail = connection.negotiated.has(Extension::XGmExt1);
         let pool = ImapPool::new(dial, DEFAULT_MAX_CONNECTIONS, VALIDATE_AFTER_REST);
         pool.adopt(connection);
-        Self {
+        Self::over_pool(
             pool,
-            smtp: smtp.map(Arc::new),
-            mime_wrapper,
+            smtp.map(Arc::new),
             since,
-            connection_info: ConnectionInfo {
+            ConnectionInfo {
                 tls_version,
                 ..ConnectionInfo::new(capabilities)
             },
-            shared_account: None,
-            namespaces: Arc::new(OnceLock::new()),
             gmail,
+            Arc::new(OnceLock::new()),
+            subject,
+        )
+    }
+
+    /// An account drawing from `pool`, which another connect may already have opened: what the
+    /// server's first session said is `connection_info`, `gmail` and `namespaces`.
+    pub(crate) fn over_pool(
+        pool: Arc<ImapPool<S>>,
+        smtp: Option<Arc<SmtpSender>>,
+        since: Option<time::Date>,
+        connection_info: ConnectionInfo,
+        gmail: bool,
+        namespaces: Arc<OnceLock<Namespaces>>,
+        subject: CredentialSubject,
+    ) -> Self {
+        Self {
+            pool,
+            smtp,
+            since,
+            detail: MessageDetail::Full,
+            connection_info,
+            shared_account: None,
+            namespaces,
+            gmail,
+            sieve: None,
+            subject,
         }
+    }
+
+    /// This account with its ManageSieve service.
+    pub(crate) fn with_sieve_service(mut self, sieve: Option<Arc<dyn Sieve>>) -> Self {
+        self.sieve = sieve;
+        self
     }
 
     /// An account over an already-open, logged-in mock connection, whose pool cannot dial a
     /// second: once the one connection is spent, a call fails the way it would with no network.
     #[cfg(test)]
     pub(crate) fn offline(connection: Connection<S>, smtp: Option<SmtpSender>) -> Self
-    where
-        S: 'static,
-    {
-        Self::offline_wrapped(connection, smtp, None)
-    }
-
-    /// [`offline`](Self::offline), with a MIME wrapper installed for the wrap-seam tests.
-    #[cfg(test)]
-    pub(crate) fn offline_wrapped(
-        connection: Connection<S>,
-        smtp: Option<SmtpSender>,
-        mime_wrapper: Option<Arc<dyn MimeWrapper>>,
-    ) -> Self
     where
         S: 'static,
     {
@@ -192,7 +198,12 @@ impl<S> ImapAccount<S> {
                 )))
             })
         });
-        Self::build(connection, dial, smtp, mime_wrapper, None, None)
+        // A subject of its own, as a fixed credential has.
+        let fixed = engine_provider::FixedCredential::unique(engine_provider::Credential::bearer(
+            "offline",
+        ));
+        let subject = engine_provider::CredentialSource::subject(&fixed).clone();
+        Self::build(connection, dial, smtp, None, None, subject)
     }
 
     /// The same account, covering a mail store shared **with** the credential rather than the
@@ -215,12 +226,14 @@ impl<S> ImapAccount<S> {
         Self {
             pool: Arc::clone(&self.pool),
             smtp: self.smtp.clone(),
-            mime_wrapper: self.mime_wrapper.clone(),
             since: self.since,
+            detail: self.detail,
             connection_info: self.connection_info,
             shared_account: Some(handle),
             namespaces: Arc::clone(&self.namespaces),
             gmail: self.gmail,
+            sieve: self.sieve.clone(),
+            subject: self.subject.clone(),
         }
     }
 
@@ -230,7 +243,16 @@ impl<S> ImapAccount<S> {
     #[must_use]
     pub fn gmail(&self) -> Option<GmailMail<S>> {
         (self.gmail && self.shared_account.is_none())
-            .then(|| GmailMail::new(Arc::clone(&self.pool)))
+            .then(|| GmailMail::new(Arc::clone(&self.pool), self.subject.clone()))
+    }
+
+    /// Sets how much of each message the listings of this account's providers read; see
+    /// [`ImapProvider::with_message_detail`]. A [`gmail`](Self::gmail) store is asked per read
+    /// ([`GmailMail::messages_at`]).
+    #[must_use]
+    pub fn with_message_detail(mut self, detail: MessageDetail) -> Self {
+        self.detail = detail;
+        self
     }
 
     /// A provider bound to `mailbox` for its email scope, drawing its connections from this
@@ -241,12 +263,14 @@ impl<S> ImapAccount<S> {
             Arc::clone(&self.pool),
             mailbox,
             self.smtp.clone(),
-            self.mime_wrapper.clone(),
             self.since,
             self.connection_info,
             self.shared_account.clone(),
             Arc::clone(&self.namespaces),
         )
+        .with_message_detail(self.detail)
+        // A shared mail store's rules are its owner's, not this login's.
+        .with_sieve(self.sieve.clone().filter(|_| self.shared_account.is_none()))
     }
 
     /// How many more folders this account can watch before a watch would take the last
@@ -263,6 +287,10 @@ impl<S> ImapAccount<S> {
     /// watches are untouched, and fail on their own when their socket does.
     pub fn invalidate(&self) {
         self.pool.invalidate();
+        // A new network may reach a ManageSieve service the old one did not, or not reach it.
+        if let Some(sieve) = &self.sieve {
+            sieve.want_probe();
+        }
     }
 }
 
@@ -295,7 +323,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ImapAccount<S> {
 
 /// What every provider of an account advertises: the mail surface every IMAP session has,
 /// submission when SMTP is configured, and push when the server offers `IDLE`.
-fn capabilities<S>(connection: &Connection<S>, smtp: bool) -> Capabilities {
+pub(crate) fn capabilities<S>(connection: &Connection<S>, smtp: bool) -> Capabilities {
     // Mail writes (`UID STORE`/`MOVE`/`EXPUNGE`) and body fetch (`UID FETCH BODY.PEEK[]`) need
     // no extra config — every IMAP session can issue them — so those capabilities are
     // unconditional, unlike submission which depends on a configured SMTP transport.
@@ -303,8 +331,8 @@ fn capabilities<S>(connection: &Connection<S>, smtp: bool) -> Capabilities {
         .with_mail()
         .with_mail_writes()
         // All three registered keywords are expressible; whether the *server* stores them is a
-        // per-mailbox fact (`\*` in `PERMANENTFLAGS`) that only a `SELECT` can answer, so the
-        // report path checks it per call and refuses rather than writing a flag the server
+        // per-mailbox fact (`PERMANENTFLAGS`, `crate::permanent`) that only a `SELECT` can answer,
+        // so the report path checks it per call and refuses rather than writing a flag the server
         // discards (`crate::report`). The evidence is `Convention`: IMAP has no way to say
         // whether anything trained on the keyword.
         .with_mail_report(ReportControls {
@@ -315,8 +343,14 @@ fn capabilities<S>(connection: &Connection<S>, smtp: bool) -> Capabilities {
         // Storing a draft is an `APPEND`, so it needs nothing submission needs: an account with
         // no SMTP transport configured can still keep drafts.
         .with_mail_drafts()
+        // On the draft's own `APPEND`; a Drafts folder that allows no new keywords gets the
+        // draft without them, and the receipt says so (`crate::place`).
+        .with_draft_keywords()
         // `CREATE`/`RENAME`/`DELETE` are base protocol on both dialects.
-        .with_mailbox_writes();
+        .with_mailbox_writes()
+        // `UID SEARCH UID 1:n SINCE … BEFORE …` is base protocol, so a widening fetches only the
+        // folder's older mail and keeps its cursor (`crate::band`).
+        .with_band_widening();
     if smtp {
         // Both submission capabilities ride the same SMTP transport: the assembler
         // (`engine-rfc5322`) builds the whole message, so this adapter owns every
@@ -334,6 +368,11 @@ fn capabilities<S>(connection: &Connection<S>, smtp: bool) -> Capabilities {
     // whether to offer an "as it comes in" strategy or fall back to polling.
     if connection.idle_available() {
         capabilities = capabilities.with_idle();
+    }
+    // A new folder can be given a role only where the server advertises `CREATE-SPECIAL-USE`
+    // and roles can be read back (`Negotiated::may_create_with_role`).
+    if connection.negotiated.may_create_with_role() {
+        capabilities = capabilities.with_mailbox_create_role();
     }
     // Shares are listable where the server can say whose mail is whose (`NAMESPACE`) and can
     // grant access at all (`ACL`, RFC 4314 — how one IMAP user shares with another). Gmail and

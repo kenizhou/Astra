@@ -15,7 +15,7 @@
 //! normalizers and (next) the fetch layer produce.
 
 use engine_core::error::FailureClass;
-use engine_provider::ProviderError;
+use engine_provider::{CauseCode, FailureCause, ProviderError, ServerText};
 use serde_json::Value;
 
 /// A Microsoft Graph protocol failure.
@@ -28,16 +28,18 @@ pub enum GraphError {
     Transport(#[from] engine_http::SendError),
 
     /// The server returned a non-success HTTP status. The Graph error `code` is
-    /// captured when the body carried the standard envelope, and the raw body is
-    /// kept for diagnostics.
-    #[error("Graph HTTP {status} (code {code:?}): {body}")]
+    /// captured when the body carried the standard envelope and the code is of a code's shape
+    /// ([`CauseCode`]). The body is kept, but shown nowhere ([`ServerText`]): it can echo what
+    /// the request carried.
+    #[error("Graph HTTP {status}{}", code_suffix(code.as_deref()))]
     Status {
         /// The HTTP status code.
         status: u16,
-        /// The Graph error `code`, when the body carried the standard envelope.
+        /// The Graph error `code`, when the body carried the standard envelope and it is of a
+        /// code's shape.
         code: Option<String>,
-        /// The raw response body.
-        body: String,
+        /// The response body, possibly echoing what the request carried.
+        body: ServerText,
         /// When the server said to come back — Graph's `Retry-After`, read off the reply
         /// by [`engine_http::Sent::stated_wait`]. Graph is the one adapter here whose server
         /// reliably names an instant, and until now the funnel read it for its own backoff
@@ -47,7 +49,7 @@ pub enum GraphError {
 
     /// A response was not the JSON the protocol requires.
     #[error("malformed Graph JSON: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(engine_provider::JsonFault),
 
     /// A response was structurally not what the protocol requires (a missing `id`,
     /// an absent `value` array or `@odata.deltaLink`, …).
@@ -59,6 +61,19 @@ pub enum GraphError {
     /// input.
     #[error("invalid mailbox address: {0}")]
     InvalidAddress(String),
+
+    /// The credential could not be presented, or not replaced: the account's
+    /// [`CredentialSource`](engine_provider::CredentialSource) did not permit the origin, had no
+    /// credential to give, or did not answer within the request's deadline; the engine refused
+    /// the origin (plaintext HTTP, except to loopback from an account configured there); or the
+    /// credential is not a token, which is all Graph signs in with. In each of those nothing was
+    /// sent. When the source fails as it is asked to replace a token Graph refused with a `401`,
+    /// a request was sent and refused, and this takes the `401`'s place. Classified as the
+    /// source classified it, and `Permanent` for a refusal.
+    /// As a [`ProviderError`] it is the source's own, which says that no credential could be had
+    /// ([`ProviderError::is_credential_failure`]).
+    #[error("no credential to present: {0}")]
+    Credential(ProviderError),
 }
 
 impl GraphError {
@@ -71,9 +86,32 @@ impl GraphError {
         Self::Status {
             status,
             code,
-            body,
+            body: ServerText::from(body),
             retry_after: None,
         }
+    }
+
+    /// What the server answered, as a status and a code and nothing it wrote in prose; `None`
+    /// where no answer is behind the error. The one reading of a Graph refusal for a host.
+    #[must_use]
+    pub fn cause(&self) -> Option<FailureCause> {
+        match self {
+            Self::Status { status, code, .. } => {
+                let cause = FailureCause::http(*status);
+                Some(
+                    code.as_deref()
+                        .map_or(cause.clone(), |code| cause.with_code(code)),
+                )
+            }
+            Self::Credential(source) => source.cause().cloned(),
+            _ => None,
+        }
+    }
+
+    /// `error` with this error as its source and what the server answered as its cause: the one
+    /// way an adapter turns a Graph error into the engine's.
+    pub(crate) fn carrying(self, error: ProviderError) -> ProviderError {
+        error.with_cause(self.cause()).with_source(self)
     }
 
     /// Records when the server said this would clear, from [`engine_http::Sent::stated_wait`].
@@ -121,12 +159,14 @@ impl GraphError {
     /// `502` or `504` says the server behind it gave no answer rather than that it refused,
     /// or a success arrived whose body cannot be read. Every other status is the server's own
     /// answer, and a connect or handshake that never completed sent nothing.
-    fn leaves_outcome_unknown(&self) -> bool {
+    pub(crate) fn leaves_outcome_unknown(&self) -> bool {
         match self {
             Self::Transport(err) => err.may_have_been_received(),
             Self::Status { status, .. } => engine_http::gateway_without_answer(*status),
             Self::Json(_) => true,
-            Self::Protocol(_) | Self::InvalidAddress(_) => false,
+            // Nothing was sent, or what was sent was refused with a `401`, which says the
+            // request was not processed.
+            Self::Protocol(_) | Self::InvalidAddress(_) | Self::Credential(_) => false,
         }
     }
 
@@ -147,7 +187,7 @@ impl GraphError {
     fn unless_unknown(self, outcome: &str) -> ProviderError {
         if self.leaves_outcome_unknown() {
             let detail = format!("{self}; {outcome}");
-            ProviderError::needs_confirmation(detail).with_source(self)
+            self.carrying(ProviderError::needs_confirmation(detail))
         } else {
             self.into()
         }
@@ -175,6 +215,9 @@ impl GraphError {
             // incompatibility, and a malformed address is the caller's input: retrying the
             // same request will not fix either.
             Self::Json(_) | Self::Protocol(_) | Self::InvalidAddress(_) => FailureClass::Permanent,
+            // The source's own class: a broker that is down is retried, consent that is gone is
+            // the person's to give again.
+            Self::Credential(source) => source.class(),
         }
     }
 }
@@ -190,17 +233,39 @@ fn transport_class(err: &engine_http::SendError) -> FailureClass {
 }
 
 /// A client error outside any exchange, such as a client that could not be built.
+/// A response that is not the JSON a read needs, without what it held.
+impl From<serde_json::Error> for GraphError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err.into())
+    }
+}
+
 impl From<reqwest::Error> for GraphError {
     fn from(err: reqwest::Error) -> Self {
         Self::Transport(err.into())
     }
 }
 
-/// Extracts the Graph error `code` from a `{ "error": { "code": .. } }` body, or
-/// `None` when the body is not the standard envelope.
+/// The source's failure, or the engine's refusal of an origin or a kind of credential, with
+/// the class it gave.
+impl From<engine_provider::CredentialFailure> for GraphError {
+    fn from(failure: engine_provider::CredentialFailure) -> Self {
+        Self::Credential(failure.into_error())
+    }
+}
+
+/// ` (code X)` where the error names a code, else nothing.
+fn code_suffix(code: Option<&str>) -> String {
+    code.map(|code| format!(" (code {code})"))
+        .unwrap_or_default()
+}
+
+/// Extracts the Graph error `code` from a `{ "error": { "code": .. } }` body, or `None` when the
+/// body is not the standard envelope or the code is not of a code's shape ([`CauseCode`]).
 fn error_code(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
-    value.get("error")?.get("code")?.as_str().map(str::to_owned)
+    let code = value.get("error")?.get("code")?.as_str()?;
+    CauseCode::new(code).map(|code| code.as_str().to_owned())
 }
 
 /// Maps an HTTP status to a [`FailureClass`]. Graph throttles with `429`
@@ -229,6 +294,11 @@ pub(crate) fn unread_answer(detail: &str) -> ProviderError {
 
 impl From<GraphError> for ProviderError {
     fn from(err: GraphError) -> Self {
+        // The source's own error, passed through as it gave it: its class, and a rate limit's
+        // instant with it.
+        if let GraphError::Credential(source) = err {
+            return source;
+        }
         let class = err.failure_class();
         let detail = err.to_string();
         // A rate limit is the one class that carries *when*: the outbox obeys a provider's
@@ -240,9 +310,13 @@ impl From<GraphError> for ProviderError {
         } else {
             ProviderError::new(class, detail)
         };
-        error.with_source(err)
+        err.carrying(error)
     }
 }
+
+#[cfg(test)]
+#[path = "error_cause_tests.rs"]
+mod cause_tests;
 
 #[cfg(test)]
 mod tests {
@@ -385,6 +459,22 @@ mod tests {
             .into();
         assert_eq!(json.failure_class(), FailureClass::Permanent);
         assert!(json.to_string().contains("malformed Graph JSON"));
+    }
+
+    #[test]
+    fn a_credential_failure_keeps_the_class_its_source_gave() {
+        // A broker that is down is retried; nothing was sent, so a submission it stopped is
+        // not left needing confirmation.
+        let failure = GraphError::Credential(ProviderError::retryable("the broker is down"));
+        assert_eq!(failure.failure_class(), FailureClass::Retryable);
+        assert!(!failure.leaves_outcome_unknown());
+        let neutral = failure.into_submission_error();
+        assert_eq!(neutral.class(), FailureClass::Retryable);
+        assert_eq!(
+            neutral.detail(),
+            "the broker is down",
+            "passed through as it came"
+        );
     }
 
     #[test]
