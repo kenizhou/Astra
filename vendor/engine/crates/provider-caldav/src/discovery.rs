@@ -18,7 +18,8 @@
 //! The same `PROPFIND` asks for the principal's `calendar-user-address-set` (RFC 6638
 //! §2.4.1), the addresses the server schedules as for this user. Only the principal carries
 //! it, so the short-circuit leaves it unread and [`principal_addresses`] asks for it when a
-//! host does.
+//! host does. The calendar the server files scheduling messages in (RFC 6638 §9.2) is read the
+//! same way (`default_calendar.rs`): from the principal, else from its scheduling inbox.
 
 use engine_core::{calendar::Calendar, version::CollectionTag};
 use engine_provider::{CalendarUserAddresses, ConnectObserver, ConnectStep, IgnoreConnectSteps};
@@ -54,6 +55,9 @@ pub(crate) struct CalendarHome {
     /// Whether the principal has a scheduling inbox or outbox (RFC 6638 §2.2), when discovery
     /// read the principal itself; `None` when the home was found without asking it.
     pub(crate) scheduling_collections: Option<bool>,
+    /// The principal's scheduling outbox (RFC 6638 §2.1.2), absolute, when discovery read the
+    /// principal and it named one.
+    pub(crate) schedule_outbox: Option<String>,
 }
 
 /// Resolves the calendar home, starting at `start_href`.
@@ -91,6 +95,7 @@ pub(crate) async fn discover_home(
             principal,
             addresses: address_set(&bootstrap),
             scheduling_collections: None,
+            schedule_outbox: None,
         });
     }
     // RFC 6764 §6: the calendar-home-set is a property of the principal resource,
@@ -112,6 +117,7 @@ pub(crate) async fn discover_home(
         principal: Some(principal),
         addresses: Some(address_set(&from_principal).unwrap_or(CalendarUserAddresses::NotEnabled)),
         scheduling_collections: Some(scheduling_collections(&from_principal)),
+        schedule_outbox: schedule_outbox(exec, &at, &from_principal),
     })
 }
 
@@ -147,6 +153,8 @@ pub(crate) async fn discover_shared_home(
         principal: Some(at),
         addresses: Some(address_set(&answer).unwrap_or(CalendarUserAddresses::NotEnabled)),
         scheduling_collections: Some(scheduling_collections(&answer)),
+        // The owner's outbox is not the credential's: a bound store never asks free/busy.
+        schedule_outbox: None,
     })
 }
 
@@ -188,6 +196,19 @@ pub(crate) fn follow(exec: &dyn DavExecutor, at: &str, href: &str) -> Result<Str
     Ok(href)
 }
 
+/// Asks `principal` for its scheduling outbox, `None` when it names none.
+///
+/// # Errors
+///
+/// Returns [`CalDavError`] on a transport/HTTP failure or a redirect loop.
+pub(crate) async fn principal_outbox(
+    exec: &dyn DavExecutor,
+    principal: &str,
+) -> Result<Option<String>, CalDavError> {
+    let (response, at) = propfind_principal(exec, principal, &IgnoreConnectSteps).await?;
+    Ok(schedule_outbox(exec, &at, &response))
+}
+
 /// Asks `principal` for the addresses the server schedules as for this user.
 ///
 /// The principal is the resource RFC 6638 §2.4.1 puts the property on, so a principal that
@@ -207,7 +228,7 @@ pub(crate) async fn principal_addresses(
 /// `PROPFIND`s `href` for the principal/home properties, following up to
 /// [`MAX_REDIRECTS`] redirects and reporting each to `observer`. Returns the answer with the
 /// href it came from, which the hrefs in it resolve against.
-async fn propfind_principal(
+pub(crate) async fn propfind_principal(
     exec: &dyn DavExecutor,
     href: &str,
     observer: &dyn ConnectObserver,
@@ -387,6 +408,15 @@ fn scheduling_collections(multistatus: &MultiStatus) -> bool {
                     .hrefs(name)
                     .is_some_and(|hrefs| !hrefs.is_empty())
             })
+    })
+}
+
+/// The first `schedule-outbox-URL` a principal's answer names, resolved against the request
+/// `at` that returned it. One on an origin the credential may not go to is left out.
+fn schedule_outbox(exec: &dyn DavExecutor, at: &str, multistatus: &MultiStatus) -> Option<String> {
+    multistatus.responses.iter().find_map(|response| {
+        let href = response.props.hrefs("schedule-outbox-url")?.first()?;
+        follow(exec, at, href).ok()
     })
 }
 

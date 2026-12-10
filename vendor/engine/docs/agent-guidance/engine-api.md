@@ -231,7 +231,10 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   comes from the adapter crate. So are the capabilities a host reaches through `Provider` and
   drives itself: an account's mail rules and reply (`MailRules`, `Vacation`, the
   `engine_core::rules` and `engine_core::vacation` models, `plan_rules`, `RuleSetVersion`,
-  `RawRules`, and `ProviderError`, which each of their calls fails with).
+  `RawRules`, and `ProviderError`, which each of their calls fails with). Likewise the free/busy
+  vocabulary (`FreeBusy`, `Rooms`, `FreeBusyQuery`, `FreeBusyReport` and its entries, `UtcRange`,
+  `BusyKind`, `BusyPeriod`, `normalise_periods`): the host reaches `Provider::free_busy` and
+  `Provider::rooms` like `Vacation`, and the facade has no method of its own for them.
 - **Display-side timezone resolution.** `resolve_instant` / `resolve_instant_in` /
   `is_supported_zone` / `available_zones` / `primary_zone` (with `ExpandError`) are
   re-exported from `engine-recurrence`
@@ -335,9 +338,16 @@ Step 6 lands in small, tested slices. Order and status:
      - **A write that did not reconcile is still a write.** The reconcile is a *local* step
        after a write the server already accepted, so it can never fail the write: it is
        reported as `Reconciled::{Applied, Busy, Failed}` on the outcome, never as an error.
-       `Busy` means a concurrent sync holds the event scope. Recover by re-reading
-       (`Engine::reconcile_calendar_events`, also the batch path for a host driving the
-       low-level `engine_sync` drivers itself) — **never** by re-issuing the write.
+       The write methods pause between attempts with `tokio::time::sleep`, so they panic
+       outside a Tokio runtime with its timer enabled (their `# Panics` docs say so).
+       `Busy` means a concurrent pass held the event scope past a short retry. The pass
+       holding it may have read before the write, so the engine records the debt and every
+       `sync_calendar`, `reconcile_calendar_events` and `reach_calendar` of this engine ends
+       by re-reading what is owed (`engine/owed_rereads.rs`). Only a pass of another process
+       or a restart leaves it to the next sync; re-read with `Engine::reconcile_calendar_events`
+       (also the batch path for a host driving the low-level `engine_sync` drivers itself) —
+       **never** by re-issuing the write. Contact writes follow the same rule:
+       `ContactReconciled::Busy` is settled by the end of `sync_contacts` / `sync_contact_cards`.
 4. **Mail sync — _one entrypoint, and the engine owns the fan-out._**
    `Engine::sync_mail(providers, account, tuning, observer)` takes the account's mail
    providers — one per folder wherever the mail delta is per-folder (IMAP, and **Graph**,
@@ -514,7 +524,7 @@ outbox facade: a successful `submit_mail` commits the op `Succeeded` (read back 
 `pending_op_state`), a failed send surfaces as `ApiError::Sync`, and an unknown op id
 reads back `None`. A `sync_mail` with a closure observer then asserts
 one `SyncCommit` lands with `fetched == total == 2`. Run the standard gate (`AGENTS.md`):
-`cargo +nightly fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D
+`scripts/ci/fmt.sh --check`, `cargo clippy --workspace --all-targets --all-features -- -D
 warnings`, `cargo test --workspace --all-features`, `cargo doc`. `engine-api`'s own
 lines are 100%-covered by these tests (no live provider needed).
 

@@ -342,6 +342,14 @@ are split escape-aware so the writer and the parser agree.
   Pinned offline by `src/truncated_tests.rs` (Stalwart's pages, scrubbed, in
   `tests/fixtures/truncated/`) and live by `tests/live_truncated_listing.rs`, which seeds more than
   the limit into a calendar of its own on each server and deletes it.
+- **The default calendar** is the one the server files new scheduling messages in
+  (`schedule-default-calendar-URL`, RFC 6638 §9.2, defined on the scheduling inbox). Every
+  calendar listing reads it: from the principal, where Sabre and Nextcloud also answer it, else
+  from the inbox the principal names with a `Depth: 0` `PROPFIND`, and marks the listed calendar
+  whose canonical href equals it `is_default` (`default_calendar.rs`). The principal is asked
+  afresh each time, since the user can change the default; this is also the read a lenient server's
+  short-circuit past the principal needs. A server that names none, a refused read, or a store
+  bound to another principal leaves every calendar unmarked.
 - **A server without `sync-collection`** is read through its CTag (`ctag_sync`), for
   calendars and address books alike. It counts as one when the report is refused with the
   `DAV:supported-report` precondition in a `403` or `409` (RFC 3253 §3.6, the answer the RFC
@@ -486,9 +494,10 @@ sharing both is listed by each under the same handle.
   pass rather than failing the calendar sync over a label.
   A calendar the user's principal owns has none. Observed: a calendar in another principal's
   home names that principal on all three servers; Stalwart **also lists the calendars shared
-  with the user in the user's own home**, each naming its true owner; Nextcloud's in-home share
-  (`…_shared_by_bob`) names its owner; SabreDAV names an in-home share's **sharee** as its
-  owner and offers nothing else without its sharing plugin, so `bob-readonly` stays ownerless.
+  with the user in the user's own home** (STALWART-14), each naming its true owner;
+  Nextcloud's in-home share (`…_shared_by_bob`) names its owner; SabreDAV names an in-home
+  share's **sharee** as its owner and offers nothing else without its sharing plugin, so
+  `bob-readonly` stays ownerless.
 - **Address books take the same routes** (`crate::carddav_shared`). The principal description
   also asks `addressbook-home-set`, and a candidate is kept when that home lists an address book
   the credential is granted properties on (`ADDRESS_BOOK_LIST_PROPFIND`). The proxy sets are a
@@ -500,7 +509,7 @@ sharing both is listed by each under the same handle.
   dave's read-only book is read and offers no destination, the group's takes a create and a
   delete. Stalwart also lists both shared address books in alice's **own** home, as it does
   calendars, so a host holding the store and the user's own account sees each book twice
-  unless it tells them apart by href.
+  unless it tells them apart by href (STALWART-14).
 - **Provenance of a calendar** (`Calendar::provenance`, `calendar-semantics.md`, "Calendar
   provenance"): `CS:subscribed` in the `resourcetype` is a subscribed feed, `CS:shared` or a
   `DAV:owner` that is not the account's principal is shared, and a collection the account holds
@@ -923,6 +932,34 @@ what a client would assume:
   the organizer's `PUT` with `201`, and logs nothing. The harness raises the throttle at
   bootstrap so the suite is re-runnable (`stalwart-harness.md`).
 
+## Free/busy and rooms
+
+`CalDavProvider::free_busy()` is `Some` only where the server advertises `calendar-auto-schedule`
+and the principal names a `schedule-outbox-URL` (a server whose discovery answered the home
+without the principal reads it on first use); SabreDAV without its scheduling plugin has neither,
+and answers a `POST` `501`. A bound (shared) store never asks.
+
+- **The request.** `build_free_busy_request` posted to the outbox as
+  `text/calendar; method=REQUEST` (`DavMethod::Post`, through `send_write`, with no precondition).
+  A `POST` that asks and changes nothing is not an unconfirmed write: a lost answer is retryable.
+  The organiser is the first `mailto:` address of the principal's `calendar-user-address-set`; a
+  principal with none cannot ask, which is `ProviderError::invalid_state`, as is a `403` on the
+  whole `POST` (Nextcloud's `disableFreeBusy`, another user's outbox).
+- **Whole UTC days.** The range sent is widened to whole UTC days and the answer clipped back to
+  the range asked (`NEXTCLOUD-1`).
+- **The answer.** `schedule_response.rs` reads each `response` by its `recipient`, never by
+  position: `2.x` with `calendar-data` becomes `Answered`, `3.7` `NotFound`, `3.8` `NotPermitted`,
+  and anything else, or unreadable `calendar-data`, `NotAnswered` for that person alone. Only the
+  status code token is kept. An address the server never mentions is `NotAnswered`.
+- **Rooms.** `rooms()` is `Some` under the same condition. `list_rooms` asks each
+  `principal-collection-set` collection for its `principal-search-property-set` once, and runs a
+  `principal-property-search` for `calendar-user-type` = `ROOM` only where that property is
+  offered. Nextcloud offers only `displayname` and `email-address`, so it lists no rooms, as an
+  empty `NotListed` list (as is a principal that refuses the collection question with `403` or `404`; `VisibleOnly` where a search runs): a search can only list what the account may read. A room needs a
+  `mailto:` address to be invitable and is left out without one. No harness server has a room
+  directory, so the listing is tested offline against RFC-shaped fixtures.
+- **Writes.** An invitee's kind is written as `CUTYPE` on create and on an invitee patch.
+
 ## Known limitations (documented, not bugs)
 
 - **A bearer token is only ever sent as `Bearer`, never as a Basic password**, whatever the
@@ -1083,7 +1120,7 @@ the preservation assertion is written. Observed against each:
 | Stale `If-Match` | `412` | `412` | `412` |
 | Master + `RECURRENCE-ID` in one resource | Accepted | Accepted | Accepted |
 | Address books | The seeded person and group cards; Bob's home for scratch books | Alice's empty `default` book; a card stored verbatim, converted to 3.0 when asked for with no version | The seeded `harness` book and two read-only ones |
-| Read-only collection | Dave's calendar, shared to Alice read-only and listed **in her home** beside her own (`live_shared_calendars.rs`) | **The privilege fixture**: Bob's calendar, shared to Alice read-only | Two **address books**: the instance's users and an app's recently contacted |
+| Read-only collection | Dave's calendar, shared to Alice read-only and listed **in her home** beside her own (STALWART-14, `live_shared_calendars.rs`) | **The privilege fixture**: Bob's calendar, shared to Alice read-only | Two **address books**: the instance's users and an app's recently contacted |
 | Another principal's home | Listed in the principal collection; a home she may not read answers `403` | Named in the proxy sets (`delegation.php`); a home she may not read answers `207` with everything `403` | Named in the proxy sets; the principal collections refuse listing `405` (observed by hand: the fixture has one user) |
 | Scheduling (RFC 6638) | **Full auto-schedule** — advertises `calendar-auto-schedule`, exposes `CALDAV:schedule-inbox-URL` | **None** — the fixture loads no `Schedule\Plugin`, so its `DAV:` header lists `calendar-access` and not `calendar-auto-schedule` | Advertises `calendar-auto-schedule` |
 | `Capabilities::calendar_scheduling` | `true` | `false` — **the only negative case in the repo** | `true`: the positive answer on the same server software |
