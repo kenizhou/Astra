@@ -50,9 +50,30 @@ fn resolved_roles() -> Vec<(MailboxId, MailboxRole)> {
             "junkemail",
             include_str!("../tests/fixtures/wellknown/junkemail.json"),
         ),
+        (
+            "syncissues",
+            include_str!("../tests/fixtures/wellknown/syncissues.json"),
+        ),
+        (
+            "conflicts",
+            include_str!("../tests/fixtures/wellknown/conflicts.json"),
+        ),
+        (
+            "localfailures",
+            include_str!("../tests/fixtures/wellknown/localfailures.json"),
+        ),
+        (
+            "serverfailures",
+            include_str!("../tests/fixtures/wellknown/serverfailures.json"),
+        ),
+        (
+            "conversationhistory",
+            include_str!("../tests/fixtures/wellknown/conversationhistory.json"),
+        ),
     ];
     WELL_KNOWN_ROLES
         .iter()
+        .chain(RECORD_ROLES)
         .map(|(alias, role)| {
             let fixture = aliases.iter().find(|(a, _)| a == alias).unwrap().1;
             let id = well_known_folder_id(&serde_json::from_str(fixture).unwrap()).unwrap();
@@ -103,9 +124,13 @@ fn roles_resolve_by_id_not_by_localized_name() {
     assert_eq!(role_of("Ongewenste e-mail"), Some(MailboxRole::Junk));
     assert_eq!(role_of("Concepten"), Some(MailboxRole::Drafts));
     assert_eq!(role_of("Archiveren"), Some(MailboxRole::Archive));
-    // Outbox and Conversation History have no standard role.
+    // Conversation History holds the chats the service stored, whatever it is called.
+    assert_eq!(
+        role_of("Gesprekgeschiedenis"),
+        Some(MailboxRole::ChatHistory)
+    );
+    // The Outbox has no role.
     assert_eq!(role_of("Postvak UIT"), None);
-    assert_eq!(role_of("Gesprekgeschiedenis"), None);
 }
 
 #[test]
@@ -131,6 +156,7 @@ fn folder_carries_the_unread_count_the_default_projection_returns() {
     )
     .unwrap();
     assert_eq!(counted.unread_count, Some(545));
+    assert_eq!(counted.total_count, Some(1200));
 
     // A payload without the property leaves it absent — not zero, which would
     // claim the folder had been counted and found empty.
@@ -140,6 +166,32 @@ fn folder_carries_the_unread_count_the_default_projection_returns() {
     )
     .unwrap();
     assert_eq!(uncounted.unread_count, None);
+    assert_eq!(uncounted.total_count, None);
+    assert_eq!(uncounted.size, None);
+}
+
+#[test]
+fn folder_carries_the_size_the_expanded_extended_property_returns() {
+    let root = MailboxId::try_from(ROOT).unwrap();
+    let sized = folder_from_json(
+        &serde_json::json!({
+            "id": "f", "displayName": "Inbox",
+            "singleValueExtendedProperties": [{ "id": "Long 0xe08", "value": "5368709120" }]
+        }),
+        Some(&root),
+    )
+    .unwrap();
+    assert_eq!(sized.size, Some(5_368_709_120));
+
+    // A folder Graph returned no property for is unmeasured, not empty.
+    let unmeasured = folder_from_json(
+        &serde_json::json!({
+            "id": "f", "displayName": "Inbox", "singleValueExtendedProperties": []
+        }),
+        Some(&root),
+    )
+    .unwrap();
+    assert_eq!(unmeasured.size, None);
 }
 
 #[test]
@@ -300,4 +352,39 @@ fn the_select_keeps_the_recipients_that_make_sender_an_address() {
     // Without them Graph answers `sender` with an X.500 DN, not an address (`MESSAGE_SELECT`).
     assert!(MESSAGE_SELECT.contains(&"sender"));
     assert!(MESSAGE_SELECT.contains(&"toRecipients"));
+}
+
+#[test]
+fn importance_is_read_from_its_property() {
+    let importance = |id: &str| {
+        messages()
+            .into_iter()
+            .find(|m| m.id.as_str() == id)
+            .unwrap()
+            .envelope
+            .importance
+    };
+    assert_eq!(importance("message-1"), engine_core::mail::Importance::Low);
+    assert_eq!(importance("message-2"), engine_core::mail::Importance::High);
+    assert_eq!(
+        importance("message-3"),
+        engine_core::mail::Importance::Normal
+    );
+    assert!(MESSAGE_SELECT.contains(&"importance"));
+}
+
+/// A draft created from MIME carrying `Importance: high`, read back with the sync's own `$select`:
+/// Exchange turns the header into the property, lowercased.
+#[test]
+fn a_header_set_on_the_mime_reads_back_as_the_property() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/mail/message_importance.json"
+    ))
+    .unwrap();
+    assert_eq!(doc["importance"], "high");
+    let message = message_from_json(&doc, &[]).unwrap();
+    assert_eq!(
+        message.envelope.importance,
+        engine_core::mail::Importance::High
+    );
 }

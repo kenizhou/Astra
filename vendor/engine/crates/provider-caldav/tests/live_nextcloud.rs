@@ -21,7 +21,7 @@ use engine_core::{
 use engine_provider::{CalendarUserAddresses, CalendarWrites, ConnectObserver, ConnectStep};
 use engine_recurrence::Horizon;
 use engine_store::{ManualClock, StoreRead, WorkerId};
-use engine_sync::sync_calendar;
+use engine_sync::{IgnoreCommits, sync_calendar};
 use provider_caldav::{CalDavConfig, CalDavProvider, Credentials};
 use serde::de::DeserializeOwned;
 use store_sqlite::SqliteStore;
@@ -200,6 +200,7 @@ async fn nextcloud_calendar_sync_loop() {
         Duration::from_mins(5),
         horizon,
         &host_zone,
+        &IgnoreCommits,
     )
     .await
     .expect("sync_calendar");
@@ -262,6 +263,7 @@ async fn nextcloud_calendar_sync_loop() {
         Duration::from_mins(5),
         horizon,
         &host_zone,
+        &IgnoreCommits,
     )
     .await
     .expect("second sync_calendar");
@@ -366,6 +368,7 @@ async fn nextcloud_storing_an_invitation_is_a_guarded_create() {
     };
     let _serial = common::serial_guard().await;
     common::imip::storing_an_invitation_is_a_guarded_create(&provider, &account).await;
+    common::imip::a_long_uid_is_stored_under_the_id_minted_for_it(&provider, &account).await;
 }
 
 #[tokio::test]
@@ -397,4 +400,24 @@ async fn nextcloud_a_meeting_goes_on_and_comes_off() {
     };
     let _serial = common::serial_guard().await;
     common::conference_write::a_meeting_goes_on_and_comes_off(&provider, &account).await;
+}
+
+/// Calendar import against Nextcloud (`common::import`), which refuses a second `UID` with a
+/// `409` naming the object that holds it.
+#[cfg(feature = "import")]
+#[tokio::test]
+async fn nextcloud_import_round_trip() {
+    let Some((addr, user, pass)) = harness() else {
+        eprintln!("skipping nextcloud_import_round_trip: NEXTCLOUD_HTTP_ADDR unset");
+        return;
+    };
+    let _serial = common::serial_guard().await;
+    let provider = connect(&addr, &user, &pass).await;
+    let account = AccountId::try_from("nextcloud-import-live").unwrap();
+    let server = common::import::DavServer {
+        base: format!("http://{addr}"),
+        user,
+        pass,
+    };
+    common::import::import_round_trip(&provider, &account, &server).await;
 }

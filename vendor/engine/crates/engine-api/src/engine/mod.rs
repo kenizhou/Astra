@@ -21,22 +21,28 @@ use store_sqlite::SqliteStore;
 use crate::{ApiError, clock::SystemClock};
 
 mod calendar_writes;
+mod contact_outcomes;
 mod contact_photo;
 mod contact_query;
 mod contact_reads;
 mod contacts;
 mod forget;
 mod identities;
+mod mail_depth;
+mod mailbox_reads;
 mod mailbox_writes;
+mod owed_rereads;
+mod previews;
 mod reads;
 mod shared_accounts;
 mod sync;
 mod writes;
 
 pub use calendar_writes::{CalendarDelete, CalendarWrite, Reconciled};
-pub use contacts::{
-    ContactDelete, ContactReconciled, ContactWrite, PeoplePage, PeopleQuery, RecipientSuggestions,
-};
+pub use contact_outcomes::{ContactDelete, ContactReconciled, ContactWrite};
+pub use contact_reads::{AddressBookPeople, PeopleList};
+pub use contacts::{PeopleFilter, PeoplePage, PeopleQuery, RecipientSuggestions};
+pub use mailbox_reads::MailboxSpan;
 pub use mailbox_writes::MailboxWrite;
 pub use writes::queued_draft;
 
@@ -70,6 +76,10 @@ const LEASE_TTL: Duration = Duration::from_mins(5);
 #[derive(Debug)]
 pub struct Engine {
     pub(crate) store: SqliteStore<SystemClock>,
+    /// Event scopes a write could not re-read while another pass held them.
+    owed: owed_rereads::Owed<owed_rereads::OwedCalendar>,
+    /// Cards a contact write could not re-read while another pass held the contact scope.
+    owed_cards: owed_rereads::Owed<owed_rereads::OwedCard>,
 }
 
 impl Engine {
@@ -82,6 +92,8 @@ impl Engine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ApiError> {
         Ok(Self {
             store: SqliteStore::open(path, SystemClock)?,
+            owed: owed_rereads::Owed::default(),
+            owed_cards: owed_rereads::Owed::default(),
         })
     }
 
@@ -94,6 +106,8 @@ impl Engine {
     pub fn open_in_memory() -> Result<Self, ApiError> {
         Ok(Self {
             store: SqliteStore::open_in_memory(SystemClock)?,
+            owed: owed_rereads::Owed::default(),
+            owed_cards: owed_rereads::Owed::default(),
         })
     }
 

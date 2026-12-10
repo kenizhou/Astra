@@ -31,6 +31,7 @@ use crate::{
 
 mod contact_cases;
 mod outbox_cases;
+mod recipient_cases;
 mod scope_cases;
 
 /// A trivial storable object the suite applies and reads back. Real domain types
@@ -160,6 +161,8 @@ where
     let (store, clock) = make();
     scope_cases::collection_tag_travels_with_the_cursor(&store, &clock).await;
     let (store, clock) = make();
+    scope_cases::fetch_window_travels_with_the_cursor(&store, &clock).await;
+    let (store, clock) = make();
     scope_cases::forget_scope_under_a_stale_lease_is_rejected(&store, &clock).await;
     let (store, clock) = make();
     scope_cases::structured_index_rows_replace_and_clear(&store, &clock).await;
@@ -177,6 +180,17 @@ where
     scope_cases::list_mail_on_threads_gathers_only_the_named_threads(&store, &clock).await;
     let (store, clock) = make();
     scope_cases::list_mail_by_keys_resolves_named_messages(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::a_mailbox_span_reads_one_mailbox_between_two_instants(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::mailbox_counts_total_and_unread_per_mailbox(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::mailbox_counts_of_agrees_with_the_account_wide_counts(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::the_newest_mail_filed_in_chosen_mailboxes_is_one_ordered_window(&store, &clock)
+        .await;
+    let (store, clock) = make();
+    scope_cases::filed_in_orders_ties_and_scopes_exactly_like_newest(&store, &clock).await;
     let (store, clock) = make();
     scope_cases::a_resent_object_keeps_the_columns_no_provider_supplies(&store, &clock).await;
     let (store, clock) = make();
@@ -300,6 +314,8 @@ where
     contact_cases::a_person_with_no_name_is_stored(&store).await;
     let (store, _) = make();
     contact_cases::recipient_idempotency_and_suppression(&store).await;
+    let (store, _) = make();
+    recipient_cases::a_replay_fills_a_missing_sent_instant(&store).await;
     let (store, _) = make();
     contact_cases::contact_photo_cache_is_fingerprint_bound(&store).await;
     contact_cases::contact_photo_cache_separates_resources_on_one_card(&store).await;

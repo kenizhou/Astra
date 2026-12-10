@@ -14,17 +14,19 @@
 //!   cargo test -p provider-google --test live_imap_parity -- --nocapture
 //! ```
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use engine_core::{
     ids::AccountId,
     mail::{Message, ThreadRef},
     sync::SyncWindow,
 };
-use engine_provider::Provider;
+use engine_provider::{
+    Credential, CredentialSource, CredentialSubject, FixedCredential, MessageDetail, Provider,
+};
 use futures_util::StreamExt;
 use provider_google::{GmailProvider, GoogleClient};
-use provider_imap::{Credentials, ImapAccount, ImapConfig};
+use provider_imap::{ImapAccount, ImapConfig};
 
 fn token() -> Option<String> {
     std::env::var("GOOGLE_ACCESS_TOKEN")
@@ -35,6 +37,16 @@ fn token() -> Option<String> {
 fn client(token: &str) -> GoogleClient {
     GoogleClient::connect(
         token.to_owned(),
+        &engine_tls::TlsClientConfig::bundled(),
+        &engine_http::RetryConfig::default(),
+        &engine_http::test_server::user_agent(),
+    )
+    .expect("client")
+}
+
+fn sourced(source: Arc<dyn CredentialSource>) -> GoogleClient {
+    GoogleClient::connect_with_source(
+        source,
         &engine_tls::TlsClientConfig::bundled(),
         &engine_http::RetryConfig::default(),
         &engine_http::test_server::user_agent(),
@@ -73,7 +85,7 @@ async fn sync_messages(provider: &GmailProvider) -> (Written, Vec<Message>) {
     let account = AccountId::try_from("live").unwrap();
     let mut written = Written::new();
     let mut messages = Vec::new();
-    let mut chunks = provider.stream_email(&account, None, SyncWindow::full(), 0, 0);
+    let mut chunks = provider.stream_email(&account, None, SyncWindow::full().into(), 0, 0);
     while let Some(chunk) = chunks.next().await {
         for message in chunk.expect("a pass that completes").changed {
             written.insert(message.id.key().as_str().to_owned(), facts(&message));
@@ -95,16 +107,16 @@ fn facts(message: &Message) -> (Option<ThreadRef>, Vec<String>, Vec<String>) {
     )
 }
 
-#[tokio::test]
-async fn an_imap_sync_writes_what_the_api_sync_writes() {
-    let Some(token) = token() else {
-        eprintln!("skipping: GOOGLE_ACCESS_TOKEN unset");
-        return;
-    };
-    let config = ImapConfig::new(
+/// The account read over IMAP at `detail`, both halves on one source as `with_imap` requires.
+async fn over_imap(token: &str, detail: MessageDetail) -> GmailProvider {
+    let source: Arc<dyn CredentialSource> = Arc::new(FixedCredential::new(
+        CredentialSubject::new("live"),
+        Credential::bearer_for(address(token).await, token.to_owned()),
+    ));
+    let config = ImapConfig::from_credential_source(
         "imap.gmail.com:993".to_owned(),
         "imap.gmail.com".to_owned(),
-        Credentials::oauth2(address(&token).await, token.clone()),
+        Arc::clone(&source),
     );
     let account = ImapAccount::connect(&config, engine_tls::TlsClientConfig::bundled().connector())
         .await
@@ -112,8 +124,64 @@ async fn an_imap_sync_writes_what_the_api_sync_writes() {
     let gmail = account
         .gmail()
         .expect("imap.gmail.com advertises X-GM-EXT-1");
+    GmailProvider::new(sourced(source))
+        .with_message_detail(detail)
+        .with_imap(gmail)
+        .unwrap_or_else(|err| panic!("one credential subject: {:?}", err.class()))
+}
 
-    let imap = GmailProvider::new(client(&token)).with_imap(gmail);
+#[tokio::test]
+async fn an_identity_listing_over_imap_reads_what_full_does_and_no_content() {
+    let Some(token) = token() else {
+        eprintln!("skipping: GOOGLE_ACCESS_TOKEN unset");
+        return;
+    };
+    let started = Instant::now();
+    let (_, full) = sync_messages(&over_imap(&token, MessageDetail::Full).await).await;
+    let full_took = started.elapsed();
+    let started = Instant::now();
+    let (_, identity) = sync_messages(&over_imap(&token, MessageDetail::Identity).await).await;
+    let identity_took = started.elapsed();
+    println!(
+        "{} messages over IMAP: full {:.2}s, identity {:.2}s",
+        full.len(),
+        full_took.as_secs_f64(),
+        identity_took.as_secs_f64()
+    );
+    let full: BTreeMap<_, _> = full.iter().map(|m| (m.id.key().as_str(), m)).collect();
+    assert_eq!(full.len(), identity.len(), "the same messages");
+    for narrow in &identity {
+        let whole = full[narrow.id.key().as_str()];
+        assert_eq!(
+            (
+                &narrow.mailboxes,
+                &narrow.keywords,
+                narrow.received_at,
+                narrow.size
+            ),
+            (
+                &whole.mailboxes,
+                &whole.keywords,
+                whole.received_at,
+                whole.size
+            ),
+        );
+        assert_eq!(narrow.envelope.message_id, whole.envelope.message_id);
+        let envelope = &narrow.envelope;
+        assert!(
+            envelope.subject.is_none() && envelope.from.is_empty() && envelope.to.is_empty(),
+            "an identity listing read content"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_imap_sync_writes_what_the_api_sync_writes() {
+    let Some(token) = token() else {
+        eprintln!("skipping: GOOGLE_ACCESS_TOKEN unset");
+        return;
+    };
+    let imap = over_imap(&token, MessageDetail::Full).await;
     let started = Instant::now();
     let (over_imap, messages) = sync_messages(&imap).await;
     let imap_took = started.elapsed();

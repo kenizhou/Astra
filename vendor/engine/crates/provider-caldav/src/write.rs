@@ -18,7 +18,6 @@
 
 use engine_core::{
     calendar::Event,
-    ids::EventId,
     raw::RawIcal,
     time::{CalendarDateTime, UtcDateTime},
     version::{ETag, RevisionTokens},
@@ -30,7 +29,9 @@ use engine_provider::{
 };
 
 use crate::{
+    dav_ids::DavEventId,
     error::CalDavError,
+    target::Target,
     transport::{DavExecutor, DavMethod, Precondition, WriteRequest},
 };
 
@@ -51,13 +52,16 @@ const ICALENDAR_CONTENT_TYPE: &str = "text/calendar; charset=utf-8";
 /// href is a `412`, classified [`Conflict`](engine_core::error::FailureClass::Conflict).
 pub(crate) async fn create_event(
     exec: &dyn DavExecutor,
-    href: EventId,
+    href: DavEventId,
     draft: &EventDraft,
 ) -> Result<EventWriteReceipt, CalDavError> {
     let ical = build_event_ical(draft)?;
-    put(exec, &href, &ical, Precondition::IfNoneMatch)
-        .await
-        .map(|revisions| EventWriteReceipt::new(href.clone(), draft.uid.clone(), revisions))
+    let (event, revisions) = put_new(exec, &href, &ical).await?;
+    Ok(EventWriteReceipt::new(
+        event.into(),
+        draft.uid.clone(),
+        revisions,
+    ))
 }
 
 /// Applies an edit to a stored event: patch the stored `RawIcal` in place, then `PUT` the
@@ -87,9 +91,10 @@ pub(crate) async fn patch_event(
         )
     })?;
     let ical = patch_event_ical(stored, &edit.target, &edit.patch)?;
-    put(exec, &edit.event, &ical, guard(&base.revisions))
+    let event = DavEventId::incoming(&edit.event, &exec.href_context())?;
+    put(exec, &event, &ical, guard(&base.revisions))
         .await
-        .map(|revisions| EventWriteReceipt::new(edit.event.clone(), edit.uid.clone(), revisions))
+        .map(|revisions| EventWriteReceipt::new(event.into(), edit.uid.clone(), revisions))
 }
 
 /// Answers an invitation: rewrite *my* `PARTSTAT` in the stored iCalendar
@@ -147,15 +152,17 @@ pub(crate) async fn rsvp_event(
         )
     })?;
     let ical = crate::imip::set_my_partstat(stored, &rsvp.attendee, &rsvp.response.status())?;
+    let event = DavEventId::incoming(&rsvp.event, &exec.href_context())?;
     let revisions = put(
         exec,
-        &rsvp.event,
+        &event,
         &ical,
         rsvp.guard.as_ref().map_or(Precondition::None, guard),
     )
     .await?;
-    let receipt = EventWriteReceipt::new(rsvp.event.clone(), rsvp.uid.clone(), revisions);
-    Ok(receipt.with_reply_delivery(reply_delivery(exec, rsvp, scheduling).await))
+    let delivery = reply_delivery(exec, &event, scheduling).await;
+    let receipt = EventWriteReceipt::new(event.into(), rsvp.uid.clone(), revisions);
+    Ok(receipt.with_reply_delivery(delivery))
 }
 
 /// Reads back what the server recorded about delivering the reply we just stored.
@@ -182,14 +189,19 @@ pub(crate) async fn rsvp_event(
 /// has nothing to report and the request would be pure latency on every answer.
 async fn reply_delivery(
     exec: &dyn DavExecutor,
-    rsvp: &EventRsvp,
+    event: &DavEventId,
     scheduling: bool,
 ) -> ReplyDelivery {
     if !scheduling {
         return ReplyDelivery::NotReported;
     }
     let Ok(response) = exec
-        .send(DavMethod::Get, rsvp.event.as_str(), "0", String::new())
+        .send(
+            DavMethod::Get,
+            Target::Href(event.href()),
+            "0",
+            String::new(),
+        )
         .await
     else {
         return ReplyDelivery::NotReported;
@@ -225,9 +237,18 @@ pub(crate) async fn put_event(
         WritePrecondition::IfUnchanged(tokens) => guard(tokens),
         WritePrecondition::IfAbsent => Precondition::IfNoneMatch,
     };
-    put(exec, &write.event, &write.ical, precondition)
-        .await
-        .map(|revisions| EventWriteReceipt::new(write.event.clone(), write.uid.clone(), revisions))
+    let event = DavEventId::incoming(&write.event, &exec.href_context())?;
+    let (event, revisions) = if matches!(precondition, Precondition::IfNoneMatch) {
+        put_new(exec, &event, &write.ical).await?
+    } else {
+        let revisions = put(exec, &event, &write.ical, precondition).await?;
+        (event, revisions)
+    };
+    Ok(EventWriteReceipt::new(
+        event.into(),
+        write.uid.clone(),
+        revisions,
+    ))
 }
 
 /// Removes an event, or **one occurrence** of it.
@@ -265,9 +286,10 @@ pub(crate) async fn delete_event(
         return exclude_occurrence(exec, base, deletion, &occurrence.start, *stamp).await;
     }
     let precondition = deletion.guard.as_ref().map_or(Precondition::None, guard);
+    let event = DavEventId::incoming(&deletion.event, &exec.href_context())?;
     let request = WriteRequest {
         method: DavMethod::Delete,
-        href: deletion.event.as_str().to_owned(),
+        href: event.href().clone().into(),
         content_type: None,
         precondition,
         body: String::new(),
@@ -305,7 +327,8 @@ async fn exclude_occurrence(
         })?;
     let ical = exclude_occurrence_ical(stored, occurrence, stamp)?;
     let precondition = deletion.guard.as_ref().map_or(Precondition::None, guard);
-    put(exec, &deletion.event, &ical, precondition).await?;
+    let event = DavEventId::incoming(&deletion.event, &exec.href_context())?;
+    put(exec, &event, &ical, precondition).await?;
     Ok(())
 }
 
@@ -314,13 +337,13 @@ async fn exclude_occurrence(
 /// one — the caller then learns the revision from the next sync).
 async fn put(
     exec: &dyn DavExecutor,
-    href: &EventId,
+    href: &DavEventId,
     ical: &RawIcal,
     precondition: Precondition,
 ) -> Result<RevisionTokens, CalDavError> {
     let request = WriteRequest {
         method: DavMethod::Put,
-        href: href.as_str().to_owned(),
+        href: href.href().clone().into(),
         content_type: Some(ICALENDAR_CONTENT_TYPE),
         precondition,
         body: ical.as_str().to_owned(),
@@ -329,6 +352,28 @@ async fn put(
     Ok(etag.map_or_else(RevisionTokens::none, |etag| {
         RevisionTokens::from_etag(ETag::new(etag))
     }))
+}
+
+/// [`put`] of a new event under `If-None-Match: *`: the id is the one the answer names
+/// ([`created`](crate::created::created)), which is `href` unless the server named it itself.
+async fn put_new(
+    exec: &dyn DavExecutor,
+    href: &DavEventId,
+    ical: &RawIcal,
+) -> Result<(DavEventId, RevisionTokens), CalDavError> {
+    let request = WriteRequest {
+        method: DavMethod::Put,
+        href: href.href().clone().into(),
+        content_type: Some(ICALENDAR_CONTENT_TYPE),
+        precondition: Precondition::IfNoneMatch,
+        body: ical.as_str().to_owned(),
+    };
+    let created =
+        crate::created::created(exec, href.href(), exec.send_write(request).await?).await?;
+    let revisions = created.etag.map_or_else(RevisionTokens::none, |etag| {
+        RevisionTokens::from_etag(ETag::new(etag))
+    });
+    Ok((DavEventId::from(created.at), revisions))
 }
 
 /// The `If-Match` precondition for a guard, or none when the caller read an event that

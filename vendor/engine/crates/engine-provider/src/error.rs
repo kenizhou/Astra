@@ -14,6 +14,8 @@ use core::fmt;
 
 use engine_core::{error::FailureClass, time::Duration};
 
+use crate::cause::FailureCause;
+
 /// A boxed underlying error, kept so the original protocol/transport failure is
 /// still reachable through [`std::error::Error::source`].
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -30,8 +32,13 @@ pub struct ProviderError {
     retry_after: Option<Duration>,
     confirmation_needed: bool,
     item_unavailable: bool,
+    target_refusal: Option<TargetRefusal>,
+    credential_failure: Option<CredentialFailureKind>,
+    cause: Option<FailureCause>,
     source: Option<BoxError>,
 }
+
+pub use crate::refusal::{CredentialFailureKind, TargetRefusal};
 
 impl ProviderError {
     /// Creates an error with an explicit class and message.
@@ -43,6 +50,9 @@ impl ProviderError {
             retry_after: None,
             confirmation_needed: false,
             item_unavailable: false,
+            target_refusal: None,
+            credential_failure: None,
+            cause: None,
             source: None,
         }
     }
@@ -101,7 +111,8 @@ impl ProviderError {
 
     /// The provider can never serve this one item, however often it is asked, while the
     /// account and its other items are unaffected ([`FailureClass::Permanent`]): a message
-    /// the server stored but cannot give back. A caller may stop asking for it. A permanent
+    /// the server stored but cannot give back, or one a target will never import (too large,
+    /// filed in too many mailboxes). A caller may stop asking for it. A permanent
     /// failure without this flag may be about the whole account or the request, and says
     /// nothing about the item.
     #[must_use]
@@ -129,6 +140,188 @@ impl ProviderError {
             confirmation_needed: true,
             ..Self::new(FailureClass::InvalidState, detail)
         }
+    }
+
+    /// The target refused because of its own state, for `reason`
+    /// ([`FailureClass::InvalidState`]): not retryable as it stands and with no wait to name,
+    /// since the target's state must change first. Its detail is the engine's own words for
+    /// the reason, never the server's.
+    #[must_use]
+    pub fn refused_by_target(reason: TargetRefusal) -> Self {
+        Self {
+            target_refusal: Some(reason),
+            ..Self::new(FailureClass::InvalidState, reason.detail())
+        }
+    }
+
+    /// A folder name the target will not take, whether its transport cannot carry it (refused
+    /// before anything is sent) or the server refused it:
+    /// [`InvalidState`](FailureClass::InvalidState) with [`TargetRefusal::NameRefused`]. `detail`
+    /// is the engine's own words for the rule, never the name or the server's text.
+    #[must_use]
+    pub fn refused_name(detail: impl Into<String>) -> Self {
+        Self {
+            target_refusal: Some(TargetRefusal::NameRefused),
+            ..Self::new(FailureClass::InvalidState, detail)
+        }
+    }
+
+    /// Why the target refused, where it was its own state
+    /// ([`refused_by_target`](Self::refused_by_target)).
+    #[must_use]
+    pub fn target_refusal(&self) -> Option<TargetRefusal> {
+        self.target_refusal
+    }
+
+    /// Whether no credential could be had for the operation, so the failure lies with the
+    /// credential and not with the server or the way to it: the
+    /// [credential source](crate::CredentialSource) failed, or did not answer within the
+    /// engine's deadline; it did not [permit](crate::CredentialSource::permits) the origin; or
+    /// the engine refused to present the credential, to that origin or in that form. Nothing
+    /// went out with a credential, except a request the server had just refused, when the source
+    /// then failed to give a replacement.
+    ///
+    /// The [class](Self::class) is still the source's and still says what to do (a broker that
+    /// is down is `Retryable`, consent that is gone is `Authentication`); this says where the
+    /// failure lies. A host that renews its connection after a `Retryable` failure, for a
+    /// keep-alive socket that died in the meantime, does not renew it for this one: the
+    /// connection is sound, and repeating the request at once meets the same source. Set where
+    /// the engine asks the source ([`CredentialFailure`](crate::CredentialFailure)), and the
+    /// same on every adapter and every operation. A server refusing a credential, or offering
+    /// no way to present it, is the server's answer and is not this.
+    #[must_use]
+    pub fn is_credential_failure(&self) -> bool {
+        self.credential_failure.is_some()
+    }
+
+    /// Where the failure to have a credential lies, where it is one
+    /// ([`is_credential_failure`](Self::is_credential_failure)): the source, the origin, the
+    /// credential's form, or the account. The class says what to do about the source's own
+    /// failure; the kind says what a person must change for the others, so a host can word its
+    /// answer without reading the detail. Set by the same
+    /// [`CredentialFailure`](crate::CredentialFailure) constructors that mark the failure.
+    #[must_use]
+    pub fn credential_failure(&self) -> Option<CredentialFailureKind> {
+        self.credential_failure
+    }
+
+    /// Whether this failure, met by one item of a batch, reaches every item after it, so the
+    /// batch ends here rather than send (or ask the credential source) again for each: a
+    /// throttle, a credential the server refused, or no credential at all
+    /// ([`is_credential_failure`](Self::is_credential_failure), whatever its class: a source
+    /// that is down or hung would cost every later item another ask and its deadline). A failure
+    /// about one item, or about one exchange, ends nothing.
+    ///
+    /// The one rule for every loop that sends item by item: an import's batch
+    /// (`import::not_sent` answers the items after it), and a
+    /// rule-by-rule write of an account's rules.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use engine_provider::ProviderError;
+    ///
+    /// assert!(ProviderError::rate_limited("429", None).ends_batch());
+    /// assert!(!ProviderError::item_unavailable("too large").ends_batch());
+    /// ```
+    #[must_use]
+    pub fn ends_batch(&self) -> bool {
+        self.credential_failure.is_some()
+            || matches!(
+                self.class,
+                FailureClass::RateLimited | FailureClass::Authentication
+            )
+    }
+
+    /// The same failure under `detail`, without its source: every fact a caller reads (the
+    /// class, the wait, [`requires_confirmation`](Self::requires_confirmation),
+    /// [`is_item_unavailable`](Self::is_item_unavailable),
+    /// [`target_refusal`](Self::target_refusal),
+    /// [`credential_failure`](Self::credential_failure)) is kept, and only the words
+    /// change. For an adapter that must not pass on a server's words, or that answers several
+    /// items with one failure of the whole request or session: since it keeps
+    /// [`is_item_unavailable`](Self::is_item_unavailable) and
+    /// [`requires_confirmation`](Self::requires_confirmation), a failure about one item is never
+    /// fanned out to the others with it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use engine_core::{error::FailureClass, time::Duration};
+    /// use engine_provider::ProviderError;
+    ///
+    /// let wait: Duration = "PT30S".parse().unwrap();
+    /// let throttled = ProviderError::rate_limited("the server's own words", Some(wait));
+    /// let reworded = throttled.reworded("not stored: HTTP 429");
+    /// assert_eq!(reworded.class(), FailureClass::RateLimited);
+    /// assert_eq!(reworded.retry_after(), Some(wait));
+    /// assert_eq!(reworded.detail(), "not stored: HTTP 429");
+    /// ```
+    #[must_use]
+    pub fn reworded(&self, detail: impl Into<String>) -> Self {
+        Self {
+            class: self.class,
+            detail: detail.into(),
+            retry_after: self.retry_after,
+            confirmation_needed: self.confirmation_needed,
+            item_unavailable: self.item_unavailable,
+            target_refusal: self.target_refusal,
+            credential_failure: self.credential_failure,
+            cause: self.cause.clone(),
+            source: None,
+        }
+    }
+
+    /// This failure, as one where no credential could be had, for the reason `kind` names
+    /// ([`credential_failure`](Self::credential_failure)). Only
+    /// [`CredentialFailure`](crate::CredentialFailure) marks one, so the fact has one source.
+    ///
+    /// Only the class, the words, the wait and the source chain carry over. The other facts are
+    /// about a request that went out (may it have been applied, will the target ever take this
+    /// item, did its state refuse), and nothing went out: a source answering
+    /// [`needs_confirmation`](Self::needs_confirmation) must not park a send that never left.
+    pub(crate) fn of_credential(self, kind: CredentialFailureKind) -> Self {
+        Self {
+            confirmation_needed: false,
+            item_unavailable: false,
+            target_refusal: None,
+            credential_failure: Some(kind),
+            ..self
+        }
+    }
+
+    /// Attaches what the server answered ([`FailureCause`]), or nothing where the failure came
+    /// with no answer to read. Adapters set it where they build the error, from their one
+    /// reading of the answer.
+    #[must_use]
+    pub fn with_cause(mut self, cause: Option<FailureCause>) -> Self {
+        self.cause = cause;
+        self
+    }
+
+    /// What the server answered, as a status and a machine code and nothing it wrote in prose:
+    /// safe to log, show and send on. `None` where no answer is behind the failure (a
+    /// credential that could not be had, a connection that never opened, a refusal made before
+    /// anything was sent) or the adapter has none to give. Unlike the [detail](Self::detail), it
+    /// is the same on every attempt of the same refusal, so a host may key on it.
+    ///
+    /// Kept by [`reworded`](Self::reworded), so a failure told in the engine's own words still
+    /// says what the server answered.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use engine_provider::{FailureCause, ProviderError};
+    ///
+    /// let cause = FailureCause::http(403).with_code("ErrorAccessDenied");
+    /// let refused = ProviderError::permanent("denied").with_cause(Some(cause.clone()));
+    /// assert_eq!(refused.cause(), Some(&cause));
+    /// assert_eq!(refused.reworded("in our words").cause(), Some(&cause));
+    /// assert_eq!(ProviderError::permanent("denied").cause(), None);
+    /// ```
+    #[must_use]
+    pub fn cause(&self) -> Option<&FailureCause> {
+        self.cause.as_ref()
     }
 
     /// Attaches the underlying protocol/transport error as the
@@ -210,76 +403,5 @@ pub(crate) fn unsupported(what: &str) -> ProviderError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn class_named_constructors_set_the_right_class() {
-        assert_eq!(
-            ProviderError::authentication("no token").class(),
-            FailureClass::Authentication
-        );
-        assert_eq!(
-            ProviderError::needs_resync("cannotCalculateChanges").class(),
-            FailureClass::NeedsResync
-        );
-        assert!(ProviderError::retryable("503").is_retryable());
-        assert!(!ProviderError::permanent("notFound").is_retryable());
-        assert!(ProviderError::needs_resync("reset").requires_resync());
-    }
-
-    #[test]
-    fn rate_limited_carries_retry_after() {
-        let after: Duration = "PT30S".parse().unwrap();
-        let err = ProviderError::rate_limited("slow down", Some(after));
-        assert_eq!(err.class(), FailureClass::RateLimited);
-        assert_eq!(err.retry_after(), Some(after));
-        assert!(err.is_retryable());
-    }
-
-    #[test]
-    fn every_constructor_and_accessor_is_exercised() {
-        assert_eq!(
-            ProviderError::retryable("a").class(),
-            FailureClass::Retryable
-        );
-        assert_eq!(ProviderError::conflict("b").class(), FailureClass::Conflict);
-        let permanent = ProviderError::permanent("c");
-        assert_eq!(permanent.detail(), "c");
-        assert!(!permanent.requires_resync() && !permanent.is_retryable());
-        assert!(ProviderError::needs_resync("d").requires_resync());
-        assert!(
-            ProviderError::new(FailureClass::InvalidState, "e")
-                .retry_after()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn needs_confirmation_is_ambiguous_and_not_retryable() {
-        let err = ProviderError::needs_confirmation("post-DATA acknowledgement lost");
-        assert!(err.requires_confirmation());
-        // Ambiguity must never be plain-retried (it might have delivered).
-        assert!(!err.is_retryable());
-        assert_eq!(err.class(), FailureClass::InvalidState);
-        // An ordinary failure is not flagged for confirmation.
-        assert!(!ProviderError::permanent("550 rejected").requires_confirmation());
-    }
-
-    #[test]
-    fn an_unavailable_item_is_permanent_and_says_so_while_a_plain_permanent_does_not() {
-        let err = ProviderError::item_unavailable("the server cannot give this message back");
-        assert!(err.is_item_unavailable());
-        assert_eq!(err.class(), FailureClass::Permanent);
-        assert!(!ProviderError::permanent("403 Forbidden").is_item_unavailable());
-    }
-
-    #[test]
-    fn source_is_preserved_and_reachable() {
-        let io = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out");
-        let err = ProviderError::retryable("transport").with_source(io);
-        // Display carries the class + detail; the source chain carries the cause.
-        assert!(err.to_string().contains("transport"));
-        assert!(std::error::Error::source(&err).is_some());
-    }
-}
+#[path = "error_tests.rs"]
+mod tests;

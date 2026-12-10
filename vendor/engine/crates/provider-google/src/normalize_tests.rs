@@ -74,7 +74,7 @@ fn a_category_chat_or_superstar_label_is_no_membership() {
     assert_eq!(places, ["INBOX", "Label_1"]);
     assert!(filed.has_system_keyword(SystemKeyword::Flagged));
 
-    // Archived from a tab, it keeps its category and is in All Mail, as Gmail shows it.
+    // Archived from a tab, it keeps its category and is archived.
     let archived = message_from_json(&serde_json::json!({
         "id": "m", "threadId": "t", "labelIds": ["CATEGORY_SOCIAL", "CHAT", "RED_BANG"]
     }))
@@ -90,10 +90,11 @@ fn keyword_only_labels_are_not_mailboxes() {
     let all = labels();
     assert!(!all.iter().any(|m| m.id.as_str() == "UNREAD"));
     assert!(!all.iter().any(|m| m.id.as_str() == "STARRED"));
-    // The synthetic All Mail home carries the All role.
-    let all_mail = all_mail_mailbox();
-    assert_eq!(all_mail.id.as_str(), "ALL_MAIL");
-    assert_eq!(all_mail.role, Some(MailboxRole::All));
+    // The synthetic home is presented as Gmail's archive, not as its All Mail view.
+    let archive = all_mail_mailbox();
+    assert_eq!(archive.id.as_str(), "ALL_MAIL");
+    assert_eq!(archive.name, "Archive");
+    assert_eq!(archive.role, Some(MailboxRole::Archive));
 }
 
 #[test]
@@ -191,7 +192,7 @@ fn full_format_detects_no_attachment_on_a_plain_text_message() {
 #[test]
 fn an_archived_uncategorized_message_falls_back_to_all_mail() {
     // A message whose only labels are keyword-only ones has no folder-like membership;
-    // it falls back to the synthetic All Mail so the non-empty invariant holds.
+    // it falls back to the synthetic archive home so the non-empty invariant holds.
     let json = serde_json::json!({
         "id": "m", "threadId": "t", "labelIds": ["STARRED"]
     });
@@ -323,7 +324,7 @@ fn a_label_whose_parent_does_not_exist_keeps_its_whole_name() {
 
 #[test]
 fn a_system_label_belongs_to_no_parent() {
-    // `CATEGORY_PERSONAL` and friends carry no slash, and All Mail is ours rather than the
+    // `CATEGORY_PERSONAL` and friends carry no slash, and the archive home is ours rather than the
     // account's, so neither the categories nor the synthetic home acquire a parent.
     let mut all = labels();
     all.push(all_mail_mailbox());
@@ -373,6 +374,7 @@ fn a_label_carries_an_unread_count_only_where_the_api_returns_one() {
     .unwrap()
     .unwrap();
     assert_eq!(detailed.unread_count, Some(7));
+    assert_eq!(detailed.total_count, Some(90));
 
     // …`users.labels.list`, the call the folder sync makes, does not. Absent rather
     // than zero, so a host shows no badge instead of a wrong one.
@@ -382,4 +384,61 @@ fn a_label_carries_an_unread_count_only_where_the_api_returns_one() {
     .unwrap()
     .unwrap();
     assert_eq!(listed.unread_count, None);
+    assert_eq!(listed.total_count, None);
+}
+
+#[test]
+fn importance_is_read_from_the_metadata_headers() {
+    let importance = |headers: serde_json::Value| {
+        let json = serde_json::json!({
+            "id": "m", "threadId": "t", "labelIds": ["INBOX"],
+            "payload": { "headers": headers }
+        });
+        message_from_json(&json).unwrap().envelope.importance
+    };
+    assert_eq!(
+        importance(serde_json::json!([{ "name": "Importance", "value": "High" }])),
+        Importance::High
+    );
+    assert_eq!(
+        importance(serde_json::json!([{ "name": "X-Priority", "value": "5 (Lowest)" }])),
+        Importance::Low
+    );
+    assert_eq!(importance(serde_json::json!([])), Importance::Normal);
+    // A header the rule reads but the metadata read does not name is not returned at all.
+    for header in Importance::HEADERS {
+        assert!(METADATA_HEADERS.contains(&header), "{header}");
+    }
+    // A header carried twice reads by its last occurrence, as on every other transport.
+    assert_eq!(
+        importance(serde_json::json!([
+            { "name": "Importance", "value": "low" },
+            { "name": "importance", "value": "high" }
+        ])),
+        Importance::High
+    );
+    assert_eq!(
+        importance(serde_json::json!([{ "name": "X-MSMail-Priority", "value": "Low" }])),
+        Importance::Low
+    );
+}
+
+/// A draft carrying `Importance` and `X-Priority`, read with the metadata fetch's own
+/// `metadataHeaders`: Gmail returns both, in the order the message carries them.
+#[test]
+fn the_metadata_read_returns_the_importance_headers() {
+    let message = message(include_str!(
+        "../tests/fixtures/mail/message_metadata_importance.json"
+    ));
+    assert_eq!(message.envelope.importance, Importance::High);
+}
+
+/// `Importance: low`, `X-MSMail-Priority: Low`, `Importance: high`: Gmail returns every occurrence
+/// in the message's order, and the last `Importance` decides, as on every other transport.
+#[test]
+fn the_metadata_read_returns_every_occurrence_and_the_last_importance_decides() {
+    let message = message(include_str!(
+        "../tests/fixtures/mail/message_metadata_importance_twice.json"
+    ));
+    assert_eq!(message.envelope.importance, Importance::High);
 }

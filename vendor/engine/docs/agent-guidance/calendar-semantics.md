@@ -14,13 +14,29 @@ expansion, or scheduling.
   so determinism beats matching the local OS. The bundled tzdata version is
   recorded. Expansion lives in the `engine-recurrence` crate and resolves zones
   through `jiff` + `jiff-tzdb`, pinned with `default-features = false` +
-  `tzdb-bundle-always` so jiff never reads `/usr/share/zoneinfo`, `TZDIR`, or the
-  system zone (the bundle-only mode jiff's own docs prescribe — its system source
-  otherwise takes precedence). The recorded version is `jiff_tzdb::VERSION`.
-- Each materialized occurrence records the tzdata version it was expanded under.
-  A version bump invalidates and re-expands affected occurrences through the
-  store maintenance path (`store-and-sync.md`); occurrences whose zones did not
-  change stay byte-stable.
+  `tzdb-bundle-always`. That pin alone does not keep the system out: an app that
+  embeds the engine and depends on `jiff` itself turns jiff's defaults back on
+  (Cargo unifies a crate's features across one build), and jiff's global database
+  then reads `/usr/share/zoneinfo` or `TZDIR` before its bundle. So the engine never
+  uses the global database (`TimeZone::get`, `jiff::tz::db()`, `Timestamp::in_tz`):
+  every zone comes from `TimeZoneDatabase::bundled()` in `engine-recurrence`'s
+  `zone.rs`, and the crate's tests build jiff with `tzdb-zoneinfo` on and point
+  `TZDIR` at a fake to prove it. Any other crate that needs a zone (an adapter
+  reading a provider's wall time) goes through `engine-recurrence`
+  (`wall_time_bounds`, `resolve_instant`, `to_local`) rather than calling jiff. The
+  recorded version is `jiff_tzdb::VERSION`, read
+  from the engine's own `jiff-tzdb` dependency, so that dependency must be the copy
+  `jiff` bundles: a `jiff` major bump that moves to a new `jiff-tzdb` major leaves
+  two copies in `Cargo.lock`, and the rows would record one release while expanding
+  under the other. `engine-recurrence`'s `zone.rs` compares every bundled zone of
+  the two and fails on such a split.
+- Each materialized occurrence records the tzdata version it was expanded under,
+  and so does its scope's `ExpansionWindow`. A version bump re-expands the scopes
+  expanded under an older release through the store maintenance path
+  (`store-and-sync.md`): `expand_horizon` does not skip a scope whose window names
+  another release, even over an unchanged horizon and zone, and a host expands its
+  rolling horizon on launch, which is when a new release arrives. Occurrences whose
+  zones did not change stay byte-stable.
 - **Embedded `VTIMEZONE` reconciliation.** iCalendar may carry custom timezone
   definitions that disagree with IANA:
   - If the `TZID` resolves to a known IANA zone, expand with IANA (consistent and
@@ -81,6 +97,11 @@ expansion, or scheduling.
   the product-core persists the user's chosen zone, and the engine only resolves
   and validates against it. `is_supported_zone` lets a host reject a picked or
   device-reported zone the bundled tzdb cannot resolve before adopting it.
+  `available_zones` lists only **primary** ids (ECMAScript's rule, which jiff follows: at
+  least one per ISO 3166 country), so a picker offers `Asia/Kolkata` and not also
+  `Asia/Calcutta`, and `UTC` and not also `Etc/UTC`. An alias still resolves, and an OS
+  reports one often, so a host adopts `primary_zone(zone)` rather than the reported name;
+  otherwise its picker finds no entry for the active zone.
 - Normalization target: JSCalendar (`LocalDateTime` + IANA `timeZone`, or UTC)
   and iCalendar (`DTSTART` with `TZID`/`VTIMEZONE`, UTC `Z`, or floating) both map
   to one engine time model — an instant resolved through its zone, or wall-clock
@@ -222,7 +243,9 @@ implemented**; the precise deferrals are listed at the end of this section.
   concern: a projection holds **one participant per address**, with roles as a *set*
   (JSCalendar's model — `engine-ical`'s `party` module states it for iCalendar's separate
   `ORGANIZER`/`ATTENDEE` properties, and `provider-google`'s `participants` for Google's
-  `organizer` object beside its `attendees[]` entry). Emitting a synthesized organizer
+  `organizer` object beside its `attendees[]` entry). An `ATTENDEE` with no `ROLE` carries
+  `attendee` (RFC 5545 §3.2.16: the default is `REQ-PARTICIPANT`), never an empty set: the
+  search index files a participant under the attendee axis by role. Emitting a synthesized organizer
   *beside* the attendee entry for the same person publishes two contradictory statuses for
   one address, and since only the attendee entry is what an RSVP writes, a host that looks
   its own address up can read an `accepted` it never gave. Google shipped exactly that bug
@@ -279,10 +302,14 @@ parties).
 **Reading an invitation out of mail: what really arrives.** The read is
 `Engine::message_scheduling` — it finds the `text/calendar` part in the MIME tree,
 decodes it (base64, quoted-printable and declared charsets all occur), parses it
-with the one hardened parser, and returns it alongside the addresses the message
-was **delivered to** (the MTA `Delivered-To`/`X-Original-To`/`Envelope-To` headers
-first, then `To:`/`Cc:`) — which is what makes an invitation to an alias work with
-no configuration. A payload that will not parse yields `None`, never an error; the
+with the one hardened parser, and returns it alongside two lists that are trusted
+differently: the addresses the message was **delivered to** (`delivered_to`: the MTA
+`Delivered-To`/`X-Original-To`/`Envelope-To` headers, each naming this mailbox), which
+is what makes an invitation to an alias work with no configuration, and the addresses
+it was **addressed to** (`addressed_to`: `To:`/`Cc:`). An organiser addresses an
+invitation to every attendee, so an `addressed_to` match says only that the user is
+*one of* them; a host that answered as the first attendee found there would answer as
+a colleague. A payload that will not parse yields `None`, never an error; the
 mail is still readable. Two things a real server-authored invitation taught us
 (fixture: `engine-api/tests/fixtures/stalwart-invitation.eml`):
 
@@ -301,6 +328,17 @@ mail is still readable. Two things a real server-authored invitation taught us
   `ATTENDEE` line is folded mid-`mailto:` (`mailt` + CRLF + ` o:carol@…`). Unfold or
   decode wrongly and the attendee address becomes `mailt`, which matches nobody —
   the invitation silently stops being *mine* and no RSVP is offered.
+
+## Importing a meeting schedules nothing
+
+Storing a meeting on a server that auto-schedules (RFC 6638) is what makes the server send its
+invitations, so an *import*, which stores what a source already held, must say that nobody is to
+be told. On iCalendar that is `SCHEDULE-AGENT=CLIENT` on every `ORGANIZER` and `ATTENDEE` of every
+component, overrides included (RFC 6638 §7.1); a `VALARM`'s `ATTENDEE` names who a reminder mails
+and is not a scheduling party. `engine_ical::import_object` is the one place that rewrites an
+object that way, keeping every other byte. The parameter stays in the stored object, so the server
+does not schedule the meeting later either, while the client that edits it keeps the parameter.
+Proven live with a control (`caldav.md` → "Import").
 
 ## JSCalendar ↔ iCalendar boundary
 
@@ -335,6 +373,12 @@ mail is still readable. Two things a real server-authored invitation taught us
   - A **non-Gregorian** rule (`RSCALE`, RFC 7529) is an error. Dropping the `RSCALE`
     would silently make it Gregorian, against this document's own "preserved raw,
     never expanded" rule.
+  - **`UNTIL` is read the same way round.** `parse_rrule` keeps a UTC `UNTIL` as its UTC wall
+    clock, having no tzdata. Every reader of an `RRULE` string goes through
+    `engine_ical::parse_series_rrule`, which reads that clock as the wall clock it is in the
+    series' zone (the iCalendar reader, Google's `recurrence` lines, the series-shift patcher),
+    so a series west of UTC does not end a day late nor one east of it a day early. A new
+    reader calls it, not `parse_rrule`.
   - **`UNTIL` is not rendered from the rule alone.** `RecurrenceBound::Until` holds a
     wall clock in the event's zone, while RFC 5545 §3.3.10 requires UTC whenever
     `DTSTART` is zoned or UTC — and resolving a wall clock through a zone needs
@@ -404,6 +448,21 @@ mail is still readable. Two things a real server-authored invitation taught us
   | A property the override **set for itself** (its title) | kept | kept | kept | **clobbered** |
   | The master **deleted** | resource goes | object goes | occurrence `404`s | instances go `cancelled` |
 
+  **On CalDAV and JMAP, "survives" a move means the override is moved with the series.** An
+  override and an exclusion name their occurrence by its *original* slot (`RECURRENCE-ID`,
+  `EXDATE`, the `recurrenceOverrides` key), so moving the series' start gives its occurrences
+  other names. One left at the old name names nothing: the occurrence it was made for comes
+  back, the override is drawn beside it as an added occurrence, and an exclusion excludes
+  nothing. Both adapters therefore re-key every override and exclusion of a series whose start
+  moves, by `engine_core::calendar::SeriesShift`: the slots move by what the move did to the
+  *rule's* slots, which is only the time of day for a rule that names its days (`BYDAY`,
+  `BYMONTHDAY`, `BYYEARDAY`, `BYWEEKNO`) and only the day for one that names its hours. An
+  override the user moved keeps the time they gave it; one still at its slot (a JSCalendar
+  patch without a `start`, an iCalendar override whose `DTSTART` is its `RECURRENCE-ID`) moves
+  with it. Observed on Stalwart before the re-keying: one occurrence drawn twice after the whole
+  series was dragged, while the live survival tests passed, because they read the override at
+  its old key.
+
   `engine_provider::OverrideSurvival` is that table as an adapter constant, and each adapter's
   live suite re-runs the experiment against its own server rather than trusting the row —
   `OverrideSurvival::kept()` is the CalDAV/JMAP answer and the one a new transport should have
@@ -419,6 +478,77 @@ mail is still readable. Two things a real server-authored invitation taught us
   round-trip-authoritative. The CalDAV write slice enforces this — a `PUT` carries
   the round-tripped `RawIcal`, locked by a test that an updated event's `X-`
   property and `VALARM` survive on the wire (`caldav.md`).
+
+## Writing an event as iCalendar
+
+A host that stores an event somewhere else (a migration into CalDAV), exports it (`.ics`) or
+hands it out (a download) needs the event as one RFC 5545 calendar object.
+`engine_ical::ical_document` is the one answer to which document that is: the bytes the event
+was read from when it came from iCalendar (CalDAV, an invitation), since the projection is
+lossy and the raw is the round-trip authority (above), without its `METHOD` (a stored object
+has none, RFC 4791 §4.1; the same line `import_object` drops); otherwise `serialize_event`,
+which writes the projection. The bytes are the document **as read**, not the projection after
+a host's edits: a host that edits the projection writes it with `serialize_event`. An event read from **JMAP** has JSCalendar, not iCalendar, so it gets
+the serialized projection too, and an override its server handed over as a deep patch the
+projection cannot apply is named rather than written.
+
+`serialize_event` writes what iCalendar can carry, each rule through the code that already
+states it (`format`, `scheduling_write`, `conference_write`, `format_rrule`):
+
+- The master `VEVENT`: `UID`, `DTSTAMP` (when the event last changed, so the same event writes
+  the same bytes), `DTSTART`/`DTEND` in the event's own form, `SUMMARY`, `DESCRIPTION`, one
+  `LOCATION` (several are joined, as Outlook joins them; a sole location's coordinates are its
+  `GEO`), `STATUS`, `TRANSP`, `CLASS`, `PRIORITY`, `SEQUENCE`, `CATEGORIES`, `COLOR`, `CREATED`,
+  `LAST-MODIFIED`, `ORGANIZER` and `ATTENDEE` with `CN`, `CUTYPE`, `ROLE`, `PARTSTAT` and `RSVP`,
+  a `CONFERENCE` per way in, `RRULE` (a zoned `UNTIL` in UTC, resolved through the bundled tzdb),
+  `EXDATE` per exclusion, `RDATE` per override the rules do not make (asked of the expander), and
+  a `VALARM` per reminder. No `SCHEDULE-AGENT`: an importer adds it (above).
+- One `RECURRENCE-ID` `VEVENT` per overridden occurrence, restating everything the occurrence
+  shares with the series. RFC 5545 §3.8.4.4 makes the component *be* the occurrence, so a
+  reader other than this engine takes a property left off it as absent there.
+- A `VTIMEZONE` for every zone it names, from the same tzdb the expander resolves through
+  (`engine_recurrence::zone_transitions`): the offsets from the one in effect at the first use
+  are listed one by one until the zone settles into rules that repeat each year, and from there
+  each rule is written once with a yearly `RRULE`, so a series without an end is right however
+  far it runs. A zone the tzdb does not hold (Graph's legacy `tzone://Microsoft/Custom`) cannot
+  be defined, and the write is refused.
+
+What the projection holds and iCalendar does not is named in `EventIcal::left_out` as a path:
+`keywords`, `kind`, `useDefaultAlerts`, `excludedRecurrenceRules` (deprecated `EXRULE`), several
+`locations` as several, a participant without an address, an alert that e-mails (iCalendar
+names its recipients) or has an unknown trigger, and an override path `Event::overridden` could
+not apply.
+
+`left_out` names **fields, never content**: an unread patch path loses every id and set member
+(`participants/<id>/name` is `participants/name`, `categories/Red` is `categories`), and what
+the series leaves out and an occurrence inherits (`useDefaultAlerts`, several `locations`, an
+unwritable `alerts` or `participants`) is named once, under the series, not for each
+occurrence. An override's reminders and parties are written whole (no `VALARM` is none).
+Participant and reminder **order** is kept: a JSON object iterates by key, so the ids of an
+override patch are zero-padded to the width of the largest (`p01`…`p12`), and
+`fidelity::differences` compares both lists in order. Proven both ways: every field `engine_ical::fidelity::differences` compares reads back
+equal from the document (`engine-ical`'s `export_tests.rs`, and a work tenant's Graph events in
+`provider-graph`'s `cal_export_tests.rs`), and from three CalDAV servers after an import
+(`provider-graph/tests/live_calendar_export.rs`).
+
+## Calendar provenance
+
+`Calendar::provenance` (`CalendarProvenance`, open: `own`, `shared`, `subscribed`,
+`generated`) says whose calendar this is to the account. It is not `Calendar::access` (what
+the account may do there) and not `owner` (an address): a host decides from it what to offer
+(remove, unsubscribe, copy in a migration, treat as read-only) and a calendar stored before it
+existed reads `own` until the next sync. Each adapter decides it from what its server says:
+
+| Adapter | Own | Shared | Subscribed (read-only feed) | Generated (service) |
+|---|---|---|---|---|
+| Graph | `canEdit`, not `isSharedWithMe` | `isSharedWithMe` with an `owner` | no `owner` and not `canEdit` (measured: an `.ics` feed has `owner: null`, `isRemovable: true`) | not `canEdit` and not `isSharedWithMe` (Birthdays; no measured account had one) |
+| CalDAV | writable, in the account's own home | `CS:shared` resourcetype, a `DAV:owner` that is not the account's principal, or no write privilege (SabreDAV says no more of a read-only share) | `CS:subscribed` resourcetype | never: no standard marker, and no server's fixed href is special-cased |
+| JMAP | the credential's own account | the client is bound to an account with `isPersonal: false` | never: the JMAP Calendars draft has no feed | never |
+| Google | `primary`, or `accessRole: owner` | a lesser `accessRole` | id `…@import.calendar.google.com` | id `<name>#<kind>@group.v.calendar.google.com` (`en.dutch#holiday@…`, `addressbook#contacts@…`) |
+
+Known approximations: a Google calendar another user granted `owner` reads as `own`, and a
+CalDAV calendar the account may not write reads as `shared` even where a server keeps it as a
+feed without `CS:subscribed`.
 
 ## Editing an event: the targeted patch
 
@@ -467,7 +597,8 @@ this section fixes the *semantics* they share.
   Tuesday's standup is either a move of *that occurrence* or of *every Monday from now
   to eternity*. `PatchTarget` therefore has no default:
   - `Series` edits the series itself — every occurrence moves. (iCalendar: the master
-    `VEVENT`. JSCalendar: the top-level object, leaving `recurrenceOverrides` alone.)
+    `VEVENT`. JSCalendar: the top-level object. A move of its start also re-keys the overrides
+    and exclusions, on both: see `OverrideSurvival` above.)
   - `Instance(recurrence_id)` edits one occurrence, named by its **original** start — its
     identity within the series, not where it is being moved to. (iCalendar: the
     `RECURRENCE-ID` override `VEVENT`. JSCalendar: the `recurrenceOverrides` entry keyed by
@@ -505,8 +636,8 @@ this section fixes the *semantics* they share.
   negative duration the reader then silently discarded as malformed — so the user's move
   simply vanished.
 
-  A **JMAP** server materializes the override itself from a `recurrenceOverrides/<start>/…`
-  pointer and needs neither. So this is a CalDAV *requirement*, documented on
+  A **JMAP** server materializes the override itself from a `recurrenceOverrides` entry
+  keyed by the original start and needs neither. So this is a CalDAV *requirement*, documented on
   `PatchTarget::Instance` as one — not a promise the neutral contract makes.
 - **A move must not silently convert the value's form.** The new `DTSTART`/`DTEND` must
   be zoned in the same zone / floating / all-day as the value it replaces, or the patch
@@ -573,8 +704,13 @@ occurrence's **original** start.
 
 **The patch itself is assembled by one builder, not by each adapter.**
 `engine_core::calendar::OverrideBuilder` names the fields an occurrence may change about
-itself — where it is, how long it runs, what it is called, its own notes and room, and
-whether the organizer called it off — and spells each as its JSCalendar key. Three adapters
+itself — where it is, how long it runs, what it is called, its own notes and room, whether
+the organizer called it off, who takes part and how each answered, whether it blocks time,
+its privacy, priority, categories and reminders — and spells each as its JSCalendar key.
+`Event::overridden` reads the same keys back onto a copy of the master, so a host (or the
+iCalendar writer) gets the occurrence as the override makes it, and names any path it cannot
+apply instead of guessing (a deep JSON-pointer patch a JMAP server handed over). CalDAV and
+Graph read every one of those fields; Google reads the first six. Three adapters
 had been assembling those keys by hand and had drifted: an occurrence's **notes and
 location** were dropped on CalDAV, Google and Graph, and an **all-day** occurrence moved to
 another date lost its move on CalDAV alone. A field added here reaches every transport at
@@ -584,19 +720,25 @@ and passing it through carries strictly more than the builder knows how to name.
 
 Two consequences worth knowing. A transport with one scalar location still projects a
 JSCalendar `locations` **map** — RFC 8984 has no scalar — so it reads like the JMAP
-pass-through beside it. And an **absent** property means "unchanged", not "empty", even on
-CalDAV where RFC 5545 stores a complete `VEVENT` per override: Stalwart's own JSCalendar
-projection of those same bytes reads them as a patch, and so does the expander, so the
-engine follows that rather than keeping two readings of one document.
+pass-through beside it. An **override restates its instance** (RFC 5545 §3.8.4.4, a complete
+`VEVENT`) for who takes part, the reminders, free/busy, privacy, priority and categories: a
+`VEVENT` without `VALARM` is an occurrence with its reminders off, and reads as `alerts: {}`
+where the series has some, and likewise for `ATTENDEE`, `CLASS`, `PRIORITY` and `CATEGORIES`.
+The patch holds such a key only where it differs from the master, so an occurrence that
+changes nothing stays near-empty and the writer's "reminder off" is the reader's. For the text
+and the place (`SUMMARY`, `DESCRIPTION`, `LOCATION`) an **absent** property still means
+"unchanged": Stalwart's own JSCalendar projection of those same bytes reads them as a patch,
+and so does the expander, so the engine follows that rather than keeping two readings of one
+document. (An occurrence whose own notes were removed therefore reads with the series' notes;
+`OverrideBuilder` has no way to say "none".)
 
 ⚠️ **Graph's occurrence names are in the series' own zone, and the master is read in it.**
 `OID.<master>.<date>` does not follow `Prefer: outlook.timezone` while the event's `start`
 does, so a series read in one zone and named in another keys its overrides on the wrong day —
-by a whole day, for anything near midnight. No adapter can reconcile that itself (none carries
-tzdata, and a removed occurrence `404`s), so `provider-graph` asks for the master in its own
-`originalStartTimeZone` and the two agree by construction. The side effect is worth knowing:
-a recurring Graph event is stored in the zone it was **authored** in, unlike every
-non-recurring one, which carries the provider's display zone.
+by a whole day, for anything near midnight. A removed occurrence `404`s, so
+`provider-graph` asks for the master in its own `originalStartTimeZone` and the two agree by
+construction. Every other timed Graph event is moved to its authoring zone too, from the
+bundled tzdb (`graph.md`, "A timed event is stored in the zone it was authored in").
 
 ## Conferences
 
@@ -790,6 +932,80 @@ sees:
     use before any meeting is wanted. The conversation is a regular one: an event carrying its
     link does not make it an event conversation, so Talk's event retention never removes it.
     `live_talk` runs against the Nextcloud harness, whose hook installs a pinned Talk.
+
+## Free/busy
+
+`Provider::free_busy() -> Option<&dyn FreeBusy>` asks a server when other people are busy
+(`FreeBusy::busy_times(account, &FreeBusyQuery) -> FreeBusyReport`); `Provider::rooms()` lists the
+rooms an account can book (`Rooms::list_rooms`, a `RoomList` that says whether it is `Complete` or
+`VisibleOnly`, or `NotListed` where the server lists no rooms and one can still be invited by its address). Both follow the accessor rule in `providers.md`. Nothing is stored: an answer is
+true at the moment of asking.
+
+- **A server never says "free".** Free is only the absence of a busy period inside a range the
+  server answered for. So a `FreeBusyReport` holds **exactly one entry per address asked, in asking
+  order, never fewer**, and each is `PersonBusy::Answered { window, periods }` (`window` is what the
+  server actually covered, which can be less than the range asked) or
+  `PersonBusy::Unknown { reason, server_status }` (`NotFound`, `NotPermitted`, `RangeTooLarge`,
+  `NotAnswered`; the server's own status is kept for the log). **An address the server did not
+  answer for is unknown, never free.** The only way to build a report is
+  `FreeBusyReport::builder(&query)`, whose `finish` turns every address an adapter did not fill into
+  `Unknown(NotAnswered)`, so forgetting one cannot make a person look free. Each adapter tests that
+  an omitted address comes out unknown.
+- **The query is validated at the type.** A `UtcRange` has `start < end`; a `FreeBusyQuery` refuses
+  an empty list and more than `FreeBusyQuery::MAX_ADDRESSES` (100, a sanity bound) distinct
+  addresses, de-duplicating in asking order. The error never echoes an address. The adapter hides
+  the server's own limits (splitting a range, batching addresses) and reports the window it covered.
+- **Periods are lossless.** `normalise_periods(periods, &window)` is the one shaping rule every
+  adapter applies (the report builder does it): clip to the window, sort, merge periods of the
+  **same** `BusyKind` that overlap or touch, and keep periods of different kinds that overlap. The
+  host decides which to draw on top. `BusyKind` is `Busy`, `Tentative`, `OutOfOffice`,
+  `WorkingElsewhere` or `Unavailable` (an open enum).
+- **Working hours are not part of the answer.** Only Graph returns them separately; Nextcloud folds
+  them into `BUSY-UNAVAILABLE`, and JMAP and Google return none. A server that grades a period as
+  unavailable is `Unavailable`; the neutral model does not promise working hours.
+- **An account that cannot ask.** Where the adapter knows at connect (CalDAV without scheduling, a
+  JMAP server without the availability capability, mail only) `free_busy()` is `None`. Where it
+  learns only by asking (a personal Microsoft account), `busy_times` fails with
+  `ProviderError::invalid_state`, a stable class that is never retryable.
+- **VFREEBUSY** (`engine-ical`): `build_free_busy_request` writes the RFC 6638 section 5 request
+  (`METHOD:REQUEST`, `ORGANIZER`, one bare `ATTENDEE` per address, UTC `DTSTART`/`DTEND`; it refuses
+  an empty `UID`, and control characters never reach a line). `parse_free_busy_reply` returns one
+  `FreeBusyReply { attendee, window, periods }` per `VFREEBUSY`, so a schedule response is attributed
+  per person. The window is mandatory (RFC 5546 section 3.3.2: UTC, forward) and an unreadable busy
+  period (garbage, floating or `TZID`, inverted, bad duration) fails the reply, which the adapter
+  turns into `Unknown`: it never reads as free. `FBTYPE` `FREE` is no period and is not read
+  further, an unknown type reads as `BUSY`, a zero-length period is dropped. Imports still refuse
+  `VFREEBUSY`.
+- **`server_status` is a code, never text.** `PersonBusy::Unknown::server_status` holds only the
+  server's status code token (`3.7`, `notFound`, `5006`) for the host's log. A status line's free text
+  can carry an address or a name, so the adapter drops it. Addresses match as `CalendarAddress` does
+  (case-insensitively) and the report keeps the spelling that was asked.
+- **Rooms are invited as resources.** `Invitee::with_kind(ParticipantKind::Resource)` (or
+  `Location`); the iCalendar writer states it as `CUTYPE` on a create and on an invitee patch
+  (`ROOM` for a `Location`, `RESOURCE` for a `Resource`), and reads `CUTYPE=ROOM` back as `Location`.
+- **A room comes back as `Location` from CalDAV and JMAP and as `Resource` from Graph and Google**, which cannot tell a room from equipment, so a host grouping rooms treats both kinds alike.
+
+| Adapter | Request | Answer | Status |
+|---|---|---|---|
+| CalDAV | `POST` a `VFREEBUSY` `METHOD:REQUEST` to the principal's scheduling Outbox (RFC 6638 section 5) | `schedule-response`, one `VFREEBUSY` per attendee; `3.7` is `NotFound`, `3.8` is `NotPermitted`, `5.x` is `NotAnswered`; Nextcloud is asked whole UTC days, `NEXTCLOUD-1` | `provider-caldav`: `free_busy()` only where the server advertises `calendar-auto-schedule` and names an outbox (SabreDAV without its plugin: `None`); rooms through `principal-property-search` on `calendar-user-type`, where offered; live on Stalwart and Nextcloud |
+| JMAP | `Principal/query` by `calendarAddress`, else (Stalwart refuses it) the `Principal/get` listing matched on `calendarAddress`; then one `Principal/getAvailability` per person and piece, with explicit ids, a range over `maxAvailabilityDuration` asked in pieces | `BusyPeriod[]` with `busyStatus`; `notFound`, `forbidden`, `tooLarge`; rooms are the `location` principals, `VisibleOnly` | done (`provider-jmap`) |
+| Graph | `POST {root}/calendar/getSchedule` in UTC, 20 addresses and under 62 days a call | `scheduleItems` with `status`; `error.responseCode` `5006` is `RangeTooLarge`, `5009` and the `ErrorMailRecipientNotFound` family `NotFound`; not for a personal account (`invalid_state`); rooms from beta `findRooms` (`VisibleOnly`); a room or resource is attendee `type: resource` | done (`graph.md`) |
+| Google | `POST /calendar/v3/freeBusy`, at most 50 calendars per call, no split range | `calendars.<id>.busy[]` or `errors[]` (`notFound` is `NotFound`; `400 timeRangeTooLong` is `RangeTooLarge`); rooms are the `@resource.calendar.google.com` entries of the calendar list (`VisibleOnly`); a room or resource is attendee `resource: true` | done (`google.md`) |
+| IMAP | not applicable | | none |
+
+## A calendar's visibility
+
+`Calendar::is_visible` is an `Option<bool>`: whether the user has the calendar shown, or `None`
+where the transport does not say. `is_subscribed` is a separate fact (JMAP keeps both). A host
+must not read `None` as hidden or as shown. A calendar stored before `NORMALIZER_VERSION` 19 holds a
+`bool`, which loads as `Some`; the version bump's re-snapshot rewrites every stored calendar.
+
+| Provider | What it reports | `is_visible` |
+|---|---|---|
+| JMAP | `Calendar.isVisible` | `Some` as sent; `None` if the server omits it |
+| Google | `calendarList` `selected` (default false, sent only when true) and `hidden` (sent only as true) | `Some(selected && !hidden)`. Hidden calendars are not listed unless `showHidden=true`, which the adapter does not ask: they do not reach a host at all |
+| Graph | nothing: a `calendar` resource has no visibility property (`canEdit`, `isDefaultCalendar`, `isRemovable`, ... only) | `None` |
+| CalDAV | nothing standard; vendor extensions only (Nextcloud's `oc:calendar-enabled`, not read) | `None` |
 
 ## Supported recurrence subset
 

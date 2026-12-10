@@ -17,15 +17,20 @@
 //! itself), and an `exception` becomes an override of its series
 //! ([`crate::cal_override`]) rather than an event of its own.
 
+use std::collections::BTreeSet;
+
 use engine_core::{
     calendar::{
-        Calendar, CalendarAccess, ConferenceService, DetectionSources, Event, EventStatus,
-        FreeBusyStatus, Location, Participant, ParticipantKind, ParticipantRole,
-        ParticipationStatus, Privacy, add_detected,
+        Alert, Calendar, CalendarAccess, CalendarProvenance, ConferenceService, DetectionSources,
+        Event, EventStatus, FreeBusyStatus, Location, Participant, ParticipantKind,
+        ParticipantRole, ParticipationStatus, Privacy, RelativeTo, Trigger, add_detected,
     },
     ids::{CalendarId, EventId, Uid},
     membership::Memberships,
-    time::{CalendarDate, CalendarDateTime, LocalDateTime, TimeZoneId, resolve_zone_name},
+    time::{
+        CalendarDate, CalendarDateTime, Duration, LocalDateTime, SignedDuration, TimeZoneId,
+        resolve_zone_name,
+    },
     version::{ChangeKey, ETag, RevisionTokens},
 };
 use serde_json::Value;
@@ -88,9 +93,31 @@ pub(crate) fn calendar_from_json(value: &Value) -> Result<Calendar, GraphError> 
         .get("owner")
         .and_then(|o| opt_str(o, "address"))
         .map(str::to_owned);
+    calendar.provenance = provenance(value, calendar.owner.is_some());
     calendar.native_conferences = native_conferences(value);
     calendar.revisions = revisions(value);
     Ok(calendar)
+}
+
+/// Whose calendar this is, from what Graph states about it (`graph.md`, "Calendar provenance"):
+///
+/// - no owner and not editable: an internet calendar subscription (an `.ics` feed), measured with
+///   `isSharedWithMe: true`, `isRemovable: true`;
+/// - `isSharedWithMe`: another user's calendar;
+/// - not editable and not shared in: one the service keeps for the account (Birthdays), which no
+///   account measured had;
+/// - otherwise the account's own.
+fn provenance(value: &Value, has_owner: bool) -> CalendarProvenance {
+    let editable = value.get("canEdit").and_then(Value::as_bool) != Some(false);
+    if !has_owner && !editable {
+        CalendarProvenance::Subscribed
+    } else if bool_field(value, "isSharedWithMe") {
+        CalendarProvenance::Shared
+    } else if !editable {
+        CalendarProvenance::Generated
+    } else {
+        CalendarProvenance::Own
+    }
 }
 
 /// The meetings the calendar's server makes itself, from `allowedOnlineMeetingProviders`.
@@ -124,11 +151,7 @@ pub(crate) fn event_from_json(value: &Value, calendar: &CalendarId) -> Result<Ev
     let uid = Uid::new(uid_raw).map_err(|e| GraphError::protocol(format!("bad event uid: {e}")))?;
 
     let all_day = bool_field(value, "isAllDay");
-    let start = parse_endpoint(value, "start", all_day)?;
-    let end = parse_endpoint(value, "end", all_day)?;
-    let duration = start
-        .duration_until(&end)
-        .map_err(|e| GraphError::protocol(format!("bad event start/end: {e}")))?;
+    let (start, duration) = crate::cal_zone::parse_span(value, all_day)?;
 
     let mut event = Event::new(id, uid, Memberships::of_one(calendar.clone()), start);
     event.duration = duration;
@@ -141,15 +164,10 @@ pub(crate) fn event_from_json(value: &Value, calendar: &CalendarId) -> Result<Ev
     } else {
         EventStatus::Confirmed
     };
-    event.free_busy_status = match opt_str(value, "showAs") {
-        Some("free") => FreeBusyStatus::Free,
-        _ => FreeBusyStatus::Busy,
-    };
-    event.privacy = match opt_str(value, "sensitivity") {
-        Some("private") => Privacy::Private,
-        Some("confidential") => Privacy::Secret,
-        _ => Privacy::Public,
-    };
+    event.free_busy_status = free_busy_status(value);
+    event.privacy = privacy(value);
+    event.priority = priority(value);
+    event.alerts = alerts(value);
     event.created = datetime(value, "createdDateTime")?;
     event.updated = datetime(value, "lastModifiedDateTime")?;
     event.recurrence = parse_recurrence(value)?;
@@ -169,19 +187,81 @@ pub(crate) fn event_from_json(value: &Value, calendar: &CalendarId) -> Result<Ev
             ..DetectionSources::default()
         },
     );
-    event.categories = value
+    event.categories = categories(value);
+    event.revisions = revisions(value);
+    // Preserve the provider-native payload beside the projection (Graph is neither
+    // iCal nor JSCalendar, so it rides `extended`, not `raw_ical`/`raw_jscalendar`).
+    event.extended.set(RAW_EVENT_KEY, value.clone());
+    Ok(event)
+}
+
+/// `showAs`: only `free` leaves the time free. JSCalendar and iCalendar know free and busy
+/// alone, so `tentative`, `oof` and `workingElsewhere` read as busy.
+pub(crate) fn free_busy_status(value: &Value) -> FreeBusyStatus {
+    match opt_str(value, "showAs") {
+        Some("free") => FreeBusyStatus::Free,
+        _ => FreeBusyStatus::Busy,
+    }
+}
+
+/// `sensitivity`: Outlook's `personal` has no peer and reads as public, as `normal` does.
+pub(crate) fn privacy(value: &Value) -> Privacy {
+    match opt_str(value, "sensitivity") {
+        Some("private") => Privacy::Private,
+        Some("confidential") => Privacy::Secret,
+        _ => Privacy::Public,
+    }
+}
+
+/// `importance` as an RFC 5545 priority: `high` the highest (1), `low` the lowest (9), and
+/// `normal`, which every event has unless somebody set another, none (0).
+pub(crate) fn priority(value: &Value) -> u8 {
+    match opt_str(value, "importance") {
+        Some("high") => 1,
+        Some("low") => 9,
+        _ => 0,
+    }
+}
+
+/// The reminder: `reminderMinutesBeforeStart` before the start while `isReminderOn`. Outlook
+/// holds one reminder per event, and fires it on screen. A negative number is a reminder after
+/// the start, and a fractional one counts seconds.
+pub(crate) fn alerts(value: &Value) -> Vec<Alert> {
+    let minutes = value
+        .get("reminderMinutesBeforeStart")
+        .and_then(Value::as_f64)
+        .filter(|minutes| minutes.is_finite() && minutes.abs() < 1e9);
+    let (true, Some(minutes)) = (bool_field(value, "isReminderOn"), minutes) else {
+        return Vec::new();
+    };
+    // Whole seconds: a minute count with a fraction (a protocol the wire does not promise) is
+    // read to the nearest second, which `abs() < 1e9` keeps inside `u64`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let seconds = (minutes.abs() * 60.0).round() as u64;
+    let Ok(span) = Duration::from_parts(0, 0, 0, 0, seconds, 0) else {
+        return Vec::new();
+    };
+    let offset = if minutes < 0.0 {
+        SignedDuration::after(span)
+    } else {
+        SignedDuration::before(span)
+    };
+    vec![Alert::display(Trigger::Offset {
+        offset,
+        relative_to: RelativeTo::Start,
+    })]
+}
+
+/// The `categories`, by name.
+pub(crate) fn categories(value: &Value) -> BTreeSet<String> {
+    value
         .get("categories")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .map(str::to_owned)
-        .collect();
-    event.revisions = revisions(value);
-    // Preserve the provider-native payload beside the projection (Graph is neither
-    // iCal nor JSCalendar, so it rides `extended`, not `raw_ical`/`raw_jscalendar`).
-    event.extended.set(RAW_EVENT_KEY, value.clone());
-    Ok(event)
+        .collect()
 }
 
 /// Parses a Graph `{ dateTime, timeZone }` endpoint into a [`CalendarDateTime`]: an
@@ -198,7 +278,7 @@ pub(crate) fn parse_endpoint(
     let raw = req_str(obj, "dateTime")?;
     let local: LocalDateTime = raw
         .parse()
-        .map_err(|e| GraphError::protocol(format!("bad {key} dateTime {raw:?}: {e}")))?;
+        .map_err(|e| GraphError::protocol(format!("bad {key} dateTime: {e}")))?;
     if all_day {
         let date = CalendarDate::new(local.year(), local.month(), local.day())
             .map_err(|e| GraphError::protocol(format!("bad all-day {key}: {e}")))?;
@@ -216,7 +296,7 @@ pub(crate) fn parse_endpoint(
 /// (a legacy `tzone://Microsoft/Custom`, or an unknown name) is preserved as a custom
 /// zone rather than guessed (`calendar-semantics.md`).
 fn resolve_zone(name: &str) -> Result<TimeZoneId, GraphError> {
-    resolve_zone_name(name).map_err(|e| GraphError::protocol(format!("bad zone {name:?}: {e}")))
+    resolve_zone_name(name).map_err(|e| GraphError::protocol(format!("bad zone: {e}")))
 }
 
 /// The event description: the `body` when Graph sent it as text, which the sync asks for
@@ -249,7 +329,7 @@ fn description(value: &Value) -> Option<String> {
 /// address that is already the owner. (Google is the opposite: it tracks the organizer's own
 /// `responseStatus` and moves it on an RSVP, so there the entry is authoritative —
 /// `calendar-semantics.md`.)
-fn participants(value: &Value) -> Vec<Participant> {
+pub(crate) fn participants(value: &Value) -> Vec<Participant> {
     let mut out: Vec<Participant> = Vec::new();
     if let Some(email) = value
         .get("organizer")
@@ -293,7 +373,7 @@ fn participants(value: &Value) -> Vec<Participant> {
 
 /// One Graph attendee → a [`Participant`], mapping the `type` to a role and the
 /// `status.response` to a participation status.
-fn attendee_from_json(attendee: &Value, email: (String, Option<String>)) -> Participant {
+pub(crate) fn attendee_from_json(attendee: &Value, email: (String, Option<String>)) -> Participant {
     let mut participant = Participant::attendee(&email.0);
     participant.name = email.1;
     participant.roles = match opt_str(attendee, "type") {
@@ -359,3 +439,7 @@ fn revisions(value: &Value) -> RevisionTokens {
 #[cfg(test)]
 #[path = "cal_normalize_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cal_provenance_tests.rs"]
+mod provenance_tests;

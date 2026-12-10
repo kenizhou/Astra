@@ -45,8 +45,9 @@ mod engine;
 mod scheduling;
 
 pub use engine::{
-    CalendarDelete, CalendarWrite, ContactDelete, ContactReconciled, ContactWrite, Engine,
-    MailboxWrite, PeoplePage, PeopleQuery, RecipientSuggestions, Reconciled, queued_draft,
+    AddressBookPeople, CalendarDelete, CalendarWrite, ContactDelete, ContactReconciled,
+    ContactWrite, Engine, MailboxSpan, MailboxWrite, PeopleFilter, PeopleList, PeoplePage,
+    PeopleQuery, RecipientSuggestions, Reconciled, queued_draft,
 };
 // Re-exports of the types this facade's signatures mention, so hosts depend on
 // `engine-api` alone (the providers themselves still come from the adapter crates).
@@ -58,6 +59,9 @@ pub use engine_core::calendar::{
     Recurrence, RecurrenceBound, RecurrenceOverride, RecurrenceRule, RecurrenceSkip, UriScheme,
     Weekday,
 };
+// When somebody is busy: the periods a `Provider::free_busy` answer is made of, and the one
+// rule that shapes them.
+pub use engine_core::calendar::{BusyKind, BusyPeriod, UtcRange, UtcRangeError, normalise_periods};
 // The payload of a `RecurrenceOverride::Patch` — what one occurrence changed about itself.
 // The variant is re-exported above, so without this a host can match on it and then not name
 // what it is holding.
@@ -84,6 +88,9 @@ pub use engine_core::{
         ContactPatch, ContactResource, ContactSourceClass, FieldPatch,
     },
     coverage::SearchCoverage,
+    // The one canonical spelling of a CalDAV or CardDAV href, which a host that persists DAV ids
+    // re-keys them to (`DavHref::respell`, `RekeyIds`) and builds a request's id from.
+    dav_href::{DavHref, DavHrefError, HrefContext, RekeyIds},
     // Every id that appears on a type this facade returns. `Event` carries an `EventId`, a `Uid`
     // and `Memberships<CalendarId>`; without these a host holding an `Event` cannot name the
     // fields it can already read, and would have to depend on `engine-core` directly — the
@@ -93,9 +100,9 @@ pub use engine_core::{
         OrganizationId, PersonId, ProviderKey, SharedAccountId, ThreadId, Uid,
     },
     mail::{
-        AttachmentPartId, EmailAddress, InlinePart, Keyword, Mailbox, MailboxAccess, MailboxRole,
-        Message, MessageAttachment, MessageAttachmentContent, MessageBody, SystemKeyword,
-        ThreadProvenance, ThreadRef,
+        AttachmentPartId, EmailAddress, Importance, InlinePart, Keyword, Mailbox, MailboxAccess,
+        MailboxRole, Message, MessageAttachment, MessageAttachmentContent, MessageBody,
+        MessageMetadata, SystemKeyword, ThreadProvenance, ThreadRef,
     },
     // The set-of-containers type an `Event`'s `calendars` and a `Message`'s mailbox memberships
     // are expressed in.
@@ -107,11 +114,14 @@ pub use engine_core::{
     people::{CanonicalEmail, PeopleSnapshot, Person, PersonSource, PersonSourceId, SourcedValue},
     // The event's verbatim iCalendar, preserved beside the lossy projection. An RSVP is
     // applied *to the raw* by targeted patch, so a host that inspects or round-trips a
-    // scheduling payload needs to be able to name it.
-    raw::RawIcal,
+    // scheduling payload needs to be able to name it. `RawMime` is what
+    // `Engine::message_source` hands over.
+    raw::{RawIcal, RawMime},
     recipient::{RecipientCoverage, RecipientInteraction, RecipientSuggestion},
-    // `SearchDomain` names what `Engine::forget_account_domain` forgets.
-    sync::{SearchDomain, SyncScope, SyncWindow},
+    // `MailboxWindows` is what `StreamTuning::within` and the local prune take when a mailbox
+    // is held further back than its account; `SearchDomain` names what
+    // `Engine::forget_account_domain` forgets.
+    sync::{MailboxWindows, SearchDomain, SyncScope, SyncWindow},
     // `CalendarDateTime` is the type of `Event::start` and `Event::recurrence_id`, and `Duration`
     // the type of `Event::duration` — both public fields on a type this facade returns.
     time::{
@@ -123,6 +133,37 @@ pub use engine_core::{
 // `FailureClass` names a public field of `PendingOpRow`, so a host reading an outbox
 // row must be able to name its type without depending on `engine-core`.
 pub use engine_core::{error::FailureClass, mail::MailFlags, search_index::MailRow};
+// An account's mail rules and out-of-office reply, which a host's settings screen reaches
+// through `Provider::mail_rules` and `Provider::vacation` and edits directly: the model it
+// draws and builds, the plan that greys out what the account cannot hold, the receipts a write
+// answers, and how a rule names one of the account's folders (`RuleMailbox::for_folder`,
+// `RuleMailbox::folder_in`). Without these a host could reach the capability through
+// `Provider` and not name what it hands in or gets back. `ProviderError` is what each call
+// fails with: its class says whether asking again may help (a server that did not answer is
+// `Retryable`), and `is_item_unavailable` that the account cannot do what was asked as it
+// stands (a capability found missing, a script the server refused).
+pub use engine_core::{
+    raw::{RawRules, RawVacation},
+    rules::{
+        Action, AddressField, AddressPart, Condition, Expansion, FailedRule, FolderMap,
+        ForwardingRules, HeaderField, Kept, Loss, LossReason, MailRule, MailboxPath, Match,
+        MatchMode, MeField, NativeAction, NativeCondition, NativeKind, PlanMode, PlannedRule,
+        RawRule, ReplyEffect, RuleAddress, RuleBody, RuleFeature, RuleLimit, RuleMailbox, RuleName,
+        RuleOrigin, RuleOutcome, RulePart, RuleSet, RuleSyntax, RuleValueError, RuleVocabulary,
+        RuleWriteFailure, RulesActivation, RulesPlan, RulesReceipt, RulesStored, SizeBound,
+        Support, TextOp, TextTest, TypedRule, held_forwarding, is_phrase, plan_rules,
+    },
+    vacation::{
+        AutoReply, ReplyAudience, ReplyBodies, RulesEffect, VacationPart, VacationReceipt,
+        VacationResponse, VacationVocabulary, VacationWindow, WindowSupport,
+    },
+    version::{RuleSetVersion, VacationVersion},
+};
+/// Makes HTML inert, with no media left: for HTML a host keeps outside a message where
+/// pictures are not allowed, such as an out-of-office reply's [`AutoReply::html`]. A host
+/// calls `engine-html` directly for a message body; this one sanitiser is here beside the
+/// reply it cleans.
+pub use engine_html::sanitize_inert_without_media;
 /// How every HTTP provider answers a throttled reply, how many it may have in flight, and
 /// how a host hears about both.
 ///
@@ -142,39 +183,47 @@ pub use engine_http::{
 /// constructor: the host's application and its version, so a provider can tell whose traffic
 /// it is. The engine adds no product of its own.
 pub use engine_http::{InvalidUserAgent, UserAgent};
+/// Renders HTML as text, for HTML a host shows outside a message: an out-of-office reply held
+/// as HTML only ([`AutoReply::html`] with no [`AutoReply::text`]) is shown, and edited, as the
+/// text this gives. The same rendering a message's HTML part with no text version gets.
+pub use engine_mime::html_to_text;
 pub use engine_provider::{
-    AttachedConference, CalendarAddress, CalendarUserAddresses, CalendarWrites, Capabilities,
-    ConferenceEdit, ContactDestination, ContactPhoto, ContactsProvider, ContentIdHeader,
-    DeleteTarget, Draft, DraftAttachment, DraftAttachmentDisposition, DraftCalendar,
-    DraftRecurrence, EventDeletion, EventDraft, EventEdit, EventPatch, EventRsvp, EventWrite,
-    EventWriteReceipt, IdentityControls, InvitationError, Invitee, InviteePatch, InviteeRole,
-    JitsiMeetings, JitsiServerError, KeywordName, MailEdit, MailEditReceipt, MailboxEdit,
+    AttachedConference, BusyUnknown, CalendarAddress, CalendarSync, CalendarUserAddresses,
+    CalendarWrites, Capabilities, ConferenceEdit, ContactDestination, ContactPhoto,
+    ContactsProvider, ContentIdHeader, CreateRoleError, DeleteTarget, Draft, DraftAttachment,
+    DraftAttachmentDisposition, DraftCalendar, DraftReceipt, DraftRecurrence, EventDeletion,
+    EventDraft, EventEdit, EventPatch, EventRsvp, EventWrite, EventWriteReceipt, FreeBusy,
+    FreeBusyEntry, FreeBusyQuery, FreeBusyQueryError, FreeBusyReport, FreeBusyReportBuilder,
+    IdentityControls, InvitationError, Invitee, InviteePatch, InviteeRole, JitsiMeetings,
+    JitsiServerError, KeywordName, MailEdit, MailEditReceipt, MailRules, MailboxEdit,
     MailboxEditReceipt, MailboxWrites, MeetingDraft, MeetingKey, MeetingKeyError, MeetingRequest,
-    MeetingService, MessageReport, MimeWrapOutcome, MimeWrapper, NewConference, Occurrence,
-    OverrideSurvival, PatchTarget, Provider, RecurrenceEdit, ReplyDelivery, ReportControls,
-    ReportEvidence, ReportReceipt, ReportVerdict, ReportVerdicts, RsvpControls, RsvpResponse,
-    SchedulingIdentity, SenderIdentity, SenderIdentityId, SentCopy, SharedAccount, SharedAccounts,
-    SourceStream, StoreDomains, SubmissionReceipt, TextEdit, WriteGuard, WritePrecondition,
+    MeetingService, MessageReport, NewConference, Occurrence, OverrideSurvival, PatchTarget,
+    PersonBusy, Provider, ProviderError, ProviderResult, RecurrenceEdit, ReplyDelivery,
+    ReportControls, ReportEvidence, ReportReceipt, ReportVerdict, ReportVerdicts, Room,
+    RoomCoverage, RoomList, Rooms, RsvpControls, RsvpResponse, SchedulingIdentity, SenderIdentity,
+    SenderIdentityId, SentCopy, SharedAccount, SharedAccounts, SourceStream, StoreDomains,
+    SubmissionReceipt, TextEdit, Vacation, VacationPrecondition, WriteGuard, WritePrecondition,
 };
 pub use engine_recurrence::{
-    ExpandError, Horizon, available_zones, day_bounds_utc, is_supported_zone, resolve_instant,
-    resolve_instant_in, to_local,
+    ExpandError, Horizon, available_zones, day_bounds_utc, is_supported_zone, primary_zone,
+    resolve_instant, resolve_instant_in, to_local,
 };
 pub use engine_search::{ParseError, SearchHit, SearchResults};
 use engine_store::StoreError;
 pub use engine_store::{
-    Confirmation, ContactPhotoFile, MailListRow, OccurrenceRow, OpRejection, PendingOpRow,
-    PendingOpState, PruneReport, SchemaStatus, SourcesDropped, SweepReport, SyncApplied,
-    TzdataVersion,
+    Confirmation, ContactPhotoFile, MailListRow, MailboxCounts, OccurrenceRow, OpRejection,
+    PendingOpRow, PendingOpState, PruneReport, SchemaStatus, SourcesDropped, SweepReport,
+    SyncApplied, TzdataVersion,
 };
 pub use engine_sync::{
-    AccountProgress, CalendarSyncReport, CalendarWriteOutcome, ContactReconcileReport,
-    ContactSourceReport, ContactSyncReport, ContactWriteOutcome, DraftPut, DrainOutcome,
-    DrainReport, DrainedOp, EventScopePass, EventScopeSync, EventSyncReport, FolderSync,
-    HorizonExpansion, IgnoreCommits, MailEditOutcome, MailEditSent, MailSyncReport, MailboxChange,
-    MailboxEditOutcome, MailboxNameError, MailboxPlace, PeopleRebuildReport, ProgressSnapshot,
-    PutDraftOutcome, ReportOutcome, StreamTuning, SubmitOutcome, SyncCommit, SyncError,
-    SyncObserver, SyncTiming, ThreadRebuildReport, UnexpandableEvent, validate_mailbox_name,
+    AccountProgress, CalendarReach, CalendarSyncReport, CalendarWriteOutcome,
+    ContactReconcileReport, ContactSourceReport, ContactSyncReport, ContactWriteOutcome, DraftPut,
+    DrainOutcome, DrainReport, DrainedOp, EventScopePass, EventScopeReach, EventScopeSync,
+    EventSyncReport, FolderSync, HorizonExpansion, IgnoreCommits, MailEditOutcome, MailEditSent,
+    MailSyncReport, MailboxChange, MailboxEditOutcome, MailboxNameError, MailboxPlace,
+    PeopleRebuildReport, ProgressSnapshot, PutDraftOutcome, ReportOutcome, ScopeReach,
+    StreamTuning, SubmitOutcome, SyncCommit, SyncError, SyncObserver, SyncTiming,
+    ThreadRebuildReport, UnexpandableEvent, validate_mailbox_name,
 };
 pub use scheduling::InboundScheduling;
 

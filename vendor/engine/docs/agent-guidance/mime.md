@@ -14,11 +14,20 @@ pub fn extract_attachments(raw: &RawMime) -> Vec<MessageAttachment>
 pub fn extract_attachment(raw: &RawMime, id: AttachmentPartId) -> Option<MessageAttachmentContent>
 pub fn has_downloadable_attachment(raw: &RawMime) -> bool
 pub fn encoded_word::decode(input: &str) -> String
+pub fn date::parse(raw: &str) -> Option<UtcDateTime>
 pub fn html_to_text(html: &str) -> String
 ```
 
 `html_to_text` is the text rendering an HTML-only body gets, for HTML that arrives outside a
-message (`provider-google` renders a conference's HTML notes with it).
+message too (`provider-google` renders a conference's HTML notes with it, and a Sieve reply's
+text part is derived with it). It is the engine's own (`html_text.rs`; mail-parser decodes only
+the entities): a block element (`<p>`, `<div>`, `<li>`, a heading, a table row, `<hr>` and the
+like) starts and ends a line, `<br>` breaks one, so a rich editor's `<div>a</div><div>b</div>`
+reads as two lines and its `<div><br></div>` as one blank line; `<pre>`, `<listing>` and
+`<textarea>` keep their line breaks and spaces; a line of spaces and no-break spaces (Outlook's
+`<p>&nbsp;</p>`) is blank; never two blank lines in a row, none first or last, and no NUL
+(U+FFFD) or CR. It reads a document in one forward pass whatever it holds (many comments or
+`<title>`s included), since body warming runs it on every HTML-only message.
 
 `extract_body` interprets a message's cached raw source (`RawMime`, the Tier-3 blob the
 store caches on demand — `store-and-sync.md`) into `MessageBody { plain, html }`:
@@ -28,11 +37,12 @@ store caches on demand — `store-and-sync.md`) into `MessageBody { plain, html 
   text version, so a plain-text reading view always has something to show. A body is a
   list of parts — an iPhone puts its text on both sides of a photo, a mailing list
   appends its footer as a part — so every text part is kept, a blank line between two;
-  a single part is kept exactly as written. The rendering leaves out what `<head>`, `<style>`, `<script>` and
-  `<template>` hold, whatever attributes the tag carries. That is mail-parser's own
-  converter since 1.0; 0.11 recognised only the bare tag and an `html_text` module here
-  stripped the attributes first. A test through `extract_body` pins it, so a release that
-  loses it fails rather than putting stylesheets into the snippet and the search index.
+  a single part is kept exactly as written. An HTML part is converted with `html_to_text`,
+  which leaves out what `<head>`, `<style>`, `<script>` and `<template>` hold, whatever
+  attributes the tag carries; a test through `extract_body` pins it, so a change that loses it
+  fails rather than putting stylesheets into the snippet and the search index. The list
+  snippet (`preview_from_body`) is this text, whitespace folded and capped at 200 characters,
+  so the engine has one HTML-to-text rendering.
 - `html` — the decoded **unsanitized** `text/html`, captured **only** when the
   message carries a real `text/html` part (the parser maps a text-only message's
   text part into its HTML body list too, so the list being non-empty does not prove
@@ -47,9 +57,11 @@ store caches on demand — `store-and-sync.md`) into `MessageBody { plain, html 
   RFC 8621, which mail-parser 1.0 follows exactly, makes such a part an attachment and
   copies the `text/plain` in as the HTML stand-in, but an alternative's children are
   versions of one body by definition (RFC 2046 §5.1.4), and IMAP's list-time
-  `has_attachment` already never counts a `text/html` on a bare name. A host **must sanitize** before rendering
-  (`north-star.md` security: HTML mail is sanitized, remote images blocked by
-  default). Rendering HTML is a later slice.
+  `has_attachment` already never counts a `text/html` on a bare name. It stays unsanitized
+  here on purpose: this crate interprets bytes and decides no rendering policy. A host
+  **must sanitize** before rendering (`north-star.md` security: HTML mail is sanitized, remote
+  images blocked by default), and does it with **`engine-html`** (`html.md`): its `sanitize`,
+  then `render_document` for the strict-CSP document the host's renderer loads.
 
 `extract_inline_parts` decodes a message's inline (`cid:`-referenced) parts into
 `Vec<InlinePart>` — one per **binary** leaf part of the message itself (not of a message it
@@ -57,9 +69,10 @@ forwards) that declares a `Content-ID`, the only
 parts a `cid:` URL can address (RFC 2392). Each `InlinePart` carries the id with angle
 brackets stripped, the `Content-Type` media type (parameters stripped), and the
 content-transfer-decoded bytes. A host inlines these for `<img src="cid:…">` references
-in the (sanitized) HTML body. **Policy stays with the host**: which media types are safe
-to inline, and the inert form they are inlined as (e.g. an `image/*`-only `data:` URI),
-are decided by the renderer, not here — the bytes are hostile input. Text and
+in the (sanitized) HTML body. **Policy stays out of this crate**: which media types are safe
+to inline, and the inert form they are inlined as (an `image/*`-only `data:` URI), are
+decided by the renderer, `engine-html`'s `inline_cid_images` (`html.md`), not here — the
+bytes are hostile input. Text and
 `multipart/*` parts, and parts without a `Content-ID`, are skipped.
 
 `encoded_word::decode` is the same decoding one level up, on **header** text: it resolves
@@ -83,6 +96,17 @@ table is `mail-parser`'s, shared with body decoding. One label is overridden:
 what real mail means (without it an Outlook en-dash, `0x96`, is an unrenderable C1
 control). That override is stated in code rather than left to the table, which has already
 changed its answer once across a `mail-parser` release.
+
+`date::parse` reads a `Date` header value (RFC 5322 §3.3) as a UTC instant, for the same two
+adapters and the same reason: IMAP's `ENVELOPE` carries the header verbatim as its first field,
+Gmail's `payload.headers` returns it raw, and JMAP and Graph hand over `sentAt` and
+`sentDateTime` already parsed. The grammar is `time`'s RFC 2822 parser, which takes the obsolete
+forms RFC 5322 §4.3 tells a reader to accept: no day of the week, a two-digit year, the named
+zones and comments. A value it rejects is `None`, never an error, so one unreadable date cannot
+fail the message it is on. Stalwart re-renders a `Date` it could parse in the canonical form
+(`EST` comes back as `-0500`, a two-digit year as four) and passes one it could not through
+verbatim (`provider-imap/tests/fixtures/sent_at_fetch.txt`); another server may pass every form
+through, which is why the module's own tests cover the obsolete ones.
 
 The fetching and caching of the raw bytes are **not** this crate's job — the
 provider layer fetches (`Provider::fetch_message_source`) and the store caches

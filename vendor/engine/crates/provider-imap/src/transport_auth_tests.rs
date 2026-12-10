@@ -57,7 +57,10 @@ async fn a_sasl_ir_server_gets_the_credential_inline_on_the_command() {
         )
         .expect("clean credential");
     assert!(
-        sent.contains(&format!("a2 AUTHENTICATE OAUTHBEARER {expected}\r\n")),
+        sent.contains(&format!(
+            "a2 AUTHENTICATE OAUTHBEARER {}\r\n",
+            expected.as_str()
+        )),
         "{sent}"
     );
     // The password path is never taken: no credential is ever sent as a `LOGIN`.
@@ -86,7 +89,10 @@ async fn a_server_without_sasl_ir_is_prompted_for_the_credential() {
             Some(993),
         )
         .expect("clean credential");
-    assert!(sent.contains(&format!("\r\n{expected}\r\n")), "{sent}");
+    assert!(
+        sent.contains(&format!("\r\n{}\r\n", expected.as_str())),
+        "{sent}"
+    );
 }
 
 #[tokio::test]
@@ -117,11 +123,15 @@ async fn a_rejected_token_is_acknowledged_so_the_server_can_report_it() {
 
     let err = outcome.expect_err("a rejected token must fail");
     assert!(matches!(err, ImapError::Auth(_)), "{err:?}");
-    // The reason the server gave travels with the error — the only place it says
-    // whether the token was expired, wrongly scoped, or for another account.
+    // The reason the server gave travels with the error as its status, the only place it says
+    // whether the token was expired or refused; its scope and URL are its own text and do not.
     let detail = err.to_string();
     assert!(detail.contains("invalid_token"), "{detail}");
-    assert!(detail.contains("example_scope"), "{detail}");
+    assert!(!detail.contains("example_scope"), "{detail}");
+    assert_eq!(
+        err.cause().map(|cause| cause.to_string()).as_deref(),
+        Some("NO invalid_token")
+    );
 
     // RFC 7628 §3.2.3's acknowledgement: a single %x01, base64 `AQ==`.
     assert!(sent.ends_with("AQ==\r\n"), "{sent}");
@@ -153,7 +163,12 @@ async fn a_server_offering_no_oauth_mechanism_says_what_it_does_offer() {
     .await;
 
     let err = outcome.expect_err("no mechanism to present");
-    assert!(matches!(err, ImapError::Auth(_)), "{err:?}");
+    // An authentication failure, but not a refusal: no other token would be taken either.
+    assert!(matches!(err, ImapError::AuthUnsupported(_)), "{err:?}");
+    assert_eq!(
+        err.failure_class(),
+        engine_core::error::FailureClass::Authentication
+    );
     let detail = err.to_string();
     assert!(
         detail.contains("PLAIN") && detail.contains("LOGIN"),

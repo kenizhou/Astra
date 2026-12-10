@@ -26,8 +26,9 @@ use crate::{
     carddav_tests::{BOOKS, PRINCIPAL, account},
     error::CalDavError,
     response::HttpResponse,
+    target::Target,
     test_support::{Replay, ok, options},
-    transport::{DavClient, DavExecutor, DavMethod, WriteRequest},
+    transport::{DavClient, DavExecutor, DavMethod, Precondition, WriteRequest, WriteTarget},
     write,
 };
 
@@ -66,9 +67,15 @@ fn draft() -> EventDraft {
 }
 
 async fn create(base: &str) -> Result<engine_provider::EventWriteReceipt, ProviderError> {
-    write::create_event(&client(base), href(), &draft())
-        .await
-        .map_err(ProviderError::from)
+    write::create_event(
+        &client(base),
+        crate::dav_ids::DavEventId::from(crate::test_support::dav(
+            "/dav/cal/alice/default/evt-1.ics",
+        )),
+        &draft(),
+    )
+    .await
+    .map_err(ProviderError::from)
 }
 
 async fn delete(base: &str) -> Result<(), ProviderError> {
@@ -98,6 +105,27 @@ async fn a_create_or_delete_whose_reply_never_comes_may_have_been_applied() {
         assert!(!err.is_retryable(), "{verb}: {err}");
         assert_eq!(server.received(), 1, "{verb}: written once, never again");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_free_busy_question_whose_reply_never_comes_is_not_an_unconfirmed_write() {
+    // The `POST` to an outbox asks and applies nothing, so a lost answer is asked again.
+    let server = SilentServer::start(Vec::new()).await;
+    let sender = client(server.url());
+    let ask = sender.send_write(WriteRequest {
+        method: DavMethod::Post,
+        href: WriteTarget::Href(crate::test_support::dav("/dav/itip/alice/outbox/")),
+        content_type: Some("text/calendar; method=REQUEST"),
+        precondition: Precondition::None,
+        body: String::new(),
+    });
+    let outcome = held_until(server.has_received(1), tokio::time::timeout(GUARD, ask))
+        .await
+        .expect("bounded");
+
+    let err = ProviderError::from(outcome.expect_err("a silent server is a failure"));
+    assert!(!err.requires_confirmation(), "{err}");
+    assert!(err.is_retryable(), "{err}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -213,11 +241,11 @@ impl DavExecutor for WritesLive {
     async fn send(
         &self,
         method: DavMethod,
-        href: &str,
+        target: Target<'_>,
         depth: &str,
         body: String,
     ) -> Result<HttpResponse, CalDavError> {
-        self.reads.send(method, href, depth, body).await
+        self.reads.send(method, target, depth, body).await
     }
 
     async fn send_write(&self, request: WriteRequest) -> Result<HttpResponse, CalDavError> {
@@ -250,7 +278,7 @@ fn card_draft() -> ContactDraft {
         ContactId::try_from("card").unwrap(),
         Memberships::of_one(book.clone()),
     );
-    card.uid = Some("ada@test.local".to_owned());
+    card.uid = Some(engine_core::ids::Uid::new("ada@test.local").unwrap());
     ContactDraft {
         address_book: book,
         card,

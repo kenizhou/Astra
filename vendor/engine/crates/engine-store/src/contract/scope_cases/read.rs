@@ -38,6 +38,7 @@ fn structured_index_fixture() -> DerivedWrite {
         date_utc: Some("2026-01-01T00:00:00Z".parse().unwrap()),
         flags: MailFlags::default(),
         has_attachment: true,
+        importance: engine_core::mail::Importance::Normal,
         size_octets: None,
         from_name: Some("Alice".into()),
         from_addr: Some("alice@example.com".into()),
@@ -270,6 +271,23 @@ pub(in crate::contract) async fn scope_objects_batch_reads_live_objects<S: Store
             .unwrap()
             .as_ref()
     );
+    // The keyed batch read: live keys only, ascending, each once; a tombstoned, an unknown and an
+    // empty ask read back as nothing; it agrees with the per-key read.
+    let asked = [pk("c"), pk("b"), pk("zz"), pk("a"), pk("c")];
+    let batch = store.object_payloads(&scope, &asked).await.unwrap();
+    assert_eq!(
+        batch.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+        vec![pk("a"), pk("c")]
+    );
+    for (key, payload) in &batch {
+        assert_eq!(
+            Some(payload),
+            store.object_payload(&scope, key).await.unwrap().as_ref()
+        );
+    }
+    assert_eq!(store.object_payloads(&scope, &[]).await.unwrap(), []);
+    let unknown = email_scope(&acct("acct-objects-none"));
+    assert_eq!(store.object_payloads(&unknown, &asked).await.unwrap(), []);
     // A scope the store has never seen reads back empty.
     assert_eq!(
         store

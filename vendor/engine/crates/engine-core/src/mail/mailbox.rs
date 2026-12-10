@@ -46,6 +46,27 @@ pub struct Mailbox {
     /// conversation form (`unreadThreads`), so a portable field cannot mean that.
     #[serde(default)]
     pub unread_count: Option<u32>,
+    /// How many messages this collection holds, all time, as **the server counts
+    /// them** — read or not, inside the synced window or beyond it. `None` means the
+    /// provider did not report one, which a host must not read as zero.
+    ///
+    /// Server-side for the same reason as [`unread_count`](Mailbox::unread_count): beside
+    /// it, this is what lets a host tell that older mail remains on the server when every
+    /// unread message is already local. JMAP `totalEmails`, IMAP `STATUS (MESSAGES)`, Graph
+    /// `totalItemCount` and Gmail `messagesTotal` (a `labels.get` per label) report it; Gmail's
+    /// synthetic archive home, which is no label, carries `None`, as does a label whose `get`
+    /// failed. Counts **messages**, not conversations.
+    #[serde(default)]
+    pub total_count: Option<u32>,
+    /// How many octets the messages in this collection take, as **the server measures them**.
+    /// `None` means the provider did not report one, which a host must not read as zero.
+    ///
+    /// The server's own measure, not a sum of RFC 822 sizes: Graph's
+    /// `PR_MESSAGE_SIZE_EXTENDED` counts the MAPI store, so it is close to but not the MIME a
+    /// copy would hold. Only Graph reports it today; JMAP and Gmail have no such property,
+    /// and IMAP's `STATUS (SIZE)` (RFC 8438) is not asked for.
+    #[serde(default)]
+    pub size: Option<u64>,
     /// What the caller may do in this collection.
     ///
     /// `#[serde(default)]`, so a mailbox stored before rights existed still loads — as
@@ -88,6 +109,8 @@ impl Mailbox {
             sort_order: 0,
             subscribed: true,
             unread_count: None,
+            total_count: None,
+            size: None,
             access: MailboxAccess::owner(),
             accepts_children: true,
             selectable: true,
@@ -124,9 +147,37 @@ mod tests {
         assert!(mailbox.selectable);
         // Absent, not zero: a mailbox nobody has counted yet is not an empty one.
         assert!(mailbox.unread_count.is_none());
+        assert!(mailbox.total_count.is_none());
         // Owner rights: the constructor builds a credential's own folder, and an adapter
         // that learns narrower rights overwrites the field.
         assert_eq!(mailbox.access, MailboxAccess::owner());
+    }
+
+    #[test]
+    fn total_count_and_size_roundtrip_and_a_payload_without_them_still_loads() {
+        let mut counted = Mailbox::new(id("inbox"), "Inbox");
+        counted.total_count = Some(1200);
+        counted.size = Some(5_000_000_000);
+        let json = serde_json::to_string(&counted).unwrap();
+        assert_eq!(serde_json::from_str::<Mailbox>(&json).unwrap(), counted);
+
+        // A row stored before the field existed reads as "not reported", not zero.
+        let stored_earlier = serde_json::to_string(&serde_json::json!({
+            "id": "inbox",
+            "name": "Inbox",
+            "parent": null,
+            "role": null,
+            "sort_order": 0,
+            "subscribed": true,
+            "unread_count": 3,
+            "revisions": RevisionTokens::none(),
+            "extended": ExtendedProperties::new(),
+        }))
+        .unwrap();
+        let loaded: Mailbox = serde_json::from_str(&stored_earlier).unwrap();
+        assert_eq!(loaded.unread_count, Some(3));
+        assert!(loaded.total_count.is_none());
+        assert!(loaded.size.is_none());
     }
 
     #[test]
@@ -152,6 +203,7 @@ mod tests {
         .unwrap();
         let loaded: Mailbox = serde_json::from_str(&stored_earlier).unwrap();
         assert!(loaded.unread_count.is_none());
+        assert!(loaded.total_count.is_none());
         // The same row predates rights too, and reads as what callers assumed before there
         // was a field: the owner's.
         assert_eq!(loaded.access, MailboxAccess::owner());

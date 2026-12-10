@@ -7,10 +7,10 @@ use core::fmt;
 use std::sync::Arc;
 
 use engine_core::ids::SharedAccountId;
-use engine_provider::ConnectObserver;
+use engine_provider::{ConnectObserver, Credential, CredentialSource, FixedCredential};
 use engine_tls::TlsClientConfig;
 
-use crate::SessionUrlPolicy;
+use crate::{JmapEndpointConfig, SessionUrlPolicy};
 
 /// Credentials for authenticating to a JMAP server.
 ///
@@ -53,6 +53,17 @@ impl Credentials {
     }
 }
 
+impl From<Credentials> for Credential {
+    /// The engine's credential for the same secret: a password, or a token with no username,
+    /// which HTTP does not need.
+    fn from(credentials: Credentials) -> Self {
+        match credentials {
+            Credentials::Basic { username, password } => Self::password(username, password),
+            Credentials::Bearer(token) => Self::bearer(token),
+        }
+    }
+}
+
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Never render the secret.
@@ -64,17 +75,12 @@ impl fmt::Debug for Credentials {
     }
 }
 
-/// How to connect a [`JmapClient`](crate::JmapClient).
+/// How to connect a [`JmapClient`](crate::JmapClient): the server ([`JmapEndpointConfig`]) and
+/// the account that signs in to it.
 #[derive(Clone)]
 pub struct JmapConfig {
-    pub(crate) base_url: String,
-    pub(crate) credentials: Credentials,
-    pub(crate) session_path: String,
-    pub(crate) session_urls: SessionUrlPolicy,
-    pub(crate) tls: TlsClientConfig,
-    pub(crate) retry: engine_http::RetryConfig,
-    pub(crate) user_agent: engine_http::UserAgent,
-    pub(crate) connect_observer: Option<Arc<dyn ConnectObserver>>,
+    pub(crate) endpoint: JmapEndpointConfig,
+    pub(crate) source: Arc<dyn CredentialSource>,
     pub(crate) shared_account: Option<SharedAccountId>,
 }
 
@@ -82,21 +88,68 @@ impl JmapConfig {
     /// Configures a connection to `base_url` (e.g. `http://127.0.0.1:18080`) with
     /// `credentials`, naming `user_agent` in every request, defaulting to well-known session
     /// discovery and rebasing advertised URLs onto the connection.
+    ///
+    /// The credential never changes and is never replaced: it is a
+    /// [`FixedCredential`] under a subject of its own. It goes over plaintext HTTP only when
+    /// `base_url` and the request are both on loopback (`http://127.0.0.1:…`, `localhost`,
+    /// `::1`): a plaintext base anywhere else fails every request as `Permanent` before anything
+    /// is sent, and an `https` base never sends it over `http://`. Every request is checked as
+    /// [`from_credential_source`](Self::from_credential_source) describes. A host whose credential
+    /// changes (an OAuth token, a broker's grant) uses
+    /// [`from_credential_source`](Self::from_credential_source) instead of rebuilding the client.
     #[must_use]
     pub fn new(
         base_url: impl Into<String>,
         credentials: Credentials,
         user_agent: engine_http::UserAgent,
     ) -> Self {
+        let source = FixedCredential::unique(credentials.into());
+        Self::from_credential_source(base_url, Arc::new(source), user_agent)
+    }
+
+    /// Configures a connection to `base_url` that asks `source` for the credential on every
+    /// request, naming `user_agent` in every request, defaulting to well-known session
+    /// discovery and rebasing advertised URLs onto the connection.
+    ///
+    /// Asked under the request's deadline, for every origin a request goes to: the configured
+    /// one, every well-known redirect target, and each URL the session advertises
+    /// (`apiUrl`, `downloadUrl`, `uploadUrl`, `eventSourceUrl`). Each must be one the source
+    /// [permits](CredentialSource::permits) and, over plaintext HTTP, a loopback origin from
+    /// a `base_url` on plaintext loopback too, or the request fails before anything is sent.
+    /// A plaintext loopback base also gets a client that ignores the environment's proxies
+    /// (`engine_http::AuthenticatedClient`). When the server refuses the credential
+    /// with a `401`, the source is asked once for a
+    /// [replacement](CredentialSource::replace), and the request sent once more with it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use engine_provider::{Credential, CredentialSubject, FixedCredential};
+    /// use provider_jmap::JmapConfig;
+    ///
+    /// # fn example(user_agent: engine_http::UserAgent) {
+    /// let source = FixedCredential::new(
+    ///     CredentialSubject::new("account-1"),
+    ///     Credential::bearer("token"),
+    /// );
+    /// let config = JmapConfig::from_credential_source(
+    ///     "https://jmap.example.com",
+    ///     Arc::new(source),
+    ///     user_agent,
+    /// );
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn from_credential_source(
+        base_url: impl Into<String>,
+        source: Arc<dyn CredentialSource>,
+        user_agent: engine_http::UserAgent,
+    ) -> Self {
         Self {
-            base_url: base_url.into(),
-            credentials,
-            session_path: "/.well-known/jmap".to_owned(),
-            session_urls: SessionUrlPolicy::RebaseToConnection,
-            tls: TlsClientConfig::default(),
-            retry: engine_http::RetryConfig::default(),
-            user_agent,
-            connect_observer: None,
+            endpoint: JmapEndpointConfig::new(base_url, user_agent),
+            source,
             shared_account: None,
         }
     }
@@ -124,14 +177,14 @@ impl JmapConfig {
     /// Overrides the session-discovery path (default `/.well-known/jmap`).
     #[must_use]
     pub fn with_session_path(mut self, path: impl Into<String>) -> Self {
-        self.session_path = path.into();
+        self.endpoint = self.endpoint.with_session_path(path);
         self
     }
 
     /// Overrides how advertised session URLs are resolved.
     #[must_use]
     pub fn with_session_urls(mut self, policy: SessionUrlPolicy) -> Self {
-        self.session_urls = policy;
+        self.endpoint = self.endpoint.with_session_urls(policy);
         self
     }
 
@@ -140,7 +193,7 @@ impl JmapConfig {
     /// (`docs/agent-guidance/tls.md`).
     #[must_use]
     pub fn with_tls(mut self, tls: TlsClientConfig) -> Self {
-        self.tls = tls;
+        self.endpoint = self.endpoint.with_tls(tls);
         self
     }
 
@@ -149,7 +202,7 @@ impl JmapConfig {
     /// (`docs/agent-guidance/http-throttling.md`).
     #[must_use]
     pub fn with_retry(mut self, retry: engine_http::RetryConfig) -> Self {
-        self.retry = retry;
+        self.endpoint = self.endpoint.with_retry(retry);
         self
     }
 
@@ -167,7 +220,7 @@ impl JmapConfig {
     /// shared across the account's providers.
     #[must_use]
     pub fn with_connect_observer(mut self, observer: Arc<dyn ConnectObserver>) -> Self {
-        self.connect_observer = Some(observer);
+        self.endpoint = self.endpoint.with_connect_observer(observer);
         self
     }
 }
@@ -175,10 +228,7 @@ impl JmapConfig {
 impl fmt::Debug for JmapConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JmapConfig")
-            .field("base_url", &self.base_url)
-            .field("session_path", &self.session_path)
-            .field("session_urls", &self.session_urls)
-            .field("user_agent", &self.user_agent)
+            .field("endpoint", &self.endpoint)
             .field("shared_account", &self.shared_account)
             .finish_non_exhaustive()
     }

@@ -17,14 +17,21 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use engine_core::ids::BlobId;
 use reqwest::Url;
 use serde_json::{Value, json};
 
 use super::*;
+// What the sibling test modules named through `provider`'s imports before the adapter handle
+// moved to `crate::adapter`; they reach them through this module's glob.
+pub(crate) use crate::{error::JmapError, executor::Executor, request::Request};
 use crate::{
-    request::Response,
+    response::Response,
     session::{Session, SessionUrlPolicy},
 };
+
+/// The `(method, arguments)` calls one expected request holds.
+type ExpectedCalls = Vec<(String, Value)>;
 
 /// An executor that replays canned response documents, FIFO — driving the
 /// orchestration with real captured Stalwart responses, offline. It also serves a
@@ -38,11 +45,17 @@ pub(crate) struct FakeExecutor {
     /// *shape*, since the canned response is served regardless.
     pub(crate) requests: Mutex<Vec<Value>>,
     download_body: Option<Vec<u8>>,
+    /// Bodies served for one blob each, before `download_body`: `(blob id, body)`.
+    blob_bodies: Vec<(String, Vec<u8>)>,
     pub(crate) download_urls: Mutex<Vec<String>>,
     /// Canned `blobId`s returned by successive `upload` calls (FIFO); records the
     /// (url, media_type, bytes) it was asked to upload for assertions.
     upload_blob_ids: Mutex<VecDeque<String>>,
     pub(crate) uploads: Mutex<Vec<(String, String, Vec<u8>)>>,
+    /// The requests a test says the adapter must send, FIFO, each as its `(method, arguments)`
+    /// calls. Unset, the test checks nothing in advance; set, a request that differs in any
+    /// method or argument fails the test where it is sent, and so does one beyond them.
+    expected: Mutex<Option<VecDeque<ExpectedCalls>>>,
 }
 
 impl FakeExecutor {
@@ -107,9 +120,65 @@ impl FakeExecutor {
             responses: Mutex::new(parsed),
             requests: Mutex::new(Vec::new()),
             download_body: None,
+            blob_bodies: Vec::new(),
             download_urls: Mutex::new(Vec::new()),
             upload_blob_ids: Mutex::new(VecDeque::new()),
             uploads: Mutex::new(Vec::new()),
+            expected: Mutex::new(None),
+        }
+    }
+
+    /// Requires the adapter to send exactly `requests`, in order, each as the `(method, arguments)`
+    /// calls it holds: the canned replies are served whatever is sent, so this is what makes a
+    /// wrong method name or argument fail.
+    pub(crate) fn expecting(self, requests: Vec<Vec<(&str, Value)>>) -> Self {
+        *self.expected.lock().unwrap() = Some(
+            requests
+                .into_iter()
+                .map(|calls| {
+                    calls
+                        .into_iter()
+                        .map(|(method, arguments)| (method.to_owned(), arguments))
+                        .collect()
+                })
+                .collect(),
+        );
+        self
+    }
+
+    /// Fails unless every request that was expected was sent.
+    pub(crate) fn all_expected_were_sent(&self) {
+        if let Some(left) = self.expected.lock().unwrap().as_ref() {
+            assert!(
+                left.is_empty(),
+                "{} expected request(s) never sent",
+                left.len()
+            );
+        }
+    }
+
+    /// Fails unless `request` declares the capability of every method it calls, as a server does
+    /// (`unknownMethod` otherwise): only the principals' methods are checked.
+    fn check_declared(request: &Value) {
+        let using: Vec<&str> = request["using"]
+            .as_array()
+            .expect("using")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for call in request["methodCalls"].as_array().expect("methodCalls") {
+            let method = call[0].as_str().expect("method");
+            let needed = match method {
+                "Principal/getAvailability" => Some("urn:ietf:params:jmap:principals:availability"),
+                _ if method.starts_with("Principal/") => Some("urn:ietf:params:jmap:principals"),
+                _ => None,
+            };
+            if let Some(urn) = needed {
+                assert!(
+                    using.contains(&urn),
+                    "{method} sent without declaring {urn}"
+                );
+            }
         }
     }
 
@@ -149,6 +218,12 @@ impl FakeExecutor {
         self
     }
 
+    /// Serves `body` for the blob `blob` alone, every other blob getting `with_download_body`'s.
+    pub(crate) fn with_blob_body(mut self, blob: &str, body: &[u8]) -> Self {
+        self.blob_bodies.push((blob.to_owned(), body.to_vec()));
+        self
+    }
+
     /// Serves `blob_ids` (FIFO) as the results of successive `upload` calls.
     pub(crate) fn with_upload_blob_ids(
         self,
@@ -164,7 +239,26 @@ impl Executor for FakeExecutor {
     async fn execute(&self, request: &Request) -> Result<Response, JmapError> {
         // Record the exact envelope before serving the canned reply: the reply does not
         // depend on it, so this is the only offline evidence of what we actually sent.
-        self.requests.lock().unwrap().push(request.to_json());
+        let sent = request.to_json();
+        Self::check_declared(&sent);
+        if let Some(expected) = self.expected.lock().unwrap().as_mut() {
+            let want = expected
+                .pop_front()
+                .expect("a request beyond those expected");
+            let calls: Vec<(String, Value)> = sent["methodCalls"]
+                .as_array()
+                .expect("methodCalls")
+                .iter()
+                .map(|call| {
+                    (
+                        call[0].as_str().expect("method").to_owned(),
+                        call[1].clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(calls, want, "the request sent is not the one expected");
+        }
+        self.requests.lock().unwrap().push(sent);
         self.responses
             .lock()
             .unwrap()
@@ -174,12 +268,16 @@ impl Executor for FakeExecutor {
 
     async fn download(&self, url: &str) -> Result<Vec<u8>, JmapError> {
         self.download_urls.lock().unwrap().push(url.to_owned());
-        self.download_body
-            .clone()
+        let blob = |id: &str| url.contains(&format!("/{id}/"));
+        self.blob_bodies
+            .iter()
+            .find(|(id, _)| blob(id))
+            .map(|(_, body)| body.clone())
+            .or_else(|| self.download_body.clone())
             .ok_or_else(|| JmapError::status(404, "no blob"))
     }
 
-    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<String, JmapError> {
+    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<BlobId, JmapError> {
         self.uploads
             .lock()
             .unwrap()
@@ -188,12 +286,19 @@ impl Executor for FakeExecutor {
             .lock()
             .unwrap()
             .pop_front()
+            .map(|id| BlobId::try_from(id.as_str()).expect("a canned blob id"))
             .ok_or_else(|| JmapError::status(413, "no upload slot"))
     }
 
     fn session(&self) -> &Session {
         &self.session
     }
+}
+
+/// A provider over `exec`, whose handle the caller keeps (see [`recording`]).
+pub(crate) fn over(exec: FakeExecutor) -> (JmapProvider, Arc<FakeExecutor>) {
+    let exec = Arc::new(exec);
+    (JmapProvider::with_executor(Box::new(exec.clone())), exec)
 }
 
 pub(crate) fn provider(responses: Vec<Value>) -> JmapProvider {
@@ -219,7 +324,7 @@ impl Executor for Arc<FakeExecutor> {
         (**self).download(url).await
     }
 
-    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<String, JmapError> {
+    async fn upload(&self, url: &str, media_type: &str, bytes: &[u8]) -> Result<BlobId, JmapError> {
         (**self).upload(url, media_type, bytes).await
     }
 
@@ -254,4 +359,19 @@ pub(crate) fn message_with_blob(id: &str, blob: &str) -> engine_core::mail::Mess
     );
     message.blob_id = Some(BlobId::try_from(blob).unwrap());
     message
+}
+
+/// Carol's scripts with the reply's state beside them, as the adapter lists them for the rules
+/// and the reply: the captured `SieveScript/get` (`sieve_get_rules_and_reply_response.json`, the
+/// rules running, the reply's script beside them) and the `VacationResponse/get` answer at the
+/// same state, as Stalwart answers both in one request
+/// (`sieve_listing_with_reply_state_response.json`).
+pub(crate) fn sieve_listing() -> Value {
+    let mut doc = fixture("sieve_get_rules_and_reply_response.json");
+    let state = doc["methodResponses"][0][1]["state"].clone();
+    let mut reply =
+        fixture("sieve_listing_with_reply_state_response.json")["methodResponses"][1].clone();
+    reply[1]["state"] = state;
+    doc["methodResponses"].as_array_mut().unwrap().push(reply);
+    doc
 }

@@ -7,8 +7,10 @@
 //! Exchange is known to use for a duplicate name, not one captured here. The gated
 //! `tests/live_mailbox_writes.rs` is what replaces them with the real bytes.
 
-use engine_core::{error::FailureClass, ids::MailboxId};
-use engine_provider::{MailboxEdit, MailboxEditReceipt, Provider};
+use engine_core::{error::FailureClass, ids::MailboxId, mail::MailboxRole};
+use engine_provider::{
+    CreateRoleError, MailboxEdit, MailboxEditReceipt, MailboxWrites, Provider, TargetRefusal,
+};
 use serde_json::{Value, json};
 
 use super::edit_mailbox;
@@ -69,10 +71,7 @@ async fn a_top_level_folder_is_made_under_the_mailbox_root() {
         "/childFolders",
         Ok(folder("folder-new", "Receipts", "folder-root")),
     )]);
-    let edit = MailboxEdit::Create {
-        name: "Receipts".into(),
-        parent: None,
-    };
+    let edit = MailboxEdit::create("Receipts", None);
 
     let receipt = edit_mailbox(&client, &edit).await.unwrap();
 
@@ -93,10 +92,7 @@ async fn a_nested_folder_is_made_under_its_parent() {
         "/childFolders",
         Ok(folder("folder-new", "2025", "folder-work")),
     )]);
-    let edit = MailboxEdit::Create {
-        name: "2025".into(),
-        parent: Some(id("folder-work")),
-    };
+    let edit = MailboxEdit::create("2025", Some(id("folder-work")));
 
     edit_mailbox(&client, &edit).await.unwrap();
 
@@ -115,10 +111,7 @@ async fn a_create_that_finds_its_folder_already_made_succeeds_with_it() {
         ),
         ("/childFolders", graph_error(409, "ErrorFolderExists")),
     ]);
-    let edit = MailboxEdit::Create {
-        name: "Receipts".into(),
-        parent: None,
-    };
+    let edit = MailboxEdit::create("Receipts", None);
 
     let receipt = edit_mailbox(&client, &edit).await.unwrap();
 
@@ -142,10 +135,7 @@ async fn a_name_taken_only_by_a_differently_cased_folder_is_a_conflict() {
         ),
         ("/childFolders", graph_error(409, "ErrorFolderExists")),
     ]);
-    let edit = MailboxEdit::Create {
-        name: "Receipts".into(),
-        parent: None,
-    };
+    let edit = MailboxEdit::create("Receipts", None);
 
     let err = edit_mailbox(&client, &edit).await.unwrap_err();
 
@@ -342,7 +332,103 @@ async fn a_server_failure_on_delete_stays_retryable() {
 }
 
 #[test]
-fn the_mail_provider_advertises_folder_writes() {
+fn the_mail_provider_advertises_folder_writes_and_no_role_on_create() {
     let provider = GraphProvider::new(fake_client(vec![]), id("inbox"));
     assert!(provider.connection_info().capabilities.mailbox_writes());
+    // Graph's well-known folders exist already, and no request makes another.
+    assert!(
+        !provider
+            .connection_info()
+            .capabilities
+            .mailbox_create_role()
+    );
+}
+
+#[tokio::test]
+async fn a_create_that_asks_for_a_role_is_refused_before_any_request() {
+    for role in [
+        MailboxRole::Archive,
+        MailboxRole::ServerRecords,
+        MailboxRole::Other("snoozed".into()),
+    ] {
+        let (client, log) = logged(vec![]);
+        let provider = GraphProvider::new(client, id("inbox"));
+        let edit = MailboxEdit::create_with_role("Archive", None, role);
+
+        let account = engine_core::ids::AccountId::try_from("acct").unwrap();
+        let error = provider.edit_mailbox(&account, &edit).await.unwrap_err();
+
+        assert_eq!(error.class(), FailureClass::InvalidState);
+        assert_eq!(
+            std::error::Error::source(&error)
+                .and_then(|s| s.downcast_ref::<CreateRoleError>())
+                .cloned(),
+            Some(CreateRoleError::NotSupported)
+        );
+        assert_eq!(sent(&log), Vec::new());
+    }
+}
+
+/// The answer Graph gave a create or rename of a folder whose name it refused (a name of 262 and
+/// of 1,006 characters, work account, 2026-12-03): `400`, this code. Only the code was captured.
+const NAME_REFUSED: &str = include_str!("../tests/fixtures/error/folder_save_property_error.json");
+
+fn name_refused() -> FakeRoute {
+    Err((400, serde_json::from_str(NAME_REFUSED).unwrap()))
+}
+
+#[tokio::test]
+async fn a_create_graph_refuses_for_its_name_is_a_refusal_of_the_name() {
+    let (client, _) = logged(vec![(
+        "/mailFolders/msgfolderroot/childFolders",
+        name_refused(),
+    )]);
+    let err = edit_mailbox(&client, &MailboxEdit::create("L".repeat(300), None))
+        .await
+        .unwrap_err();
+    assert_eq!(err.target_refusal(), Some(TargetRefusal::NameRefused));
+}
+
+#[tokio::test]
+async fn a_rename_graph_refuses_for_its_name_is_a_refusal_of_the_name() {
+    let (client, _) = logged(update_routes(("/mailFolders/folder-a", name_refused())));
+    let edit = MailboxEdit::Update {
+        target: id("folder-a"),
+        name: "L".repeat(300),
+        parent: None,
+    };
+    let err = edit_mailbox(&client, &edit).await.unwrap_err();
+    assert_eq!(err.target_refusal(), Some(TargetRefusal::NameRefused));
+}
+
+#[tokio::test]
+async fn the_same_code_on_a_request_that_carries_more_than_a_name_is_not_about_the_name() {
+    // The move sends a destination, not a name: the same code there says nothing of one.
+    let (client, _) = logged(update_routes((
+        "/mailFolders/folder-a/move",
+        name_refused(),
+    )));
+    let edit = MailboxEdit::Update {
+        target: id("folder-a"),
+        name: "Old".into(),
+        parent: Some(id("folder-elsewhere")),
+    };
+    let err = edit_mailbox(&client, &edit).await.unwrap_err();
+    assert_eq!(err.target_refusal(), None);
+    assert_eq!(err.class(), FailureClass::Permanent);
+
+    // And a name refused with another status or code keeps its class.
+    for (status, code) in [
+        (400, "ErrorInvalidRequest"),
+        (403, "ErrorFolderSavePropertyError"),
+    ] {
+        let (client, _) = logged(vec![(
+            "/mailFolders/msgfolderroot/childFolders",
+            graph_error(status, code),
+        )]);
+        let err = edit_mailbox(&client, &MailboxEdit::create("x", None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.target_refusal(), None, "{status} {code}");
+    }
 }

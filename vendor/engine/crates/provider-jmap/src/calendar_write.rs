@@ -34,7 +34,7 @@
 //! Stalwart's own handling of it changed under us, and neither state changes the above.
 //! v0.16.11 through v0.16.13 parsed `ifInState` and never compared it (a stale-state `/set`
 //! was applied and returned a fresh `newState`, where RFC 8620 §5.3 requires a
-//! `stateMismatch`); v0.16.14 fixed that, and the harness pins v1.0.2 — so a
+//! `stateMismatch`); v0.16.14 fixed that, and the harness pins v1.2.1 — so a
 //! stale-but-well-formed token is refused with `stateMismatch` and the write does not land on
 //! the server our live tests meet. Which only sharpens reason 2: the probe's state had moved
 //! because of an edit to a *different* property of a *different* event, exactly the spurious
@@ -56,6 +56,7 @@ use crate::{
     executor::{Executor, write},
     participant_identity::organiser_participant_id,
     request::{Request, capability},
+    uid_lookup,
 };
 
 /// The creation id for the single object a create posts. RFC 8620 §5.3 scopes it to the
@@ -133,7 +134,21 @@ pub(crate) async fn create_event(
     let result = write(executor, &req, &call).await?;
 
     if let Some(refusal) = set_refusal(&result, "notCreated", CREATION_ID) {
-        return Err(JmapError::refused(CREATION_ID, refusal).after_write());
+        let filter = json!({
+            "uid": draft.uid.as_str(),
+            "inCalendar": draft.calendar.as_str(),
+        });
+        let refusal = uid_lookup::create_refusal(
+            executor,
+            &[capability::CORE, capability::CALENDARS],
+            "CalendarEvent",
+            calendar_account,
+            filter,
+            CREATION_ID,
+            refusal,
+        )
+        .await;
+        return Err(refusal.after_write());
     }
     // The server-assigned id is the whole point of the `created` map; a create the server
     // neither confirmed nor rejected may or may not exist, never a silent success.
@@ -358,6 +373,7 @@ fn draft_to_json(draft: &EventDraft, organiser_id: Option<&str>) -> Result<Value
                 json!({ "owner": true, "chair": true }),
                 "accepted",
                 false,
+                None,
             ),
         );
         for (index, invitee) in meeting.invitees().iter().enumerate() {
@@ -367,7 +383,13 @@ fn draft_to_json(draft: &EventDraft, organiser_id: Option<&str>) -> Result<Value
             };
             participants.insert(
                 format!("invitee-{}", index + 1),
-                participant_json(invitee.identity(), roles, "needs-action", true),
+                participant_json(
+                    invitee.identity(),
+                    roles,
+                    "needs-action",
+                    true,
+                    invitee.kind(),
+                ),
             );
         }
         object.insert("participants".to_owned(), Value::Object(participants));
@@ -380,6 +402,7 @@ fn participant_json(
     roles: Value,
     status: &str,
     expect_reply: bool,
+    kind: Option<&engine_core::calendar::ParticipantKind>,
 ) -> Value {
     let mut participant = Map::new();
     participant.insert("@type".to_owned(), json!("Participant"));
@@ -389,6 +412,10 @@ fn participant_json(
     );
     if let Some(name) = identity.name() {
         participant.insert("name".to_owned(), json!(name));
+    }
+    // Absent means an individual (RFC 8984 §4.4.6); a room is `location`.
+    if let Some(kind) = kind {
+        participant.insert("kind".to_owned(), json!(kind.as_str()));
     }
     participant.insert("roles".to_owned(), roles);
     participant.insert("participationStatus".to_owned(), json!(status));
