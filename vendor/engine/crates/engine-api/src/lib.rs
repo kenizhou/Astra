@@ -208,12 +208,14 @@ pub use engine_recurrence::{
     ExpandError, Horizon, available_zones, day_bounds_utc, is_supported_zone, primary_zone,
     resolve_instant, resolve_instant_in, to_local,
 };
-pub use engine_search::{ParseError, SearchHit, SearchResults};
+pub use engine_search::{
+    MailQuery, ParseError, ScopedTerm, SearchHit, SearchResults, TextField, TextQuery,
+};
 use engine_store::StoreError;
 pub use engine_store::{
-    Confirmation, ContactPhotoFile, MailListRow, MailboxCounts, OccurrenceRow, OpRejection,
-    PendingOpRow, PendingOpState, PruneReport, SchemaStatus, SourcesDropped, SweepReport,
-    SyncApplied, TzdataVersion,
+    Confirmation, ContactPhotoFile, MailFilter, MailListRow, MailListScope, MailOrder, MailSortKey,
+    MailboxCounts, OccurrenceRow, OpRejection, PendingOpRow, PendingOpState, PruneReport, Ranked,
+    SchemaStatus, SortDirection, SourcesDropped, SweepReport, SyncApplied, TzdataVersion,
 };
 pub use engine_sync::{
     AccountProgress, CalendarReach, CalendarSyncReport, CalendarWriteOutcome,
