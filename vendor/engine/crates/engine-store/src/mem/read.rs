@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use engine_core::{
     ids::{AccountId, MailboxId, ProviderKey, ThreadId},
-    mail::Keyword,
+    mail::{Category, Keyword, Label, LabelId},
     search_index::{MailRow, MembershipKind},
     sync::SyncScope,
     time::{ExpansionWindow, Horizon, UtcDateTime},
@@ -25,7 +25,8 @@ use crate::{
     lease::Clock,
     list_order::{MailFilter, MailListScope, MailOrder},
     outbox::{PendingOpRow, PendingOpState},
-    read::{IndexRowCounts, MailListRow, MailSelector, MailboxCounts, SchemaStatus, StoreRead},
+    read::{IndexRowCounts, MailListRow, MailSelector, MailboxCounts, StoreRead},
+    schema_status::SchemaStatus,
     settle::stays_listed,
 };
 
@@ -164,6 +165,7 @@ impl<C: Clock> StoreRead for MemStore<C> {
                         account: scope.account().clone(),
                         mailboxes: mailboxes_of(cell, key),
                         keywords: keywords_of(cell, key),
+                        categories: categories_of(cell, key),
                         mail: mail.clone(),
                     },
                 ));
@@ -359,6 +361,31 @@ impl<C: Clock> StoreRead for MemStore<C> {
             participants: cell.participants.get(key).map_or(0, Vec::len),
         })
     }
+
+    async fn account_labels(&self, account: &AccountId) -> Result<Vec<Label>> {
+        Ok(self.lock().labels.get(account).cloned().unwrap_or_default())
+    }
+
+    async fn labels_in_use(&self, account: &AccountId) -> Result<BTreeSet<LabelId>> {
+        let inner = self.lock();
+        let mut in_use = BTreeSet::new();
+        for (_, cell) in inner
+            .scopes
+            .iter()
+            .filter(|(scope, _)| scope.account() == account)
+        {
+            for key in cell.messages.keys() {
+                in_use.extend(
+                    keywords_of(cell, key)
+                        .into_iter()
+                        .filter(LabelId::is_label_keyword)
+                        .map(LabelId::Keyword),
+                );
+                in_use.extend(categories_of(cell, key).into_iter().map(LabelId::Category));
+            }
+        }
+        Ok(in_use)
+    }
 }
 
 /// Whether one stored row is named by `select`. An empty `Threads`/`Keys` slice names nothing,
@@ -392,7 +419,7 @@ fn selects(
     }
 }
 
-/// One message's mailbox membership, out of the junction rows that hold every axis.
+/// One message's keywords, out of the junction rows that hold every axis.
 pub(super) fn keywords_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<Keyword> {
     cell.memberships
         .get(key)
@@ -400,6 +427,17 @@ pub(super) fn keywords_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<Keyword> {
         .flatten()
         .filter(|row| row.kind == MembershipKind::Keyword)
         .filter_map(|row| Keyword::new(row.value.as_str()).ok())
+        .collect()
+}
+
+/// One message's categories, out of the same junction rows.
+pub(super) fn categories_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<Category> {
+    cell.memberships
+        .get(key)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.kind == MembershipKind::Category)
+        .filter_map(|row| Category::new(row.value.as_str()).ok())
         .collect()
 }
 

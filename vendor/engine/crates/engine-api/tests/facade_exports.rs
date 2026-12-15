@@ -122,3 +122,51 @@ fn an_out_of_office_reply_s_html_can_be_made_inert_without_pictures_through_the_
         "<p style=\"color: red\">Away until Monday.</p>"
     );
 }
+
+#[test]
+fn a_label_change_can_be_built_and_read_through_the_facade() {
+    use engine_api::{Category, LabelId, LabelMailboxes, MailEdit, MailboxKind, ProviderKey};
+
+    let label: LabelId = "category:Blue".parse().unwrap();
+    assert_eq!(label, LabelId::Category(Category::new("Blue").unwrap()));
+    let edits = MailEdit::set_labels(
+        &ProviderKey::new("m1").unwrap(),
+        &[label].into_iter().collect(),
+        &std::collections::BTreeSet::new(),
+    );
+    assert_eq!(edits.len(), 1);
+    assert_eq!(MailboxKind::default(), MailboxKind::Folder);
+    assert_eq!(
+        LabelMailboxes::default().labels_of([], [], []),
+        Vec::<LabelId>::new()
+    );
+}
+
+#[test]
+fn an_accounts_labels_can_be_built_and_changed_through_the_facade() {
+    use engine_api::{
+        Label, LabelAxis, LabelChange, LabelColour, LabelColours, LabelId, LabelReceipt,
+        LabelRename, LabelSupport, MailLabels, Rgb, RgbError, keyword_for_label,
+    };
+
+    fn takes_a_capability(_: Option<&dyn MailLabels>) {}
+    takes_a_capability(None);
+
+    let background: Rgb = "#e74856".parse().unwrap();
+    assert!(
+        "e74856"
+            .parse::<Rgb>()
+            .is_err_and(|err: RgbError| err.to_string().contains("e74856"))
+    );
+    let colour = LabelColour::new(background);
+    let keyword = keyword_for_label("Klanten 2026").unwrap();
+    let id = LabelId::Keyword(keyword);
+    let label = Label::new(id.clone(), "Klanten 2026").with_colour(Some(colour));
+    assert_eq!(label.id, id);
+
+    let support = LabelSupport::listed(LabelAxis::Keyword, LabelRename::OnDevice, vec![colour]);
+    assert_eq!(support.colours, LabelColours::Palette(vec![colour]));
+    let change = LabelChange::Delete { target: id };
+    assert!(change.check(&support).is_ok());
+    assert_eq!(LabelReceipt::new(None).label, None);
+}

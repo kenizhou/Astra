@@ -53,6 +53,13 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   `MailboxChange` carrying where the user saw the folder, checked against the server's list
   before anything is sent), which re-reads the folder list afterwards; after a drain pass
   lands a queued one, `reconcile_folders` is that same re-read.
+  Labels: `labels(account)` reads the stored list (offline), then the labels the account's
+  messages carry that it does not list, as `Label::new(id, keyword or category name)` with no
+  colour (a category already listed under another capitalisation is not repeated);
+  `label_support(provider, account)` says what the account lets a host do (`None` where the
+  provider keeps no labels); `edit_label` changes the list through the outbox
+  (`LabelEditOutcome::label` is the new id after a rename on an account where a label is its
+  name) and the stored list and messages show the result when it returns (`LabelEditOutcome::labels_refreshed`).
   Contact hosts use `sync_address_books`, source-bound `sync_contact_cards`, or
   combined `sync_contacts`; browse via generation-bound `people_page` and
   `person`, or read every match at once with `people` (the same `PeopleFilter` and order, plus
@@ -246,7 +253,10 @@ Read it before touching `engine-api` or adding a binding/reference-host seam.
   mixed-kind agenda in a chosen display zone (`resolve_instant_in`), and validate a
   picked/device zone before adopting it (`is_supported_zone`, then `primary_zone` so it
   matches an `available_zones` entry) — without depending on
-  `engine-recurrence` or bundling tzdata itself (`calendar-semantics.md`).
+  `engine-recurrence` or bundling tzdata itself (`calendar-semantics.md`). `series_end` gives
+  when a series' last occurrence ends, or `None` when a rule recurs forever: the end of a
+  `MeetingRequest` for a series, worked out from a draft's or a stored event's start, duration
+  and recurrence without expanding it over a horizon of the host's own.
 
 ## Slice plan
 
@@ -275,13 +285,16 @@ Step 6 lands in small, tested slices. Order and status:
    outbox never blind-retries. `Engine::pending_op_state` exposes
    `StoreRead::pending_op_state` for polling an op's lifecycle (e.g. confirming an
    ambiguous send). `Engine::edit_mail` rides the same outbox for mail mutations —
-   it takes a caller-minted idempotency key and a `MailEdit` (mark-read/flag, move,
-   or permanent delete) and returns a `MailEditSent`: `Applied(MailEditOutcome)`
+   it takes a caller-minted idempotency key and a `MailEdit` (mark-read/flag, labels, move,
+   or permanent delete; `MailEdit::set_labels` gives the edits for a change of labels, one
+   per axis, each queued under its own key; `MailEdit::move_from` names the folder a message is
+   moved out of, so a Gmail move keeps its labels) and returns a `MailEditSent`: `Applied(MailEditOutcome)`
    (resolved key + op id), or `Queued` when the server refused for now and the outbox
    will retry. Only a refusal that settles the op (e.g. a stale-target `Conflict`, or the
    last attempt) surfaces as `ApiError::Sync`. It is `Engine::queue_mail_edit` then
    `Engine::send_mail_edit`, which a host calls separately to show the edit first: a
-   keyword change is in every read of the message from the moment it is queued, and is
+   change of keywords, label mailboxes or categories is in every read of the message from
+   the moment it is queued, and is
    taken back only when refused for good (`store-and-sync.md`). `Engine::create_calendar_event` / `patch_calendar_event` /
    `delete_calendar_event` ride the same outbox for calendar mutations — a caller-minted
    idempotency key plus an `EventDraft` (the event you want), or the event **as you read

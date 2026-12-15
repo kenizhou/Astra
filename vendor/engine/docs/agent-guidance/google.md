@@ -119,6 +119,8 @@ Four `SyncScope` variants (`engine-core/src/sync/scope.rs`) mirror the shape:
 Gmail labels drive all three of the message's independent axes (`modeling.md`):
 
 - **Membership** = a message's `labelIds`, minus the keyword-only and the unfiled labels.
+  A **user** label (`type: user`) is a `MailboxKind::Label`: it files the message like a folder
+  and is also what a person calls a label (`modeling.md`). System labels are `Folder`.
   Gmail is **multi-membership** (a message is in `INBOX` *and* `SENT` *and* a custom label at
   once), exactly the shape `engine-core` was built for. A message with no place label (an
   archived message) falls back to a **synthetic `ALL_MAIL` mailbox** so the non-empty
@@ -320,7 +322,12 @@ per user per minute, about 270 messages a minute, and IMAP bills nothing per mes
 
 - **`edit_mail`** → `messages.modify` (label deltas), `messages.trash`, `messages.delete`.
   `SetKeywords` translates the keyword axis to state labels (the `$seen`↔`UNREAD`
-  inversion; `$flagged`→`STARRED`); keywords Gmail has no label for are skipped. `MoveTo`
+  inversion; `$flagged`→`STARRED`); keywords Gmail has no label for are skipped. A `MoveTo`
+  that names its `source` (`MailEdit::move_from`) is Gmail's own move: one `modify` taking off
+  the source label (and `INBOX` when the destination is the archive), adding the destination,
+  and keeping every other label, a person's labels included; no read first. `SENT`/`DRAFT`/`CHAT`
+  and the archive are no label to take off. Live-verified (`tests/live_labels.rs`: archiving out
+  of the Inbox keeps the label). A `MoveTo` without a source
   honours the neutral "ends up in exactly the destination" contract (matching JMAP's
   `mailboxIds` replacement): because Gmail is multi-membership and `modify` takes deltas,
   the current place labels are fetched (`format=minimal`) and all bar the destination, the
@@ -335,6 +342,10 @@ per user per minute, about 270 messages a minute, and IMAP bills nothing per mes
   (`mutate_tests`) **and** a live round-trip (`live_archive_to_all_mail_…`).
   `Delete` is a **permanent** delete past Trash — enabled by the full `mail.google.com`
   scope. A `412` is a `Conflict` the outbox resolves by refetch-and-retry.
+  `SetMailboxes` is the label delta itself: `addLabelIds`/`removeLabelIds` naming exactly the
+  given labels, so the message keeps every other label and stays where it is filed. That is how
+  a label is applied and removed (live-verified, `tests/live_labels.rs`). `SetCategories` is
+  refused (`InvalidState`): Gmail has no categories.
 - **A `messages.send` that loses its answer needs confirming.** It goes through
   `GoogleClient::submit`, which waits the `submission` bound for the reply. Once the request
   may have reached Gmail, a failure (a timeout or a dropped connection) is
@@ -445,6 +456,40 @@ fake (`labels_write_tests`), from the documented API, not from captured replies.
 `tests/live_mailbox_writes.rs` drives create, rename, move, trash and delete on a throwaway label
 tree, but it cannot reach the trash branch that sends mail to Trash: the only message it can make
 is one sent to itself, and `SENT` is a placement.
+
+### Labels (`MailLabels`)
+
+`GmailProvider::mail_labels` (`labels_list`) answers for the user labels of `labels.list`, reusing
+`labels_write` for the changes. A label is a mailbox id (`LabelId::Mailbox`); its name is the whole
+`/`-joined path, so `LabelSupport` says nesting `'/'`, rename in place, names of at most 225
+characters (the limit above).
+
+| Change | Gmail |
+|---|---|
+| list | the `type: user` entries with `color.backgroundColor` and `color.textColor`; a label without a colour has none |
+| create | `labels.create` of the whole name with `color`; a user label of exactly that name in the colour asked for is the one created (a retry); a name another label has (a system label in any case, a user label differing in case or colour) is a `Conflict`, and so is Gmail's `409` |
+| rename | `labels.patch {name}` of the label and every label beneath it, as a folder rename |
+| recolour | `labels.patch {color}`; `None` sends `"color": null` |
+| delete | `labels.delete` of the label **alone**: its sublabels stay, with their names (the folder pane's `MailboxEdit::Delete` still deletes the subtree); the mail stays in All Mail; a label already gone is deleted |
+
+The palette is Gmail's fixed set of label colours (`labels_list::BACKGROUNDS`). A colour matches it
+by its **background** (`LabelColours::Palette`): Gmail takes a background and a text colour each
+from the allowed list, so the text colour given is sent when it is in the list, and otherwise black
+or white by luminance. A colour listed from Gmail's own UI is therefore always accepted back.
+Clearing a colour with `"color": null` is verified live. `tests/live_label_list.rs` (needs
+`GOOGLE_ACCESS_TOKEN` and `GOOGLE_TEST_ADDRESS`) creates, lists, renames, recolours, clears, labels
+a probe message and deletes the label, removing both whatever fails.
+
+A label under any name of a registered keyword (`with_keyword_names`) is the keyword's hidden
+label, not one of the account's labels: the list leaves it out, matching as `named_labels` does
+(ignoring case and surrounding whitespace). `keyword_guard` refuses with `InvalidState`: a create,
+or a rename or folder edit giving a label such a name; a recolour or delete of such a label (a
+`LabelChange::Delete` takes the label alone); and a rename, folder `Update`, `Trash` or `Delete`
+that reaches one beneath its target, or that would give a label beneath it such a name (a parent
+renamed so that `Parent/X` becomes a keyword's name). A label under the name is read back as the
+keyword, so it would vanish from the list, and changing the hidden label would lose the keyword.
+One `labels.list` read serves the refusal and the change. `tests/live_label_keyword.rs` (needs `GOOGLE_ACCESS_TOKEN`) lists a label
+with and without its name registered.
 
 ## Google Calendar
 
@@ -683,6 +728,12 @@ scope, known only by asking. The mapping is the Gmail column of
   other term or operator. A `negatedQuery` of terms joined by ` OR ` is the rule's exceptions; one
   whose terms must all hold stays native. A `query` of terms joined by ` OR ` beside no other
   criterion is an any-of rule.
+- **Labels.** A user label (`Label_n`) a filter adds, where it leaves `INBOX` alone, reads as
+  `Action::AddLabels` of `LabelId::Mailbox` (the vocabulary's label axis is Mailbox); with `INBOX`
+  removed it reads as a move (`FileInto`). A written `FileInto { Id, copy: true }` is held and
+  written as the same `addLabelIds`, and reads back as `AddLabels`. The writer refuses a label that is not a user's own, or that stands for a
+  keyword (`NamedLabels`). An archive beside a label would read back as a move, so the vocabulary
+  holds none (`NoArchiveWithLabel`): a host writes the pair as a move.
 - **Written back**: a subject that *contains* a value is approximated as a word search, which
   matches less, so it is held as a condition only, never as an exception (`ExactExceptions`); an
   address alone, the recipients, a subject that *is* a value, a body and a domain are not held,

@@ -151,6 +151,22 @@ are what this replaces.
 
 Kept internal: `Walk` and the sync passes, the normalizers, and the `Executor` test seam.
 
+## Labels (`MailLabels`)
+
+`JmapProvider::mail_labels` (`keyword_labels`) is the keyword account: `LabelSupport::keywords()`,
+no list (`list_labels` is empty), names and colours on the device. Create answers the keyword
+`keyword_for_label(name)` mints and sends nothing; rename and recolour send nothing and answer the
+same label. **Delete takes the keyword off every message carrying it**: `Email/query` under
+`filter: {hasKeyword}` sorted by `receivedAt`, pages of `maxObjectsInGet` asked for until a page
+comes back **empty** (a server may clamp `limit` without saying so), then `Email/set` with
+`keywords/<kw>: null`, `maxObjectsInSet` messages to a call, every batch run. A `notFound` is a
+message gone meanwhile and counts as done, `forbidden` (a read-only shared mailbox) is left as it
+is, and any other `SetError` fails the delete once every batch has run. A second delete finds
+nothing to change. A keyword the protocol uses itself (`$seen`, `$junk`, `junk`, ...) is no label:
+`LabelChange::check` refuses it. Live:
+`tests/live_keyword_labels.rs` (two probes in different mailboxes lose the keyword, a control keeps
+its own, all stay).
+
 ## Import (`Email/import`)
 
 `JmapProvider` implements `engine_provider::import::MailImporter` behind the `import` feature
@@ -861,10 +877,13 @@ Fixtures: `sieve_get_rules_and_reply_response.json`, `sieve_set_create_rules_res
   time.
   Proof: `tests/live_blob_batch.rs`, byte-equal with the download and with a `notFound`
   control arm.
-- **Mail writes (`edit_mail`).** The three provider-neutral edits (`modeling.md`)
+- **Mail writes (`edit_mail`).** The provider-neutral edits (`modeling.md`)
   fold onto **one** `Email/set`: `SetKeywords` → a `keywords/<kw>` PatchObject
   (`true` to set, `null` to clear; the `<kw>` is JSON-pointer-escaped, since a JMAP
-  keyword may legally contain `/` and `~`), `MoveTo` → a `mailboxIds` **replacement**
+  keyword may legally contain `/` and `~`), `SetMailboxes` → `mailboxIds/<id>` patches
+  (the message is filed in or taken out of those mailboxes and stays in the rest;
+  live-verified on Stalwart, `tests/live_mailbox_writes.rs`), `SetCategories` refused
+  before sending (JMAP has no categories: a label is a keyword), `MoveTo` → a `mailboxIds` **replacement**
   (the message ends up in exactly the destination — the neutral meaning of a move and
   the single-membership common case), `Delete` → a `destroy`. A JMAP id is
   account-global and **stable across a move**, so the receipt key is unchanged and the

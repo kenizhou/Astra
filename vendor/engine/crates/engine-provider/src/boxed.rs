@@ -150,6 +150,10 @@ impl<P: Provider + ?Sized> Provider for Box<P> {
         (**self).fetch_message_sources(account, messages)
     }
 
+    fn message_rebuilder(&self) -> Option<&dyn crate::MessageRebuilder> {
+        (**self).message_rebuilder()
+    }
+
     async fn report_message(
         &self,
         account: &AccountId,
@@ -198,6 +202,10 @@ impl<P: Provider + ?Sized> Provider for Box<P> {
 
     fn mail_rules(&self) -> Option<&dyn crate::MailRules> {
         (**self).mail_rules()
+    }
+
+    fn mail_labels(&self) -> Option<&dyn crate::MailLabels> {
+        (**self).mail_labels()
     }
 
     #[cfg(feature = "import")]

@@ -48,6 +48,7 @@ mod cal_write;
 mod cal_zone;
 mod calendar;
 mod categories;
+mod categories_set;
 mod contact;
 mod contact_details;
 mod contact_normalize;
@@ -65,6 +66,9 @@ mod free_busy_wire;
 mod http_transport;
 mod identity;
 mod json;
+mod labels;
+mod labels_items;
+mod labels_palette;
 mod mail_cursor;
 mod mailbox_write;
 mod mutate;
@@ -73,6 +77,7 @@ mod normalize_state;
 mod paging;
 mod principal;
 mod provider;
+mod rebuild;
 mod report;
 mod rooms;
 mod rules;
@@ -91,6 +96,8 @@ mod cal_export_tests;
 mod contact_fixture_tests;
 #[cfg(test)]
 mod contact_tests;
+#[cfg(test)]
+mod labels_fake;
 #[cfg(test)]
 mod rules_fake;
 #[cfg(test)]

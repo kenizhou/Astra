@@ -51,7 +51,7 @@ pub struct GraphProvider {
     /// per call instead.
     since: Option<CalendarDate>,
     /// The keywords kept as categories ([`GraphProvider::with_keyword_names`]).
-    categories: Categories,
+    pub(crate) categories: Categories,
     /// How much of each message a listing reads ([`GraphProvider::with_message_detail`]).
     detail: MessageDetail,
     /// Who the account belongs to, asked once and kept (`crate::free_busy`).
@@ -355,6 +355,10 @@ impl Provider for GraphProvider {
         })
     }
 
+    fn message_rebuilder(&self) -> Option<&dyn engine_provider::MessageRebuilder> {
+        Some(self)
+    }
+
     async fn fetch_message_source(
         &self,
         _account: &AccountId,
@@ -363,7 +367,13 @@ impl Provider for GraphProvider {
         // Graph streams a message's full RFC 822 MIME from `/messages/{id}/$value`;
         // the message's provider key is that immutable id. One credential (the bound
         // client's token) backs the fetch, like every other call on this provider.
-        Ok(fetch::message_source(&self.client, message.id.key()).await?)
+        let raw = fetch::message_source(&self.client, message.id.key()).await?;
+        if fetch::is_not_mail(raw.as_bytes()) {
+            return Err(engine_provider::ProviderError::not_a_message(
+                "the item's source is a vCard or iCalendar object, not a message",
+            ));
+        }
+        Ok(raw)
     }
 
     /// Sends `draft` via `POST /me/sendMail` in MIME format (`submit`), so the caller's
@@ -443,6 +453,12 @@ impl Provider for GraphProvider {
 
     /// The automatic replies (`crate::vacation`), as for the rules.
     fn vacation(&self) -> Option<&dyn engine_provider::Vacation> {
+        Some(self)
+    }
+
+    /// The master category list (`crate::labels`), on every Graph mailbox: whether the credential
+    /// may read it is known only by asking, and a `403` says it may not.
+    fn mail_labels(&self) -> Option<&dyn engine_provider::MailLabels> {
         Some(self)
     }
 

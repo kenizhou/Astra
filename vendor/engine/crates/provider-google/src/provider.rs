@@ -1,11 +1,10 @@
 //! The [`Provider`] implementation for Gmail: a Google client whose message sync is
 //! **account-global**, with the label list synced at the account level.
 //!
-//! Unlike Graph/IMAP (per-folder message sync), Gmail's `historyId` is one account-wide
-//! cursor (`jmap.md`-like), so a single [`GmailProvider`] syncs *all* of the account's
-//! messages under [`SyncScope::GmailMessages`] — no per-label fan-out — while the label
-//! list syncs under [`SyncScope::GmailLabelList`]. Labels are multi-membership on each
-//! message, not the scope it was fetched under.
+//! Gmail's `historyId` is one account-wide cursor, so a single [`GmailProvider`] syncs *all*
+//! of the account's messages under [`SyncScope::GmailMessages`] (no per-label fan-out) while
+//! the label list syncs under [`SyncScope::GmailLabelList`]. Labels are multi-membership on
+//! each message, not the scope it was fetched under.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -20,9 +19,8 @@ use engine_core::{
 use engine_provider::{
     CalendarSync, CalendarWrites, Capabilities, ConnectionInfo, CredentialSubject, Draft,
     DraftReceipt, EmailStream, IdentityControls, KeywordName, MailEdit, MailEditReceipt,
-    MailboxEdit, MailboxEditReceipt, MailboxWrites, MessageDetail, Provider, ProviderError,
-    ProviderResult, ReportControls, ReportEvidence, ReportVerdicts, ScopeSync, SenderIdentity,
-    SenderIdentityId, SourceStream, SubmissionReceipt,
+    MessageDetail, Provider, ProviderError, ProviderResult, ReportControls, ReportEvidence,
+    ReportVerdicts, ScopeSync, SenderIdentity, SenderIdentityId, SourceStream, SubmissionReceipt,
 };
 use futures_util::StreamExt;
 use provider_imap::GmailMail;
@@ -38,16 +36,12 @@ use crate::{
     transport::GoogleClient,
 };
 
-/// The label list is re-discovered as a snapshot each pass (`GET /users/me/labels`), so
-/// it carries no provider cursor of its own — like IMAP's folder list.
+/// The label list is re-discovered as a snapshot each pass, so it has no cursor of its own.
 const LABEL_LIST_CURSOR: &str = "gmail-labels";
 
-/// A Gmail read/sync provider. Its message scope is account-global; the label list syncs
-/// under the account-level [`SyncScope::GmailLabelList`].
-///
-/// Construct one with [`GmailProvider::new`] from a connected [`GoogleClient`]. It
-/// advertises mail read/sync and on-demand message-source fetch; submission and writes
-/// are later slices.
+/// A Gmail provider: message scope account-global, the label list under
+/// [`SyncScope::GmailLabelList`]. Construct one with [`GmailProvider::new`] from a connected
+/// [`GoogleClient`].
 pub struct GmailProvider {
     client: GoogleClient,
     capabilities: Capabilities,
@@ -460,6 +454,11 @@ impl Provider for GmailProvider {
         Some(self)
     }
 
+    /// The label list (`crate::labels_list`).
+    fn mail_labels(&self) -> Option<&dyn engine_provider::MailLabels> {
+        Some(self)
+    }
+
     /// The vacation reply (`crate::vacation`), as for the filters.
     fn vacation(&self) -> Option<&dyn engine_provider::Vacation> {
         Some(self)
@@ -477,17 +476,6 @@ impl GmailProvider {
 }
 
 impl CalendarSync for GmailProvider {}
-
-#[async_trait::async_trait]
-impl MailboxWrites for GmailProvider {
-    async fn edit_mailbox(
-        &self,
-        _account: &AccountId,
-        edit: &MailboxEdit,
-    ) -> ProviderResult<MailboxEditReceipt> {
-        crate::labels_write::edit(&self.client, edit, &self.connection_info().capabilities).await
-    }
-}
 
 impl CalendarWrites for GmailProvider {}
 

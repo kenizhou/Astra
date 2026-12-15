@@ -317,13 +317,60 @@ advertise `sent_copy_keywords` (`crate::categories`).
   is **not** added to the master list (live-verified), so Outlook shows it without a colour.
 - **Read back through sync.** `categories` is in both `$select`s (`MESSAGE_SELECT` and
   `MESSAGE_STATE_SELECT`), and a category matching a registered name, ignoring case, is reported
-  as the keyword. Any other category is the person's own and reports nothing. A category change
-  arrives in the folder's `messages/delta` (live-verified).
+  as the keyword. Any other category is the person's own and is reported as a category
+  (`Message::categories`, `MailState::categories`): a state read without the `categories`
+  property says nothing about them (`None`). A category change arrives in the folder's
+  `messages/delta` (live-verified).
 - **Live-verified** (`tests/live_sent_copy_categories.rs`): the receipt keeps nothing, the edit
   on the placeholder answers retryable until the copy is filed and then resolves to its id, the
   Sent copy syncs back carrying the keyword, and a second adapter registering the names the other way
   round tags its copy with the category the first created. The copy delivered to the Inbox
   carries none.
+
+### Labels (`MailLabels`)
+
+`GraphProvider::mail_labels` answers from the mailbox's master category list,
+`{root}/outlook/masterCategories`, `{root}` the client's principal: the signed-in user's own list,
+or a shared mailbox's own (live-verified: create, recolour and delete there change that list and no
+other). A label is a category **name**; the list gives it a colour (`color`: `preset0` to
+`preset24`, or `none`; `crate::labels_palette` maps each to the swatch Outlook draws, and the
+palette is those 25). Names match ignoring case. No name length is limited: Graph documents none.
+
+- **A name a registered keyword claims is not a label.** A master entry under any name of a
+  keyword given to `with_keyword_names` (matched ignoring case and surrounding
+  whitespace, as sync reads a message's categories) is left out of the list, since messages carrying it are read as the keyword. A
+  create or rename to such a name, and a rename, recolour or delete of such an entry, is
+  `InvalidState`. `tests/live_label_keyword.rs` lists an entry with and without its name
+  registered.
+- **Rename never sends `displayName`.** `PATCH` of it answers `200` and changes nothing
+  (`MICROSOFT-3` in `spec-deviations.md`). A rename creates the new name in the old colour,
+  re-tags every item carrying the old one, then deletes the old entry; a delete strips the name
+  from every item, then deletes the entry. A name still carried by an item but not in the list is
+  drawn uncoloured, which is why the items are stripped first.
+- **Items are messages (all folders), events (every calendar) and contacts (the default folder and
+  every contact folder, children included).** Each collection is asked
+  `$filter=categories/any(c:c eq '…')&$select=id,categories` (a quote in the name doubled), read to
+  its end, then each item is written back with only that name changed under its `@odata.etag`
+  (`412` reads the item again, three times at most; `404` is an item gone). The filter works on all
+  three kinds (live).
+- **Resumable.** Nothing is remembered: a retry re-queries and finds only the items still carrying
+  the old name, a create that meets the same name in the same colour is the label it made, and an
+  entry already gone is deleted. A rename onto a name another label has in another colour is
+  `Conflict`; in the **same** colour the adapter cannot tell it from its own half-made rename and
+  merges the items into that label, so a host refuses a rename onto an existing name before it
+  queues one. A change of case alone (`A` to `a`) is refused as `InvalidState`: Microsoft keeps
+  names ignoring case, so it is the same label.
+- **Where it stops.** The new entry exists before the sweep starts, so a rename that fails midway
+  leaves both names in the list until a retry; a delete strips first, so a failed delete leaves the
+  entry as it was. An item that keeps changing is `Retryable` after three reads. A listing of
+  calendars or contact folders answered `403` or `404` is skipped: the account cannot reach those
+  items, so it can change none. An item answered without an `@odata.etag` is read again, and never
+  written without one.
+- **Not swept:** a recurring event's exception tagged on its own (not queried
+  separately) and To Do tasks, which carry their own `categories`. Either keeps the
+  old name, drawn uncoloured.
+- **The shared mailbox's items need `Mail.ReadWrite.Shared` (and the calendar and contact
+  equivalents)**; a rename or delete there fails as the server answers if one is missing.
 
 ## Drafts
 
@@ -417,8 +464,8 @@ assumed (`tests/live_drafts.rs`). Graph advertises `mail_drafts`.
 `edit_mail` applies a neutral [`MailEdit`] to an already-synced message, keyed by its
 immutable id — so, like the IMAP adapter, one folder-bound provider can edit a message
 in **any** of the account's folders (the target's mailbox comes from its key, not the
-bound folder). Graph advertises `mail_writes`. The three neutral edits map onto three
-different Graph shapes (Graph models mail state as typed properties, not a keyword set):
+bound folder). Graph advertises `mail_writes`. The neutral edits map onto different Graph
+shapes (Graph models mail state as typed properties, not a keyword set):
 
 - **`SetKeywords` → `PATCH /messages/{id}` `{isRead, flag}`.** `$seen`→`isRead` (bool),
   `$flagged`→`flag.flagStatus` (`flagged`/`notFlagged`). These are the **only** two
@@ -428,6 +475,15 @@ different Graph shapes (Graph models mail state as typed properties, not a keywo
   filed copy, as categories"). Both sides empty is a no-op (no request). The edits are
   **unconditional** (no `If-Match`): the `MailEdit` shape carries no ETag guard, like
   IMAP `UID STORE` and JMAP `Email/set`.
+- **`SetCategories` → `GET ?$select=id,categories`, then `PATCH {categories}` under the read's
+  `If-Match` (`crate::categories_set`).** Graph writes the list whole, so the edit writes back what
+  the message carries with only the given names changed, matching ignoring case, keeping every
+  other category in place (a keyword's named category included) and sending nothing when nothing
+  changes. A `412` is retryable: the next attempt reads the list again rather than writing over
+  another client's change. A name set on a message is not added to the master list.
+  Live-verified (`tests/live_categories.rs`), `If-Match` with the message's `@odata.etag`
+  accepted.
+- **`SetMailboxes` is refused** (`InvalidState`): a Graph message is in one folder.
 - **`MoveTo` → `POST /messages/{id}/move` `{destinationId}`.** Immutable ids are stable
   across a move (live-verified: the `201` echo keeps the id, updates `parentFolderId`),
   so the receipt key is the **unchanged** target and the destination folder reconciles
@@ -764,11 +820,17 @@ column of `docs/design/filters-and-out-of-office.md` §5; what follows is what t
 - **Reading.** The listing is followed through `@odata.nextLink` and sorted by `sequence`, ties
   by id; `$top` is ignored on it (asked for two, got nine, no next link). Each predicate and
   action the model types is read typed; every other one (an Exchange message class,
-  `headerContains`, `bodyOrSubjectContains`, `withinSizeRange`, a category list that is not
-  lowercase keywords, `forwardAsAttachmentTo`) is one `Native` part holding that key alone, so it
+  `headerContains`, `bodyOrSubjectContains`, `withinSizeRange`, a category list with a blank or
+  padded name, `forwardAsAttachmentTo`) is one `Native` part holding that key alone, so it
   goes back as it came. `hasError` and `isReadOnly` are `MailRule::in_error` and `read_only`; the
   rule's id stays in the raw listing and its origin is `RuleOrigin::Listed`, its index there. No
   `fromAddresses` entry of the mailbox read was an X.500 address (checked, 0 of 4).
+- **Categories are labels.** `assignCategories` reads as `Action::AddLabels` of
+  `LabelId::Category`, every category by its name as written, and `AddLabels` of categories writes
+  `assignCategories` (the vocabulary's label axis is Category). A label of another axis is not
+  held. `AddKeywords` of a named keyword is still written as a category of its name and reads back
+  as `AddLabels`: hosts build `AddLabels` for labels, and `AddKeywords` is for the protocols' own
+  keywords. A category named twice in one rule (a keyword and a label, any case) is written once.
 - **What Graph holds** is a constant vocabulary with `RuleLimit`s, so `plan_rules` sees every
   limit before anything is written: one test per kind among the conditions (Graph's predicates are
   keys of one object, any-of within a key) and, among the exceptions, one only of a kind with a
@@ -875,10 +937,25 @@ proven too; sending it as a `PATCH` instead is a follow-up.
   read of the same message and its attachments works. Seen on two meeting cancellations whose
   MIME `method=` said `REQUEST` while the iCalendar said `CANCEL`, which RFC 6047 §2.4 forbids
   ("The value MUST be the same (ignoring case) as the value of the "METHOD" property"); Exchange's
-  attachment read "Inbound Mime method and ICAL method mismatch". The error is permanent for that
-  message, and the only Graph error that is an item the provider can never serve
-  (`ProviderError::item_unavailable`, `error.rs`), so a host stops asking for its body instead
-  of retrying it on every pass.
+  attachment read "Inbound Mime method and ICAL method mismatch". Other messages answered it
+  once during a run and fetched normally minutes later, so the engine classes it retryable (`ProviderError::unconvertible_source`, `error.rs`), never as an
+  item the provider can never serve. A host that has asked again and still gets it may ask for a
+  rebuild (`Provider::message_rebuilder`, `rebuild.rs`): the addressing, subject, `Message-ID`,
+  threading headers and date, the body (or `uniqueBody` where Graph answers an empty one), the file
+  attachments and the iCalendar object as the message's calendar part, with the `METHOD` the object
+  declares, assembled by `engine-rfc5322`. Transport headers are not rebuilt, and a message
+  attachment or a link attachment is left out; `RebuiltSource::left_out` says which. A `$select` on
+  `attachments` naming `contentId`, and an `$expand` with its own `$select`, answer `400`, so the
+  rebuild lists attachments by their base properties and reads an inline one's `contentId` from the
+  attachment itself.
+- **A contact or calendar item among a folder's messages.** A deleted contact or calendar item
+  stays in Deleted Items, listed among its messages, with no `internetMessageId`; `$value`
+  answers `200` with its vCard or iCalendar object. `fetch_message_source` answers
+  `ProviderError::not_a_message` for a source that starts with `BEGIN:VCARD` or
+  `BEGIN:VCALENDAR`, in any case and after an optional byte order mark: no mail starts so. Delta lists such an
+  item with `@odata.type` `#microsoft.graph.message` like any other, and a plain `/messages`
+  listing leaves it out, so the listing cannot tell it; the bytes do. Only Graph has this
+  failure; Gmail, IMAP and JMAP list mail only.
 - **Editing one occurrence: the same derived id, and Graph flips its `type` to `exception`.** `PATCH /me/events/OID.<seriesMasterId>.<date>` applies to that occurrence alone — measured: `200`, and the series keeps its own subject. The `ETag` the caller read is the *series'*, so it is not sent; the occurrence's own revision is not something a base of the series carries.
 
   ⚠️ **The patch makes `id` opaque, but `occurrenceId` keeps the derived form.** Once an

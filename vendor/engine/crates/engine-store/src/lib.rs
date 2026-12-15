@@ -16,11 +16,13 @@ mod apply;
 mod contact;
 pub mod contract;
 mod error;
+mod label_rewrite;
 mod lease;
 mod list_order;
 pub mod mem;
 mod outbox;
 mod read;
+mod schema_status;
 mod settle;
 mod source;
 mod store;
@@ -34,6 +36,7 @@ pub use contact::{
     ContactSourceSnapshot, ContactStore, PhotoCacheTtl,
 };
 pub use error::{Result, StoreError};
+pub use label_rewrite::LabelRewrite;
 pub use lease::{
     Clock, FenceToken, LeaseRequest, ManualClock, OpLease, SyncClaim, SyncLease, WorkerId,
 };
@@ -45,7 +48,8 @@ pub use outbox::{
     ClaimRejection, Confirmation, LeasedPendingOp, MAX_ATTEMPTS, OpRejection, PendingOpClaim,
     PendingOpRow, PendingOpState, retry_delay,
 };
-pub use read::{IndexRowCounts, MailListRow, MailSelector, MailboxCounts, SchemaStatus, StoreRead};
+pub use read::{IndexRowCounts, MailListRow, MailSelector, MailboxCounts, StoreRead};
+pub use schema_status::SchemaStatus;
 pub use settle::{
     Recorded, interrupted_outcome, record_outcome, settles_on_attempts, stays_listed,
 };
@@ -168,4 +172,10 @@ pub use store::Store;
 ///   as the same instants, when the bundled tzdb places that zone, rather than in the zone the sync
 ///   read it in. A stored non-recurring event keeps the display zone's name until the re-snapshot
 ///   re-reads it.
-pub const NORMALIZER_VERSION: u32 = 22;
+/// - `23`: a Graph message carries the person's own categories
+///   ([`Message::categories`](engine_core::mail::Message::categories)), where only a category a
+///   host registered a name for was read, as a keyword. A stored message has none until the
+///   re-snapshot re-reads it. A Gmail user label is a
+///   [`MailboxKind::Label`](engine_core::mail::MailboxKind::Label) mailbox; a stored mailbox is a
+///   folder until then.
+pub const NORMALIZER_VERSION: u32 = 23;

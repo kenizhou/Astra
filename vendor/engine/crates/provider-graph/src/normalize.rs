@@ -27,7 +27,7 @@ use serde_json::Value;
 use crate::{
     error::GraphError,
     json::{bool_field, datetime, opt_str, req_str, wrap_id},
-    normalize_state::{keywords_from_json, revisions},
+    normalize_state::{categories_from_json, keywords_from_json, revisions},
 };
 
 /// The `$expand` that carries attachment sizes alongside the metadata, so a size estimate costs
@@ -273,6 +273,7 @@ pub(crate) fn message_from_json(
         )?));
     }
     message.keywords = keywords_from_json(value, names);
+    message.categories = categories_from_json(value, names).unwrap_or_default();
     message.has_attachment = bool_field(value, "hasAttachments");
     message.size = estimated_size(value);
     message.received_at = datetime(value, "receivedDateTime")?;
@@ -304,12 +305,12 @@ fn snippet(text: &str) -> String {
 }
 
 /// One `{ emailAddress: { name, address } }` object as a 0-or-1 address list.
-fn single_address(value: &Value, key: &str) -> Vec<EmailAddress> {
+pub(crate) fn single_address(value: &Value, key: &str) -> Vec<EmailAddress> {
     value.get(key).and_then(email_address).into_iter().collect()
 }
 
 /// An array of `{ emailAddress: { name, address } }` recipients.
-fn recipients(value: &Value, key: &str) -> Vec<EmailAddress> {
+pub(crate) fn recipients(value: &Value, key: &str) -> Vec<EmailAddress> {
     value
         .get(key)
         .and_then(Value::as_array)
@@ -332,7 +333,7 @@ fn email_address(recipient: &Value) -> Option<EmailAddress> {
 }
 
 /// The bracket-stripped `internetMessageId`, or `None` when absent/empty.
-fn message_id_header(value: &Value) -> Result<Option<MessageIdHeader>, GraphError> {
+pub(crate) fn message_id_header(value: &Value) -> Result<Option<MessageIdHeader>, GraphError> {
     let Some(raw) = opt_str(value, "internetMessageId") else {
         return Ok(None);
     };

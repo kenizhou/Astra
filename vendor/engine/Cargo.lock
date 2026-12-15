@@ -1584,6 +1584,7 @@ dependencies = [
  "engine-core",
  "engine-http",
  "engine-ical",
+ "engine-mime",
  "engine-provider",
  "engine-recurrence",
  "engine-rfc5322",
@@ -1658,6 +1659,21 @@ dependencies = [
  "store-sqlite",
  "tempfile",
  "thiserror",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "provider-zoom"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "engine-core",
+ "engine-http",
+ "engine-provider",
+ "engine-tls",
+ "reqwest",
+ "serde_json",
  "time",
  "tokio",
 ]

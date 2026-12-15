@@ -123,7 +123,13 @@ fn seed_two_accounts() -> Connection {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO server_keywords (account, provider_key, keywords) VALUES (?1, ?2, '[]')",
+            "INSERT INTO account_label (account, position, label_id, name)
+             VALUES (?1, 0, 'category:Work', 'Work')",
+            [account],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO server_state (account, provider_key, kind, vals) VALUES (?1, ?2, 'keyword', '[]')",
             (account, key),
         )
         .unwrap();

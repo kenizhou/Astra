@@ -43,7 +43,8 @@ const ACCOUNT_TABLES: &[&str] = &[
     "recipient_observation",
     "recipient_coverage",
     "recipient_index_state",
-    "server_keywords",
+    "server_state",
+    "account_label",
     "source_attachment",
 ];
 

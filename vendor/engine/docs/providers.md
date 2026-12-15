@@ -75,6 +75,8 @@ the inputs — the `connect()` future, its result, the `FailureClass`, the
 | submission | yes | optional SMTP | — | yes | yes |
 | iMIP submission | — | with SMTP | — | yes | yes |
 | keywords on the Sent copy | yes | with SMTP, where the folder allows new keywords | — | named ones, as categories | named ones, as labels |
+| labels on a message (`LabelId`) | keywords | keywords, where the folder allows new keywords | — | categories | user labels (mailboxes) |
+| labels list (`MailLabels`) | none kept; delete strips the keyword from every message | none kept; delete strips the keyword in every folder | — | the master category list: create, recolour, rename by re-tagging, delete; 25 preset colours | user labels: create and recolour with Gmail's colour pairs, rename with sublabels, delete (sublabels stay) |
 | push | EventSource | IDLE | — | — | — |
 | calendar read/write | yes | — | yes | yes | yes |
 | calendar write guard | absent | — | enforced ETag or schedule tag | enforced ETag | enforced ETag |
@@ -450,6 +452,16 @@ Google meeting writes use attendee arrays and `sendUpdates=all` for create, rost
 and delete. Roster edits refuse an incomplete `attendeesOmitted` event. Google accepts more
 than 200 guests, but stops propagating response status to guests above that threshold.
 
+## Zoom
+
+`provider-zoom` is no provider: it makes video meetings, nothing else, for an event on any
+calendar. `ZoomMeetings::from_credential_source` asks the host's source for a user access token
+on every request, as Graph and Google do, and replaces one Zoom refuses once. Requests go to the
+global `api.zoom.us`, which Zoom says serves every account whatever region a token answer's
+`api_url` names. The host owns the
+OAuth sign-in and the token's renewal. The token needs `meeting:write:meeting`,
+`meeting:delete:meeting` and `user:read:user` (`calendar-semantics.md`, "Meeting services").
+
 ## TLS and trust policy
 
 Every provider derives trust from the same `engine_tls::TlsClientConfig`. The default is the bundled Mozilla root program (`TlsClientConfig::bundled()`). Native clients usually want `bundled_and_system()` (bundled roots ∪ OS store), which mirrors Firefox's model.
@@ -491,6 +503,8 @@ The `engine_provider::Capabilities` bitset tells the engine what a connected acc
 | `contact_photos` | Authenticated contact photos can be fetched on demand. |
 
 A read-only JMAP mail account, for example, advertises `mail` but not `mail_writes`. A no-SMTP IMAP account advertises `mail` but not `submission`. An IMAP server without `IDLE` is fully functional on poll.
+
+A capability a host reaches through a trait rather than a flag is an accessor on `Provider` that answers `Some` or `None` (`mail_importer`, `vacation`, `message_rebuilder`). `message_rebuilder` puts a message's source together from its fields where the server cannot give it back whole (Graph, for a message Exchange cannot convert); it is never reached through `fetch_message_source`, so a host that shows a source is not handed a reconstruction.
 
 ## Examples and live tests
 

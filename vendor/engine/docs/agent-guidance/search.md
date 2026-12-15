@@ -34,7 +34,7 @@ Per-domain operators (`north-star.md` Search Contract), parsed into the AST:
 
 Rules (`parse.rs`): only a **known keyword** before a colon is an operator —
 anything else (`http://x`, `3:1`, a typo) is free text, so there is no
-"unknown-operator" failure. Quoting binds spaces (`subject:"q report"`);
+"unknown-operator" failure. Quoting binds spaces (`subject:"q report"`) and takes `\"` and `\\` escapes;
 `before:`/`after:` take `YYYY-MM-DD`; `has_*:` take an explicit bool; `rsvp:` maps
 to `ParticipationStatus` (open enum, unknown values preserved). `subject:`/
 `location:` are full-text scopes, not structured filters — they execute through
@@ -42,9 +42,16 @@ FTS, matching the schema below.
 
 A host that builds a query from fields (a search form) writes it with
 `MailQuery`'s `Display`, so the person sees the syntax they could have typed and
-the engine stays the one owner of quoting. It reads back what it wrote: a double
-quote inside a value is dropped (the DSL has no escape), and an empty value is
-left out.
+the engine stays the one owner of quoting. It reads back what it wrote: a
+value of any content, `"`, `\`, spaces and non-ASCII included, round-trips
+(`MailQuery::parse(&q.to_string()) == q`); only an empty value is left out. Inside
+quotes `\"` is a quote and `\\` a backslash; a backslash anywhere else is itself, so
+a Windows path or `DOMAIN\user` typed unquoted reads as before. A host searching
+for a label by id (`label:<id>`) can therefore pass any category name. Text stored before
+escapes existed wrote `C:\dir\` as `"C:\dir\"`, which is unbalanced under the escape
+rules; an input that is `UnbalancedQuote` under them is read once more with a backslash
+never special, so such stored text still parses. FTS terms are quoted with `"` doubled
+(`quote_term`), so a quote in a value cannot reach the `MATCH` expression.
 
 ## Projection → schema mapping
 
@@ -54,7 +61,7 @@ into the V2 schema (`store-sqlite::schema::V2`). The mapping:
 | Filter | Table / column |
 |---|---|
 | `from: to: cc:` / `attendee: organizer:` | `mail_address(field, addr)` / `event_participant(role, addr)` junctions |
-| `mailbox: label: keyword:` / `calendar:` | `membership(kind, value)` junction |
+| `mailbox: label: keyword:` / `calendar:` | `membership(kind, value)` junction (`category` rows for a Graph category) |
 | `before: after:` (mail) | `message.date_utc` |
 | `before: after:` (calendar) | `event_occurrence` time range |
 | `subject:`/`location:` + free text | FTS5 external-content (`fts_doc` → `fts_index`) |
@@ -65,11 +72,13 @@ Projection decisions (settled with the user):
 
 - **`message.date_utc` = `received_at` ?? `sent_at`** (JMAP `Email/query`
   convention); `NULL` excludes a message from date filters.
-- **Mailbox and label are one membership kind.** The model unifies folders and
-  labels (`modeling.md`), so projection emits `kind = mailbox`, and the executor
-  treats `mailbox:` and `label:` as synonyms over it. `membership.value` is the
-  collection **id** (not a display name); name→id resolution is a host concern.
-  `keyword:` membership values are lowercased to match the canonical keyword form.
+- **`label:` takes a label's id** (`LabelId`, `modeling.md`): `label:keyword:x`,
+  `label:mailbox:x` or `label:category:x`, matching the `keyword`, `mailbox` or
+  `category` membership row of that value. Any other value is a mailbox id, so
+  `label:x` still means `mailbox:x`. A Graph category is matched by its name
+  ignoring ASCII case, as Graph matches it. `membership.value` for a mailbox is the collection **id**
+  (not a display name); name→id resolution is a host concern. `keyword:`
+  membership values are lowercased to match the canonical keyword form.
 - **`rsvp:` is "how *I* responded".** `project_event` takes the account's own
   addresses (`OwnerAddresses`) and records the matching participant's status as
   `event_index.my_partstat`. Identity is per account, so a single instance with

@@ -65,6 +65,7 @@ mod identity;
 pub mod import;
 mod keyword_name;
 mod mail_edit;
+mod mail_labels;
 mod mail_rules;
 mod mailbox_edit;
 mod mailbox_write;
@@ -72,6 +73,7 @@ mod meeting;
 mod message_detail;
 mod page;
 mod provider;
+mod rebuild;
 #[cfg(feature = "http")]
 mod redirect;
 mod refusal;
@@ -129,6 +131,7 @@ pub use hand_over::{HandOver, HandOverLog, HandedOver, Unrecorded};
 pub use identity::{IdentityControls, SenderIdentity, SenderIdentityId};
 pub use keyword_name::{KeywordName, keyword_named};
 pub use mail_edit::{MailEdit, MailEditReceipt};
+pub use mail_labels::{LabelChange, LabelReceipt, MailLabels};
 pub use mail_rules::{MailRules, guard_version};
 pub use mailbox_edit::{CreateRoleError, MailboxEdit, MailboxEditReceipt};
 pub use mailbox_write::MailboxWrites;
@@ -138,6 +141,7 @@ pub use meeting::{
 pub use message_detail::MessageDetail;
 pub use page::{PageToken, SyncKind, SyncPage};
 pub use provider::Provider;
+pub use rebuild::{LeftOut, MessageRebuilder, RebuiltSource};
 #[cfg(feature = "http")]
 pub use redirect::{redirect_off_tls, redirect_refused, redirect_target};
 pub use report::{

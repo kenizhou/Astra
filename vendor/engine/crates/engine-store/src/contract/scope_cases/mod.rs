@@ -2,9 +2,11 @@
 //! maintenance, and release.
 
 mod apply;
+mod categories;
 mod collection_tag;
 mod fetch_window;
 mod forget;
+mod labels;
 mod lease;
 mod list_ordered;
 mod mail;
@@ -22,10 +24,17 @@ pub(super) use self::{
         reconciliation_skips_regressed_op, replay_is_idempotent, snapshot_tombstones_only_absent,
         streaming_page_keeps_cursor,
     },
+    categories::categories_are_kept_until_a_change_carries_them,
     collection_tag::collection_tag_travels_with_the_cursor,
     fetch_window::fetch_window_travels_with_the_cursor,
     forget::{
         forget_scope_drops_objects_rows_and_cursor, forget_scope_under_a_stale_lease_is_rejected,
+    },
+    labels::{
+        a_stored_value_that_is_no_label_is_skipped,
+        labels_in_use_come_from_the_messages_memberships,
+        replacing_an_accounts_labels_replaces_the_whole_list,
+        rewriting_a_label_changes_every_message_of_the_account,
     },
     lease::{
         a_renewed_scope_lease_keeps_a_long_pass_its_own,
