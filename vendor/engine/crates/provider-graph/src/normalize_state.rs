@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use engine_core::{
-    mail::{Keyword, MailState, SystemKeyword},
+    mail::{Category, Keyword, MailState, SystemKeyword},
     version::{ChangeKey, ETag, RevisionTokens},
 };
 use engine_provider::{KeywordName, keyword_named};
@@ -42,10 +42,29 @@ pub(crate) const MESSAGE_STATE_SELECT: &[&str] = &[
     "changeKey",
 ];
 
+/// Whether an etag-less delta entry reports **state alone**: every property it names is one
+/// [`MESSAGE_STATE_SELECT`] reads, or its folder, beside its id and OData annotations.
+///
+/// Graph answers a *lightweight* change with only the properties that changed (observed for
+/// `isRead`, `tests/fixtures/mail/messages_delta_changed.json`). Exchange also lets a message's
+/// content change under its id: a draft's re-save rewrites its subject, body and importance, and
+/// Outlook lets a recipient change a received message's importance. Such an entry must be read
+/// whole, or the change never reaches the store. So any property this does not recognise sends the
+/// entry to a whole read: a property Graph adds later costs one request, never a lost change.
+pub(crate) fn names_only_state(entry: &Value) -> bool {
+    entry.as_object().is_some_and(|properties| {
+        properties.keys().all(|name| {
+            name.starts_with('@')
+                || name == "parentFolderId"
+                || MESSAGE_STATE_SELECT.contains(&name.as_str())
+        })
+    })
+}
+
 /// The keywords a message's state properties imply. Graph models read/draft/flag as its
 /// own booleans, not a keyword set, and keeps no free-form keyword at all: a category the
 /// host registered a name for (`names`) stands in for one ([`KeywordName`]). Any other
-/// category is the person's own and reports nothing.
+/// category is the person's own, and [`categories_from_json`] reports it.
 pub(crate) fn keywords_from_json(value: &Value, names: &[KeywordName]) -> BTreeSet<Keyword> {
     let mut keywords = BTreeSet::new();
     if bool_field(value, "isRead") {
@@ -66,6 +85,25 @@ pub(crate) fn keywords_from_json(value: &Value, names: &[KeywordName]) -> BTreeS
     keywords
 }
 
+/// The person's own categories on a message: every name in `categories` that no registered
+/// [`KeywordName`] claims ([`keywords_from_json`] reports those). `None` when the entry does not
+/// carry the property at all (a delta entry that did not change it), which is silence rather
+/// than "none".
+pub(crate) fn categories_from_json(
+    value: &Value,
+    names: &[KeywordName],
+) -> Option<BTreeSet<Category>> {
+    let categories = value.get("categories")?.as_array()?;
+    Some(
+        categories
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| keyword_named(names, name).is_none())
+            .filter_map(|name| Category::new(name).ok())
+            .collect(),
+    )
+}
+
 /// The complete mutable state of one message, read through [`MESSAGE_STATE_SELECT`].
 ///
 /// It carries the revision tokens deliberately: a state change replaces the row's, and a
@@ -79,8 +117,12 @@ pub(crate) fn state_from_json(
     value: &Value,
     names: &[KeywordName],
 ) -> Result<MailState, GraphError> {
-    Ok(MailState::with_keywords(keywords_from_json(value, names))
-        .revised(revisions(value), datetime(value, "lastModifiedDateTime")?))
+    let state = MailState::with_keywords(keywords_from_json(value, names))
+        .revised(revisions(value), datetime(value, "lastModifiedDateTime")?);
+    Ok(match categories_from_json(value, names) {
+        Some(categories) => state.with_categories(categories),
+        None => state,
+    })
 }
 
 /// The revision tokens Graph supplies: the `@odata.etag` and the `changeKey` (both

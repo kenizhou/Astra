@@ -57,6 +57,7 @@ pub(crate) fn membership_kind_text(kind: MembershipKind) -> &'static str {
     match kind {
         MembershipKind::Mailbox => "mailbox",
         MembershipKind::Keyword => "keyword",
+        MembershipKind::Category => "category",
         MembershipKind::Calendar => "calendar",
     }
 }
@@ -141,6 +142,7 @@ pub(crate) fn kind_to_text(kind: PendingOpKind) -> &'static str {
         PendingOpKind::MailDraftPut => "MailDraftPut",
         PendingOpKind::MailDraftDelete => "MailDraftDelete",
         PendingOpKind::MailboxEdit => "MailboxEdit",
+        PendingOpKind::MailLabelEdit => "MailLabelEdit",
         PendingOpKind::CalendarCreate => "CalendarCreate",
         PendingOpKind::CalendarPatch => "CalendarPatch",
         PendingOpKind::CalendarDocument => "CalendarDocument",
@@ -169,6 +171,7 @@ pub(crate) fn parse_kind(text: Option<&str>) -> Result<Option<PendingOpKind>> {
         "MailDraftPut" => PendingOpKind::MailDraftPut,
         "MailDraftDelete" => PendingOpKind::MailDraftDelete,
         "MailboxEdit" => PendingOpKind::MailboxEdit,
+        "MailLabelEdit" => PendingOpKind::MailLabelEdit,
         "CalendarCreate" => PendingOpKind::CalendarCreate,
         "CalendarPatch" => PendingOpKind::CalendarPatch,
         "CalendarDocument" => PendingOpKind::CalendarDocument,
@@ -276,6 +279,7 @@ mod tests {
         assert_eq!(address_field_text(AddressField::Cc), "cc");
         assert_eq!(membership_kind_text(MembershipKind::Mailbox), "mailbox");
         assert_eq!(membership_kind_text(MembershipKind::Keyword), "keyword");
+        assert_eq!(membership_kind_text(MembershipKind::Category), "category");
         assert_eq!(membership_kind_text(MembershipKind::Calendar), "calendar");
         assert_eq!(
             participant_field_text(ParticipantField::Attendee),

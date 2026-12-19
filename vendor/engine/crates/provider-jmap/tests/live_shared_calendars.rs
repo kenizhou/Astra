@@ -19,14 +19,23 @@ use engine_core::{
     time::{CalendarDateTime, TimeZoneId, UtcDateTime},
 };
 use engine_provider::{
-    CalendarAddress, CalendarUserAddresses, CalendarWrites, EventDeletion, EventDraft, Invitee,
-    MeetingDraft, Provider, SchedulingIdentity, SharedAccount,
+    CalendarAddress, CalendarSync, CalendarUserAddresses, CalendarWrites, EventDeletion,
+    EventDraft, Invitee, MeetingDraft, Provider, SchedulingIdentity, SharedAccount,
 };
 use provider_jmap::{Credentials, JmapConfig, JmapProvider};
 use stalwart_harness::{
     CALENDAR_SHARE_OWNER, GROUP_CALENDAR_EVENT_UID, Harness, SHARED_CALENDAR_EVENT_UID,
     SHARED_CALENDAR_NAME, SHARED_GROUP_ACCOUNT,
 };
+
+/// The window an event fetch names: JMAP reads the account whole and ignores it.
+fn whole() -> engine_core::time::Horizon {
+    engine_core::time::Horizon::new(
+        "2000-01-01T00:00:00Z".parse().unwrap(),
+        "2100-01-01T00:00:00Z".parse().unwrap(),
+    )
+    .unwrap()
+}
 
 fn account() -> AccountId {
     AccountId::try_from("live-shared-calendars").unwrap()
@@ -85,7 +94,7 @@ async fn calendars(provider: &JmapProvider) -> Vec<Calendar> {
 
 async fn events(provider: &JmapProvider, calendar: &Calendar) -> Vec<Event> {
     let SyncUpdate::Snapshot { objects, .. } = provider
-        .sync_events(&account(), &calendar.id, None)
+        .sync_events(&account(), &calendar.id, None, whole())
         .await
         .expect("sync events")
         .update
@@ -116,10 +125,17 @@ async fn live_each_shared_store_is_listed_with_what_it_holds() {
     };
     let bob = harness.read_only_share_owner().address.clone();
     assert_eq!(domains_of(&bob), [SearchDomain::Mail]);
-    assert_eq!(domains_of(CALENDAR_SHARE_OWNER), [SearchDomain::Calendar]);
+    assert_eq!(
+        domains_of(CALENDAR_SHARE_OWNER),
+        [SearchDomain::Calendar, SearchDomain::Contacts]
+    );
     assert_eq!(
         domains_of(SHARED_GROUP_ACCOUNT),
-        [SearchDomain::Mail, SearchDomain::Calendar]
+        [
+            SearchDomain::Mail,
+            SearchDomain::Calendar,
+            SearchDomain::Contacts
+        ]
     );
     // Carol shares nothing, and alice's own account is not a share.
     for absent in [

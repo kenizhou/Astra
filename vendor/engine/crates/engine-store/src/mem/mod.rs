@@ -22,7 +22,6 @@ use std::{
 use engine_core::{
     error::FailureClass,
     ids::{AccountId, ContactId, MessageId, ProviderKey},
-    mail::Keyword,
     people::{CanonicalEmail, PeopleSnapshot},
     recipient::{RecipientCoverage, RecipientObservation},
     search_index::{
@@ -30,7 +29,7 @@ use engine_core::{
         MembershipRow,
     },
     sync::{SyncObject, SyncScope, SyncState},
-    time::{ExpansionWindow, UtcDateTime},
+    time::{ExpansionWindow, Horizon, UtcDateTime},
     version::CollectionTag,
     write::{IdempotencyKey, PendingOp, PendingOpId},
 };
@@ -45,10 +44,11 @@ use crate::{
 };
 
 mod contact;
-mod keyword_edits;
 mod lifecycle;
+mod list_order;
 mod outbox;
 mod read;
+mod state_edits;
 mod threading;
 mod write;
 
@@ -87,6 +87,8 @@ pub(super) struct ScopeCell {
     window: Option<ExpansionWindow>,
     /// The collection tag recorded with `state`.
     collection_tag: Option<CollectionTag>,
+    /// The fetch window recorded with `state` (windowed event scopes only).
+    fetch_window: Option<Horizon>,
     objects: HashMap<ProviderKey, Value>,
     fts: HashMap<ProviderKey, Vec<FtsField>>,
     occurrences: HashMap<ProviderKey, Vec<OccurrenceRow>>,
@@ -108,6 +110,7 @@ impl ScopeCell {
             state: None,
             window: None,
             collection_tag: None,
+            fetch_window: None,
             objects: HashMap::new(),
             fts: HashMap::new(),
             occurrences: HashMap::new(),
@@ -223,6 +226,14 @@ impl ScopeCell {
                     value: value.clone(),
                 }));
             }
+            if let Some(categories) = &row.categories {
+                memberships.retain(|m| m.kind != MembershipKind::Category);
+                memberships.extend(categories.iter().map(|value| MembershipRow {
+                    key: row.key.clone(),
+                    kind: MembershipKind::Category,
+                    value: value.clone(),
+                }));
+            }
         }
         for row in &derived.thread_assignments {
             if let Some(existing) = self.messages.get_mut(&row.key) {
@@ -264,7 +275,7 @@ struct OpCell {
     /// The token of the attempt that recorded handing the message over, while it matters.
     handed_over: Option<FenceToken>,
     /// When the op reached a terminal state, once it has; set by the sweep that applies its
-    /// keyword change ([`Inner::settle_keyword_edits`]).
+    /// state change ([`Inner::settle_state_edits`]).
     settled_at: Option<UtcDateTime>,
 }
 
@@ -284,9 +295,12 @@ struct Inner {
     /// Keyed by (account, contact, **resource**) — a card can carry several media
     /// resources and they must not share a cache entry.
     contact_photos: BTreeMap<(AccountId, ContactId, String), PhotoCell>,
-    /// The keywords the server last reported for a message with a queued change still unsettled
-    /// ([`KeywordEdit`](engine_core::write::KeywordEdit)).
-    server_keywords: HashMap<(AccountId, ProviderKey), BTreeSet<Keyword>>,
+    /// What the server last reported on one axis of a message with a queued change to it still
+    /// unsettled ([`StateEdit`](engine_core::write::StateEdit)).
+    server_sets: HashMap<state_edits::ServerSetKey, BTreeSet<String>>,
+    /// Each account's cached list of labels
+    /// ([`Store::replace_account_labels`](crate::Store::replace_account_labels)).
+    labels: BTreeMap<AccountId, Vec<engine_core::mail::Label>>,
 }
 
 /// One cached photo entry: the bytes, or a stamped record that there are none.
@@ -303,6 +317,27 @@ pub(super) struct PhotoCell {
 struct ObservationCell {
     observation: RecipientObservation,
     suppressed: bool,
+}
+
+/// Records `observation` once per `(account, source message, email)`. A replay changes nothing
+/// but a sent instant the stored observation lacks: it is the source message's, which never
+/// changes, so the replay read what the first read could not.
+fn record_observation(
+    observations: &mut BTreeMap<(AccountId, MessageId, CanonicalEmail), ObservationCell>,
+    observation: &RecipientObservation,
+) {
+    let key = (
+        observation.account.clone(),
+        observation.source_message.clone(),
+        observation.email.clone(),
+    );
+    let cell = observations.entry(key).or_insert_with(|| ObservationCell {
+        observation: observation.clone(),
+        suppressed: false,
+    });
+    if cell.observation.sent_at.is_none() {
+        cell.observation.sent_at = observation.sent_at;
+    }
 }
 
 /// An in-memory [`Store`](crate::Store) + [`StoreRead`](crate::StoreRead),
@@ -336,7 +371,8 @@ impl<C: Clock> MemStore<C> {
                 recipient_coverage: BTreeMap::new(),
                 contact_availability: BTreeMap::new(),
                 contact_photos: BTreeMap::new(),
-                server_keywords: HashMap::new(),
+                server_sets: HashMap::new(),
+                labels: BTreeMap::new(),
             }),
         }
     }

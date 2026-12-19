@@ -22,6 +22,7 @@ mod contact;
 mod drafts;
 mod drain;
 mod drain_report;
+mod label;
 mod mail;
 mod mailbox;
 mod mailbox_plan;
@@ -36,6 +37,7 @@ pub use calendar::{
 pub use contact::{ContactWriteOutcome, create_contact, delete_contact, patch_contact};
 pub use drafts::{DraftPut, PutDraftOutcome, delete_draft_mail, put_draft_mail};
 pub use drain::{DrainOutcome, DrainReport, DrainedOp, drain_outbox};
+pub use engine_core::mail::{MailboxNameError, validate_mailbox_name};
 use engine_core::{
     ids::AccountId,
     write::{PendingOp, PendingOpId, PendingOutcome},
@@ -44,12 +46,15 @@ use engine_store::{
     ClaimRejection, LeaseRequest, LeasedPendingOp, OpLease, PendingOpClaim, Store, StoreError,
     WorkerId,
 };
+#[cfg(test)]
+pub(crate) use label::resource_of as label_resource;
+pub use label::{LabelEditOutcome, edit_label};
 pub use mail::{
     MailEditOutcome, MailEditSent, ReportOutcome, edit_mail, mail_edit_op, queue_mail_edit,
     report_message, send_mail_edit,
 };
 pub use mailbox::{MailboxEditOutcome, edit_mailbox};
-pub use mailbox_plan::{MailboxChange, MailboxNameError, MailboxPlace, validate_mailbox_name};
+pub use mailbox_plan::{MailboxChange, MailboxPlace};
 pub use submit::{SubmitOutcome, submit_mail};
 // Tokio's own `Instant`, so the wait's bound holds under a paused test clock too.
 use tokio::time::Instant;
@@ -176,7 +181,6 @@ async fn record_failure<S: Store>(
             PendingOutcome::Failed {
                 class: err.class(),
                 retry_after: err.retry_after(),
-                detail: err.detail().to_owned(),
             },
         )
         .await?;

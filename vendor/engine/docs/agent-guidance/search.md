@@ -11,7 +11,8 @@ Search splits into a **store-agnostic** half and a **per-store** half so a secon
 backend (Postgres) reuses the portable pieces and only re-implements execution.
 
 - **`engine-search`** (store-agnostic, no I/O, no SQL): the query **AST**
-  (`query.rs`), the textual **DSL parser** (`parse.rs`), **reciprocal-rank fusion**
+  (`query.rs`), the textual **DSL parser** (`parse.rs`) and its inverse for mail
+  (`render.rs`, `MailQuery`'s `Display`), **reciprocal-rank fusion**
   (`rrf.rs`), **coverage assembly** (`coverage.rs`, onto
   `engine_core::coverage::SearchCoverage`), and the **result types**
   (`result.rs`).
@@ -23,6 +24,15 @@ backend (Postgres) reuses the portable pieces and only re-implements execution.
   assembles coverage. `SqliteStore::search_mail`/`search_calendar` are the entry
   points; search is **per account** (pass that account's scopes).
 
+## Searching on the server
+
+The executor above searches the engine's own store. A host with no store of its own asks the
+server: JMAP through `Email/query`, Gmail through `X-GM-RAW` (`GmailMail::search`), and IMAP through
+`MailSearch` (`imap-smtp.md`, "Searching on the server"), which turns the same `MailQuery` into
+one `UID SORT` and refuses what IMAP cannot state (an attachment filter, a location, a mailbox or
+label term) rather than dropping it. The sorted, paged `MailQueries` that will put them behind one
+trait is `docs/design/query-and-engine-direct.md`.
+
 ## The DSL
 
 Per-domain operators (`north-star.md` Search Contract), parsed into the AST:
@@ -33,11 +43,24 @@ Per-domain operators (`north-star.md` Search Contract), parsed into the AST:
 
 Rules (`parse.rs`): only a **known keyword** before a colon is an operator —
 anything else (`http://x`, `3:1`, a typo) is free text, so there is no
-"unknown-operator" failure. Quoting binds spaces (`subject:"q report"`);
+"unknown-operator" failure. Quoting binds spaces (`subject:"q report"`) and takes `\"` and `\\` escapes;
 `before:`/`after:` take `YYYY-MM-DD`; `has_*:` take an explicit bool; `rsvp:` maps
 to `ParticipationStatus` (open enum, unknown values preserved). `subject:`/
 `location:` are full-text scopes, not structured filters — they execute through
 FTS, matching the schema below.
+
+A host that builds a query from fields (a search form) writes it with
+`MailQuery`'s `Display`, so the person sees the syntax they could have typed and
+the engine stays the one owner of quoting. It reads back what it wrote: a
+value of any content, `"`, `\`, spaces and non-ASCII included, round-trips
+(`MailQuery::parse(&q.to_string()) == q`); only an empty value is left out. Inside
+quotes `\"` is a quote and `\\` a backslash; a backslash anywhere else is itself, so
+a Windows path or `DOMAIN\user` typed unquoted reads as before. A host searching
+for a label by id (`label:<id>`) can therefore pass any category name. Text stored before
+escapes existed wrote `C:\dir\` as `"C:\dir\"`, which is unbalanced under the escape
+rules; an input that is `UnbalancedQuote` under them is read once more with a backslash
+never special, so such stored text still parses. FTS terms are quoted with `"` doubled
+(`quote_term`), so a quote in a value cannot reach the `MATCH` expression.
 
 ## Projection → schema mapping
 
@@ -47,7 +70,7 @@ into the V2 schema (`store-sqlite::schema::V2`). The mapping:
 | Filter | Table / column |
 |---|---|
 | `from: to: cc:` / `attendee: organizer:` | `mail_address(field, addr)` / `event_participant(role, addr)` junctions |
-| `mailbox: label: keyword:` / `calendar:` | `membership(kind, value)` junction |
+| `mailbox: label: keyword:` / `calendar:` | `membership(kind, value)` junction (`category` rows for a Graph category) |
 | `before: after:` (mail) | `message.date_utc` |
 | `before: after:` (calendar) | `event_occurrence` time range |
 | `subject:`/`location:` + free text | FTS5 external-content (`fts_doc` → `fts_index`) |
@@ -58,11 +81,13 @@ Projection decisions (settled with the user):
 
 - **`message.date_utc` = `received_at` ?? `sent_at`** (JMAP `Email/query`
   convention); `NULL` excludes a message from date filters.
-- **Mailbox and label are one membership kind.** The model unifies folders and
-  labels (`modeling.md`), so projection emits `kind = mailbox`, and the executor
-  treats `mailbox:` and `label:` as synonyms over it. `membership.value` is the
-  collection **id** (not a display name); name→id resolution is a host concern.
-  `keyword:` membership values are lowercased to match the canonical keyword form.
+- **`label:` takes a label's id** (`LabelId`, `modeling.md`): `label:keyword:x`,
+  `label:mailbox:x` or `label:category:x`, matching the `keyword`, `mailbox` or
+  `category` membership row of that value. Any other value is a mailbox id, so
+  `label:x` still means `mailbox:x`. A Graph category is matched by its name
+  ignoring ASCII case, as Graph matches it. `membership.value` for a mailbox is the collection **id**
+  (not a display name); name→id resolution is a host concern. `keyword:`
+  membership values are lowercased to match the canonical keyword form.
 - **`rsvp:` is "how *I* responded".** `project_event` takes the account's own
   addresses (`OwnerAddresses`) and records the matching participant's status as
   `event_index.my_partstat`. Identity is per account, so a single instance with
@@ -70,9 +95,12 @@ Projection decisions (settled with the user):
   independently for each.
 - **Addresses are normalized** (`engine_core::search_index::normalize_addr`,
   trimmed + lowercased) on **both** the storage and query sides, so a scoped
-  `from:`/`to:`/`cc:` query address matches the stored one. That *structured*
-  matching is exact-normalized (full substring on the operator is a future
-  refinement). Separately, the address text is also folded into the FTS `body`
+  `from:`/`to:`/`cc:` query address matches the stored one. A **whole address**
+  (`local@domain`) matches exactly; **any other value** (a name, part of one, a
+  domain) matches every stored address or display name containing it, ignoring
+  ASCII case (`search_ops/address.rs`), so `from:dennis` finds every sender
+  called or addressed that and `from:a@example.com` never finds
+  `ba@example.com`. Separately, the address text is also folded into the FTS `body`
   (see "FTS5"), so an *unscoped* search-box term prefix-matches an address.
 - **`OccurrenceRow`s are not projected by `search_index`** — expanding recurrence
   to UTC instants needs bundled tzdata, so it lives in `engine_recurrence::expand`
@@ -98,7 +126,7 @@ address — essential because a metadata-tier message (e.g. IMAP) has an empty b
 and the only searchable identity is the address. The `unicode61` tokenizer splits
 `info@allodia.eu` into `info`/`allodia`/`eu` and case-folds, so a typed `allodia`
 matches. This is in addition to the structured `mail_address` rows, which still
-back the exact, scoped `from:`/`to:`/`cc:` filters (the fold does not replace them).
+back the scoped `from:`/`to:`/`cc:` filters (the fold does not replace them).
 
 ## Executor
 
@@ -118,7 +146,11 @@ text matches **two** FTS sources fused together: the scope-derived `fts_index`
 (subject + folded address text) and the lease-free **`message_body_fts`** over the
 on-demand-fetched body text (`store-and-sync.md`). The body source is mail-only,
 matches the *unscoped* terms (its single `plain` column has no `subject:`/`location:`
-qualifier), and is joined to `message` (live, in-scope keys only) and
+qualifier). Each unscoped term may be met by the body or by the message's own `fts_index`
+row, and the body must meet at least one, so `office week` finds a message with *office* in
+its subject and *week* in its body. A body hit must still meet the query's scoped terms,
+checked against the same row, so `plan subject:quarterly` never lists a message whose
+subject lacks the word. It is joined to `message` (live, in-scope keys only) and
 `message_body.account` (IMAP keys can collide across accounts) — so a body row for a
 deleted message or another account never surfaces. A purely `subject:`-scoped query
 does not search the body. Calendar has the single FTS source. A query with no text
@@ -146,7 +178,3 @@ in without changing callers.
   horizon now exists (`engine-recurrence`, ingest/maintenance via `engine-cli`); the
   read-path expansion past the horizon and the temporal-coverage reporting are the
   follow-up (`search-coverage.md`).
-- **Substring/prefix matching on the *structured* `from:`/`to:`/`cc:` operators**
-  (those junction lookups are still exact-normalized). Unscoped free-text search
-  already prefix-matches addresses through the FTS `body` fold (see "FTS5"); this
-  remaining item is the scoped-operator form.

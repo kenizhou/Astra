@@ -20,7 +20,8 @@ env:
   # warning, and replays a fresh crate's warnings so a cached build fails too. Not
   # `RUSTFLAGS: -D warnings`, which did the same but is part of every unit's fingerprint,
   # dependencies included, so it gave each of them a second set of artifacts beside the one a
-  # plain `cargo` command builds (see AGENTS.md → "Required Verification").
+  # plain `cargo` command builds (see `docs/agent-guidance/rust.md` → "Why the gate is shaped
+  # this way").
   CARGO_BUILD_WARNINGS: deny
 
 jobs:
@@ -69,7 +70,7 @@ jobs:
       # rustfmt runs on a PINNED nightly: the workspace rustfmt.toml uses nightly-only
       # options (crate-granular grouped imports, wrap_comments, style_edition 2024, …) and
       # nightly rustfmt output drifts between dates — pinning keeps `fmt --check` reproducible
-      # against what contributors run locally (`cargo +nightly fmt`). Bump this date and
+      # against what contributors run locally (`scripts/ci/fmt.sh`, which reads this date). Bump it and
       # re-run fmt when intentionally adopting a newer nightly. Everything else stays on
       # the pinned channel (installed last, so it is the default toolchain for
       # clippy/build/test/docs; rust-toolchain.toml would select it inside the checkout
@@ -108,8 +109,14 @@ jobs:
       - name: Fixture identifiers (reserved names only)
         run: scripts/ci/check-fixture-identifiers.sh
 
+      # Every id the CalDAV and CardDAV adapter returns is one canonical href. The wrappers in
+      # `provider-caldav/src/dav_ids.rs` are the first net; this is the second, so a site that spells
+      # an id by hand fails in seconds. Dependency-free, so it runs before the build.
+      - name: DAV ids are built from a DavHref
+        run: scripts/ci/check-dav-id-construction.sh
+
       - name: Format
-        run: cargo +nightly-2026-10-28 fmt --all --check
+        run: scripts/ci/fmt.sh --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -119,6 +126,15 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --all-features
+
+      # An id's or a cursor's own `Debug` prints its value only where engine-core has debug
+      # assertions (`engine_core::redact`), so the run above sees only the shown form. This one
+      # builds engine-core without them and runs the unit tests of the crates whose types use
+      # `redact::Content`, so an impl reverted to `#[derive(Debug)]` fails. Mirrors AGENTS.md's gate.
+      - name: Test the redacted Debug (engine-core without debug assertions)
+        run: >-
+          cargo test --config 'profile.dev.package.engine-core.debug-assertions=false'
+          --all-features --lib -p engine-core -p engine-provider -p provider-graph -p provider-jmap
 
       - name: Docs
         run: cargo doc --workspace --all-features --no-deps
@@ -313,7 +329,7 @@ jobs:
       - name: Run the gated SabreDAV CalDAV integration test (live)
         env:
           SABREDAV_HTTP_ADDR: 127.0.0.1:18081
-        run: cargo test -p provider-caldav --test live_sabredav --test live_sabredav_delegation --test live_shared_calendars --test live_challenges -- --nocapture
+        run: cargo test -p provider-caldav --features import --test live_sabredav --test live_default_calendar --test live_sabredav_delegation --test live_sabredav_contacts --test live_vcard --test live_shared_calendars --test live_challenges --test live_credential_source -- --nocapture
 
       - name: Dump SabreDAV logs on failure
         if: failure()
@@ -357,7 +373,7 @@ jobs:
       - name: Run the gated Nextcloud CalDAV, CardDAV and Talk integration tests (live)
         env:
           NEXTCLOUD_HTTP_ADDR: 127.0.0.1:18082
-        run: cargo test -p provider-caldav --test live_nextcloud --test live_nextcloud_contacts --test live_talk -- --nocapture
+        run: cargo test -p provider-caldav --features import --test live_nextcloud --test live_default_calendar --test live_nextcloud_contacts --test live_vcard --test live_talk --test live_credential_source -- --nocapture
 
       - name: Dump Nextcloud logs on failure
         if: failure()
@@ -409,12 +425,19 @@ jobs:
         env:
           DOVECOT_REV1_IMAP_ADDR: 127.0.0.1:11994
           DOVECOT_REV2_IMAP_ADDR: 127.0.0.1:11995
+          DOVECOT_MANAGESIEVE_ADDR: 127.0.0.1:14191
         run: |
           cargo test -p provider-imap --test live_imap_contract -- --nocapture
           cargo test -p provider-imap --test live_imap_rev1 -- --nocapture
           cargo test -p provider-imap --test live_imap_rev2 -- --nocapture
           cargo test -p provider-imap --test live_imap_report -- --nocapture
           cargo test -p provider-imap --test live_imap_shared_contract -- --nocapture
+          cargo test -p provider-imap --features import --test live_imap_import -- --nocapture
+          cargo test -p provider-imap --test live_imap_acting_as -- --nocapture
+          cargo test -p provider-imap --test live_mailbox_name_refusal -- --nocapture
+          cargo test -p provider-imap --features import --test live_imap_creation_mark -- --nocapture
+          cargo test -p provider-imap --test live_imap_endpoint -- --nocapture
+          cargo test -p provider-imap --features import --lib managesieve::live -- --nocapture
 
       - name: Dump Dovecot logs on failure
         if: failure()

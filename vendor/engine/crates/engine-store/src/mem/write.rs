@@ -4,6 +4,8 @@
 use async_trait::async_trait;
 use engine_core::{
     ids::{AccountId, ProviderKey},
+    mail::Label,
+    search_index::MembershipKind,
     sync::{ObjectKind, SyncObject, SyncScope, SyncState, SyncUpdate},
     time::ExpansionWindow,
     write::{PendingOp, PendingOpId, PendingOutcome},
@@ -11,7 +13,7 @@ use engine_core::{
 use serde::Serialize;
 
 use super::{
-    Inner, MemStore, ObservationCell, OpCell, ScopeCell, expiry_after, is_live, threading,
+    Inner, MemStore, OpCell, ScopeCell, expiry_after, is_live, record_observation, threading,
 };
 use crate::{
     apply::{ApplyBatch, DerivedWrite, SyncApplied},
@@ -133,15 +135,7 @@ impl<C: Clock> Store for MemStore<C> {
         }
 
         for observation in batch.recipient_observations {
-            let key = (
-                observation.account.clone(),
-                observation.source_message.clone(),
-                observation.email.clone(),
-            );
-            observations.entry(key).or_insert_with(|| ObservationCell {
-                observation: observation.clone(),
-                suppressed: false,
-            });
+            record_observation(observations, observation);
         }
 
         if is_contact && (applied.upserted > 0 || applied.tombstoned > 0) {
@@ -152,6 +146,9 @@ impl<C: Clock> Store for MemStore<C> {
         if let Some(next_state) = batch.next_state {
             cell.state = Some(next_state.clone());
             cell.collection_tag = batch.collection_tag.cloned();
+            if let Some(window) = batch.fetch_window {
+                cell.fetch_window = Some(window);
+            }
         }
 
         // Last, and across the **account** rather than the scope: a reply in Sent and its
@@ -168,24 +165,17 @@ impl<C: Clock> Store for MemStore<C> {
             );
         }
 
-        // The server's word on these messages' keywords is in; a change still queued goes back
-        // on top of it.
-        let written: Vec<ProviderKey> = batch
+        // The server's word on these messages' state is in; a change still queued goes back on
+        // top of it.
+        let written: Vec<(ProviderKey, Vec<MembershipKind>)> = batch
             .derived
-            .messages
-            .iter()
-            .map(|row| row.key.clone())
-            .chain(
-                batch
-                    .derived
-                    .state_changes
-                    .iter()
-                    .map(|row| row.key.clone()),
-            )
+            .state_written()
+            .into_iter()
+            .map(|(key, axes)| (key.clone(), axes))
             .collect();
         let scope = lease.scope().clone();
-        inner.keyword_edits_synced(scope.account(), &scope, &written, batch.observed_from);
-        inner.settle_keyword_edits(now);
+        inner.state_edits_synced(scope.account(), &scope, &written, batch.observed_from);
+        inner.settle_state_edits(now);
         Ok(applied)
     }
 
@@ -281,10 +271,10 @@ impl<C: Clock> Store for MemStore<C> {
         if let Some(edit) = inner
             .ops
             .get(&id)
-            .and_then(|cell| cell.op.keyword_edit.clone())
+            .and_then(|cell| cell.op.state_edit.clone())
         {
             let account = inner.ops[&id].account.clone();
-            inner.keyword_edit_queued(&account, &edit);
+            inner.state_edit_queued(&account, &edit);
         }
         Ok(id)
     }
@@ -346,5 +336,54 @@ impl<C: Clock> Store for MemStore<C> {
         confirmation: Confirmation,
     ) -> Result<Option<OpRejection>> {
         self.confirm(&account, op, confirmation)
+    }
+
+    async fn rewrite_account_label(
+        &self,
+        account: &AccountId,
+        rewrite: &crate::LabelRewrite,
+    ) -> Result<()> {
+        let mut inner = self.lock();
+        let kind = rewrite.kind();
+        for (_, cell) in inner
+            .scopes
+            .iter_mut()
+            .filter(|(scope, _)| scope.account() == account)
+        {
+            for rows in cell.memberships.values_mut() {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut kept = Vec::with_capacity(rows.len());
+                for mut row in rows.drain(..) {
+                    if row.kind == kind
+                        && let Some(change) = rewrite.apply(&row.value)
+                    {
+                        let Some(new) = change else { continue };
+                        new.clone_into(&mut row.value);
+                    }
+                    if row.kind != kind || seen.insert(row.value.clone()) {
+                        kept.push(row);
+                    }
+                }
+                *rows = kept;
+            }
+        }
+        for ((owner, _, axis), values) in &mut inner.server_sets {
+            if owner != account || *axis != kind {
+                continue;
+            }
+            *values = values
+                .iter()
+                .filter_map(|value| match rewrite.apply(value) {
+                    None => Some(value.clone()),
+                    Some(change) => change.map(str::to_owned),
+                })
+                .collect();
+        }
+        Ok(())
+    }
+
+    async fn replace_account_labels(&self, account: &AccountId, labels: &[Label]) -> Result<()> {
+        self.lock().labels.insert(account.clone(), labels.to_vec());
+        Ok(())
     }
 }

@@ -18,7 +18,8 @@
 //! The same `PROPFIND` asks for the principal's `calendar-user-address-set` (RFC 6638
 //! §2.4.1), the addresses the server schedules as for this user. Only the principal carries
 //! it, so the short-circuit leaves it unread and [`principal_addresses`] asks for it when a
-//! host does.
+//! host does. The calendar the server files scheduling messages in (RFC 6638 §9.2) is read the
+//! same way (`default_calendar.rs`): from the principal, else from its scheduling inbox.
 
 use engine_core::{calendar::Calendar, version::CollectionTag};
 use engine_provider::{CalendarUserAddresses, ConnectObserver, ConnectStep, IgnoreConnectSteps};
@@ -29,6 +30,7 @@ use crate::{
     error::CalDavError,
     href::{redirect_href, resolve_reference},
     request::{CALENDAR_LIST_PROPFIND, CURRENT_USER_PRINCIPAL_PROPFIND, PRINCIPAL_PROPFIND},
+    target::Target,
     transport::{DavExecutor, DavMethod},
 };
 
@@ -50,6 +52,12 @@ pub(crate) struct CalendarHome {
     /// own home; for a shared one ([`discover_shared_home`]) it is still the user's, which is
     /// what shared-store discovery starts from whichever store is bound.
     pub(crate) user: Option<String>,
+    /// Whether the principal has a scheduling inbox or outbox (RFC 6638 §2.2), when discovery
+    /// read the principal itself; `None` when the home was found without asking it.
+    pub(crate) scheduling_collections: Option<bool>,
+    /// The principal's scheduling outbox (RFC 6638 §2.1.2), absolute, when discovery read the
+    /// principal and it named one.
+    pub(crate) schedule_outbox: Option<String>,
 }
 
 /// Resolves the calendar home, starting at `start_href`.
@@ -86,6 +94,8 @@ pub(crate) async fn discover_home(
             user: principal.clone(),
             principal,
             addresses: address_set(&bootstrap),
+            scheduling_collections: None,
+            schedule_outbox: None,
         });
     }
     // RFC 6764 §6: the calendar-home-set is a property of the principal resource,
@@ -106,6 +116,8 @@ pub(crate) async fn discover_home(
         user: Some(principal.clone()),
         principal: Some(principal),
         addresses: Some(address_set(&from_principal).unwrap_or(CalendarUserAddresses::NotEnabled)),
+        scheduling_collections: Some(scheduling_collections(&from_principal)),
+        schedule_outbox: schedule_outbox(exec, &at, &from_principal),
     })
 }
 
@@ -140,6 +152,9 @@ pub(crate) async fn discover_shared_home(
         user: current_user_principal(&answer).and_then(|user| follow(exec, &at, &user).ok()),
         principal: Some(at),
         addresses: Some(address_set(&answer).unwrap_or(CalendarUserAddresses::NotEnabled)),
+        scheduling_collections: Some(scheduling_collections(&answer)),
+        // The owner's outbox is not the credential's: a bound store never asks free/busy.
+        schedule_outbox: None,
     })
 }
 
@@ -156,13 +171,8 @@ pub(crate) fn trusted_start(
     start_href: &str,
 ) -> Result<String, CalDavError> {
     let start = exec.absolute(start_href);
-    if exec.trust_origin(&start) {
-        Ok(start)
-    } else {
-        Err(CalDavError::protocol(format!(
-            "the configured start {start:?} is a host the credential may not go to"
-        )))
-    }
+    exec.trust_origin(&start)?;
+    Ok(start)
 }
 
 /// Resolves `href`, which the response to a request at `at` named (a principal or a home),
@@ -176,18 +186,27 @@ pub(crate) fn trusted_start(
 /// # Errors
 ///
 /// Returns [`CalDavError`] when `href` cannot be resolved, or names an origin the credential
-/// may not go to (a plaintext one after TLS, or a host the credential policy refuses): going
+/// may not go to (plaintext off loopback, or one the source or the deprecated host policy
+/// refuses): going
 /// on without it would read the refusal of an unauthenticated request as the server's answer
 /// about the account.
 pub(crate) fn follow(exec: &dyn DavExecutor, at: &str, href: &str) -> Result<String, CalDavError> {
     let href = resolve_reference(at, href)?;
-    if exec.trust_origin(&href) {
-        Ok(href)
-    } else {
-        Err(CalDavError::protocol(format!(
-            "the server named {href:?}, a host the credential may not go to"
-        )))
-    }
+    exec.trust_origin(&href)?;
+    Ok(href)
+}
+
+/// Asks `principal` for its scheduling outbox, `None` when it names none.
+///
+/// # Errors
+///
+/// Returns [`CalDavError`] on a transport/HTTP failure or a redirect loop.
+pub(crate) async fn principal_outbox(
+    exec: &dyn DavExecutor,
+    principal: &str,
+) -> Result<Option<String>, CalDavError> {
+    let (response, at) = propfind_principal(exec, principal, &IgnoreConnectSteps).await?;
+    Ok(schedule_outbox(exec, &at, &response))
 }
 
 /// Asks `principal` for the addresses the server schedules as for this user.
@@ -209,7 +228,7 @@ pub(crate) async fn principal_addresses(
 /// `PROPFIND`s `href` for the principal/home properties, following up to
 /// [`MAX_REDIRECTS`] redirects and reporting each to `observer`. Returns the answer with the
 /// href it came from, which the hrefs in it resolve against.
-async fn propfind_principal(
+pub(crate) async fn propfind_principal(
     exec: &dyn DavExecutor,
     href: &str,
     observer: &dyn ConnectObserver,
@@ -219,7 +238,7 @@ async fn propfind_principal(
         let response = exec
             .send(
                 DavMethod::Propfind,
-                &href,
+                Target::Issued(&href),
                 "0",
                 PRINCIPAL_PROPFIND.to_owned(),
             )
@@ -229,18 +248,13 @@ async fn propfind_principal(
             // without one the loop re-requests `href` and exhausts [`MAX_REDIRECTS`],
             // exactly as before.
             if let Some(location) = &response.location {
-                let next = redirect_href(&href, location).ok_or_else(|| {
-                    CalDavError::protocol(engine_provider::redirect_refused(location))
-                })?;
+                let next = redirect_href(&href, location)
+                    .ok_or_else(|| crate::href::redirect_refusal(&href, location))?;
                 observer.step(&ConnectStep::redirected(&href, &next));
                 // The account's own server moved the chain, so its target may receive the
                 // credential once it asks (`DavExecutor::trust_origin`), and is refused
                 // outright when it would leave TLS or the credential policy refuses it.
-                if !exec.trust_origin(&next) {
-                    return Err(CalDavError::protocol(
-                        "a discovery redirect left TLS or named a host the credential may not go to",
-                    ));
-                }
+                exec.trust_origin(&next)?;
                 href = next;
             }
             continue;
@@ -289,7 +303,7 @@ pub(crate) async fn discover_scheduling(
 ) -> Result<bool, CalDavError> {
     authenticate_before_reading(exec, home_href).await;
     Ok(exec
-        .send_options(home_href)
+        .send_options(Target::Issued(home_href))
         .await?
         .advertises(AUTO_SCHEDULE))
 }
@@ -307,7 +321,7 @@ pub(crate) async fn authenticate_before_reading(exec: &dyn DavExecutor, href: &s
     let Ok(response) = exec
         .send(
             DavMethod::Propfind,
-            href,
+            Target::Issued(href),
             "0",
             CURRENT_USER_PRINCIPAL_PROPFIND.to_owned(),
         )
@@ -336,15 +350,16 @@ pub(crate) async fn list_calendars(
     exec: &dyn DavExecutor,
     home_href: &str,
 ) -> Result<Vec<ListedCalendar>, CalDavError> {
+    let target = Target::Issued(home_href);
     let listing = exec
         .send(
             DavMethod::Propfind,
-            home_href,
+            target,
             "1",
             CALENDAR_LIST_PROPFIND.to_owned(),
         )
         .await?
-        .into_multistatus()?;
+        .into_listing(&exec.reader(&target))?;
     listing
         .responses
         .iter()
@@ -382,6 +397,29 @@ fn address_set(multistatus: &MultiStatus) -> Option<CalendarUserAddresses> {
     })
 }
 
+/// Whether a principal's answer names a scheduling inbox or outbox (RFC 6638 §2.2.1, §2.2.2).
+fn scheduling_collections(multistatus: &MultiStatus) -> bool {
+    multistatus.responses.iter().any(|response| {
+        ["schedule-inbox-url", "schedule-outbox-url"]
+            .into_iter()
+            .any(|name| {
+                response
+                    .props
+                    .hrefs(name)
+                    .is_some_and(|hrefs| !hrefs.is_empty())
+            })
+    })
+}
+
+/// The first `schedule-outbox-URL` a principal's answer names, resolved against the request
+/// `at` that returned it. One on an origin the credential may not go to is left out.
+fn schedule_outbox(exec: &dyn DavExecutor, at: &str, multistatus: &MultiStatus) -> Option<String> {
+    multistatus.responses.iter().find_map(|response| {
+        let href = response.props.hrefs("schedule-outbox-url")?.first()?;
+        follow(exec, at, href).ok()
+    })
+}
+
 /// Reads the first `current-user-principal` href from a discovery response.
 fn current_user_principal(multistatus: &MultiStatus) -> Option<String> {
     multistatus.responses.iter().find_map(|response| {
@@ -395,6 +433,10 @@ fn current_user_principal(multistatus: &MultiStatus) -> Option<String> {
 #[cfg(test)]
 #[path = "discovery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "discovery_scheduling_tests.rs"]
+mod scheduling_tests;
 
 #[cfg(test)]
 #[path = "home_origin_tests.rs"]

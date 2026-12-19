@@ -77,10 +77,7 @@ async fn a_create_sends_the_name_the_parent_and_a_subscription() {
         "Mailbox/set",
         &json!({ "created": { "new": { "id": "h" } } }),
     );
-    let create = MailboxEdit::Create {
-        name: "Reçus".into(),
-        parent: Some(id("work")),
-    };
+    let create = MailboxEdit::create("Reçus", Some(id("work")));
 
     let (result, sent) = edit(vec![created], &create).await;
 
@@ -102,20 +99,14 @@ async fn a_create_at_the_top_sends_a_null_parent() {
         "Mailbox/set",
         &json!({ "created": { "new": { "id": "h" } } }),
     );
-    let create = MailboxEdit::Create {
-        name: "Receipts".into(),
-        parent: None,
-    };
+    let create = MailboxEdit::create("Receipts", None);
     let (_, sent) = edit(vec![created], &create).await;
     assert_eq!(sent[0].1["create"]["new"]["parentId"], Value::Null);
 }
 
 #[tokio::test]
 async fn a_create_that_finds_its_folder_there_resolves_to_it() {
-    let create = MailboxEdit::Create {
-        name: "probe-parent".into(),
-        parent: None,
-    };
+    let create = MailboxEdit::create("probe-parent", None);
     let (result, sent) = edit(vec![observed(0)], &create).await;
     assert_eq!(result, Ok(MailboxEditReceipt::resolved(id("h"))));
     assert_eq!(
@@ -138,10 +129,7 @@ async fn an_already_exists_without_the_id_is_looked_up_by_name() {
             { "id": "y", "name": "Receipts", "parentId": "work" }
         ] }),
     );
-    let create = MailboxEdit::Create {
-        name: "Receipts".into(),
-        parent: Some(id("work")),
-    };
+    let create = MailboxEdit::create("Receipts", Some(id("work")));
 
     let (result, sent) = edit(vec![refused, listed], &create).await;
 
@@ -201,6 +189,50 @@ async fn a_name_the_server_refuses_is_invalid_state() {
     );
     let (result, _) = edit(vec![refused], &rename("i", "bad", None)).await;
     assert_eq!(result, Err(FailureClass::InvalidState));
+}
+
+#[tokio::test]
+async fn a_name_the_server_refuses_says_so_on_a_create_and_a_rename() {
+    let name_only = json!({ "type": "invalidProperties", "properties": ["name"] });
+    for (edit, set_error) in [
+        (
+            MailboxEdit::create("bad", None),
+            json!({ "notCreated": { "new": name_only } }),
+        ),
+        (
+            rename("i", "bad", None),
+            json!({ "notUpdated": { "i": name_only } }),
+        ),
+    ] {
+        let (provider, _exec) = recording(vec![answer("Mailbox/set", &set_error)]);
+        let err = provider.edit_mailbox(&account(), &edit).await.unwrap_err();
+        assert_eq!(
+            err.target_refusal(),
+            Some(engine_provider::TargetRefusal::NameRefused)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_properties_naming_more_than_the_name_is_not_a_refusal_of_the_name() {
+    for properties in [
+        json!(["name", "role"]),
+        json!(["name", "parentId"]),
+        json!([]),
+    ] {
+        let refused = answer(
+            "Mailbox/set",
+            &json!({ "notCreated": { "new": {
+                "type": "invalidProperties", "properties": properties
+            } } }),
+        );
+        let (provider, _exec) = recording(vec![refused]);
+        let err = provider
+            .edit_mailbox(&account(), &MailboxEdit::create("x", None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.target_refusal(), None, "{properties}");
+    }
 }
 
 #[tokio::test]
@@ -288,3 +320,6 @@ async fn a_delete_the_server_refuses_keeps_the_refusal() {
     .await;
     assert_eq!(result, Err(FailureClass::Permanent));
 }
+
+#[path = "mailbox_write_role_tests.rs"]
+mod role;

@@ -23,7 +23,7 @@
 //!   every `404` here.
 
 use engine_core::error::FailureClass;
-use engine_provider::ProviderError;
+use engine_provider::{CauseCode, FailureCause, ProviderError, ServerText};
 use serde_json::Value;
 
 /// A Google (Gmail / Calendar) protocol failure.
@@ -36,16 +36,18 @@ pub enum GoogleError {
     Transport(#[from] engine_http::SendError),
 
     /// The server returned a non-success HTTP status. The machine `reason` (or the
-    /// canonical `status`) is captured when the body carried the standard envelope,
-    /// and the raw body is kept for diagnostics.
-    #[error("Google HTTP {status} (reason {reason:?}): {body}")]
+    /// canonical `status`) is captured when the body carried the standard envelope and it is of
+    /// a code's shape ([`CauseCode`]). The body is kept, but shown nowhere ([`ServerText`]): it
+    /// can echo what the request carried.
+    #[error("Google HTTP {status}{}", reason_suffix(reason.as_deref()))]
     Status {
         /// The HTTP status code.
         status: u16,
-        /// The Google error `reason` (or canonical `status`), when present.
+        /// The Google error `reason` (or canonical `status`), when present and of a code's
+        /// shape.
         reason: Option<String>,
-        /// The raw response body.
-        body: String,
+        /// The response body, possibly echoing what the request carried.
+        body: ServerText,
         /// When the server said to come back, where it said — read off the reply by
         /// [`engine_http::Sent::stated_wait`] and carried here so it survives as far as
         /// [`ProviderError::rate_limited`], which is what the outbox schedules from.
@@ -57,17 +59,31 @@ pub enum GoogleError {
     /// This is Gmail's analogue of Calendar's `410`/Graph's `410`/JMAP's
     /// `cannotCalculateChanges`, kept distinct from a plain `404` (a gone message) which
     /// stays [`Permanent`](FailureClass::Permanent).
-    #[error("Gmail history expired (a full resync is required): {0}")]
-    HistoryExpired(String),
+    /// Carries the `404`'s body, shown nowhere ([`ServerText`]).
+    #[error("Gmail history expired (a full resync is required)")]
+    HistoryExpired(ServerText),
 
     /// A response was not the JSON the protocol requires.
     #[error("malformed Google JSON: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(engine_provider::JsonFault),
 
     /// A response was structurally not what the protocol requires (a missing `id`,
     /// an absent list array, a malformed value, …).
     #[error("malformed Google response: {0}")]
     Protocol(String),
+
+    /// The credential could not be presented, or not replaced: the account's
+    /// [`CredentialSource`](engine_provider::CredentialSource) did not permit the origin, had no
+    /// credential to give, or did not answer within the request's deadline; the engine refused
+    /// the origin (plaintext HTTP, except to loopback from an account configured there); or the
+    /// credential is not a token, which is all the Google APIs sign in with. In each of those
+    /// nothing was sent. When the source fails as it is asked to replace a token Google refused
+    /// with a `401`, a request was sent and refused, and this takes the `401`'s place.
+    /// Classified as the source classified it, and `Permanent` for a refusal.
+    /// As a [`ProviderError`] it is the source's own, which says that no credential could be had
+    /// ([`ProviderError::is_credential_failure`]).
+    #[error("no credential to present: {0}")]
+    Credential(ProviderError),
 }
 
 impl GoogleError {
@@ -81,9 +97,29 @@ impl GoogleError {
         Self::Status {
             status,
             reason,
-            body,
+            body: ServerText::from(body),
             retry_after: None,
         }
+    }
+
+    /// What the server answered, as a status and a reason and nothing it wrote in prose; `None`
+    /// where no answer is behind the error. The one reading of a Google refusal for a host.
+    #[must_use]
+    pub fn cause(&self) -> Option<FailureCause> {
+        let (status, reason) = match self {
+            Self::Status { status, reason, .. } => (*status, reason.clone()),
+            Self::HistoryExpired(body) => (404, error_reason(body.as_str())),
+            Self::Credential(source) => return source.cause().cloned(),
+            _ => return None,
+        };
+        let cause = FailureCause::http(status);
+        Some(reason.map_or(cause.clone(), |reason| cause.with_code(&reason)))
+    }
+
+    /// `error` with this error as its source and what the server answered as its cause: the one
+    /// way an adapter turns a Google error into the engine's.
+    pub(crate) fn carrying(self, error: ProviderError) -> ProviderError {
+        error.with_cause(self.cause()).with_source(self)
     }
 
     /// Records when the server said this would clear.
@@ -116,8 +152,8 @@ impl GoogleError {
 
     /// Builds a [`GoogleError::HistoryExpired`] (an aged-out Gmail `startHistoryId`).
     #[must_use]
-    pub fn history_expired(detail: impl Into<String>) -> Self {
-        Self::HistoryExpired(detail.into())
+    pub fn history_expired(body: impl Into<String>) -> Self {
+        Self::HistoryExpired(ServerText::from(body.into()))
     }
 
     /// What this error is as the failure of a submission: the class it always has, except
@@ -141,12 +177,14 @@ impl GoogleError {
     /// `502` or `504` says the server behind it gave no answer rather than that it refused,
     /// or a success arrived whose body cannot be read. Every other status is the server's own
     /// answer, and a connect or handshake that never completed sent nothing.
-    fn leaves_outcome_unknown(&self) -> bool {
+    pub(crate) fn leaves_outcome_unknown(&self) -> bool {
         match self {
             Self::Transport(err) => err.may_have_been_received(),
             Self::Status { status, .. } => engine_http::gateway_without_answer(*status),
             Self::Json(_) => true,
-            Self::HistoryExpired(_) | Self::Protocol(_) => false,
+            // Nothing was sent, or what was sent was refused with a `401`, which says the
+            // request was not processed.
+            Self::HistoryExpired(_) | Self::Protocol(_) | Self::Credential(_) => false,
         }
     }
 
@@ -157,17 +195,24 @@ impl GoogleError {
     pub(crate) fn optional_answer(
         result: Result<Option<Value>, Self>,
     ) -> Result<Option<Value>, ProviderError> {
+        Self::readable(result).map_err(Self::into_write_error)
+    }
+
+    /// A write's answer with a success whose body does not read taken as done, with no body: the
+    /// status already says the write was done. Failures stay as they are, for a caller that
+    /// classifies them itself.
+    pub(crate) fn readable(result: Result<Option<Value>, Self>) -> Result<Option<Value>, Self> {
         match result {
             // The transport makes this only from a success's body.
             Err(Self::Json(_)) => Ok(None),
-            other => other.map_err(Self::into_write_error),
+            other => other,
         }
     }
 
     fn unless_unknown(self, outcome: &str) -> ProviderError {
         if self.leaves_outcome_unknown() {
             let detail = format!("{self}; {outcome}");
-            ProviderError::needs_confirmation(detail).with_source(self)
+            self.carrying(ProviderError::needs_confirmation(detail))
         } else {
             self.into()
         }
@@ -182,13 +227,16 @@ impl GoogleError {
             // `ErrorInfo` reason marks it as a resync.
             Self::Status {
                 status: 400, body, ..
-            } if is_expired_sync_token(body) => FailureClass::NeedsResync,
+            } if is_expired_sync_token(body.as_str()) => FailureClass::NeedsResync,
             Self::Status { status, reason, .. } => status_class(*status, reason.as_deref()),
             // An aged-out Gmail historyId forces a full resync.
             Self::HistoryExpired(_) => FailureClass::NeedsResync,
             // Malformed JSON or a structurally invalid response is a protocol-level
             // incompatibility: retrying the same request will not fix it.
             Self::Json(_) | Self::Protocol(_) => FailureClass::Permanent,
+            // The source's own class: a broker that is down is retried, consent that is gone is
+            // the person's to give again.
+            Self::Credential(source) => source.class(),
         }
     }
 }
@@ -203,38 +251,75 @@ fn transport_class(err: &engine_http::SendError) -> FailureClass {
     }
 }
 
+/// The source's failure, or the engine's refusal of an origin or a kind of credential, with
+/// the class it gave.
+impl From<engine_provider::CredentialFailure> for GoogleError {
+    fn from(failure: engine_provider::CredentialFailure) -> Self {
+        Self::Credential(failure.into_error())
+    }
+}
+
 /// A client error outside any exchange, such as a client that could not be built.
+/// A response that is not the JSON a read needs, without what it held.
+impl From<serde_json::Error> for GoogleError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err.into())
+    }
+}
+
 impl From<reqwest::Error> for GoogleError {
     fn from(err: reqwest::Error) -> Self {
         Self::Transport(err.into())
     }
 }
 
-/// Extracts the machine `reason` from a Google error envelope: the first
-/// `error.errors[].reason`, else the canonical `error.status`, else `None`.
-fn error_reason(body: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    let error = value.get("error")?;
+/// ` (reason X)` where the error names a reason, else nothing.
+fn reason_suffix(reason: Option<&str>) -> String {
+    reason
+        .map(|reason| format!(" (reason {reason})"))
+        .unwrap_or_default()
+}
+
+/// The machine reasons a Google error envelope names, in order of preference, each of a code's
+/// shape: the first `error.errors[].reason`, the `google.rpc.ErrorInfo` reason in
+/// `error.details[]` (People), then the canonical `error.status`. A reason that is prose is
+/// passed over for the next. The one reader of an envelope's reason.
+fn error_reasons(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(error) = value.get("error") else {
+        return Vec::new();
+    };
     let first_reason = error
         .get("errors")
         .and_then(Value::as_array)
         .and_then(|a| a.first())
         .and_then(|e| e.get("reason"))
         .and_then(Value::as_str);
-    first_reason
-        .or_else(|| error.get("status").and_then(Value::as_str))
-        .map(str::to_owned)
+    let info_reason = error_info(&value)
+        .and_then(|info| info.get("reason"))
+        .and_then(Value::as_str);
+    let status = error.get("status").and_then(Value::as_str);
+    [first_reason, info_reason, status]
+        .into_iter()
+        .flatten()
+        .filter_map(CauseCode::new)
+        .map(|reason| reason.as_str().to_owned())
+        .collect()
+}
+
+/// The machine reason a Google error envelope names: the first of [`error_reasons`].
+fn error_reason(body: &str) -> Option<String> {
+    error_reasons(body).into_iter().next()
 }
 
 /// `true` when the envelope carries a `google.rpc.ErrorInfo` whose reason is
 /// `EXPIRED_SYNC_TOKEN`: how People says a `syncToken` is more than seven days old.
 fn is_expired_sync_token(body: &str) -> bool {
-    serde_json::from_str::<Value>(body).is_ok_and(|envelope| {
-        error_info(&envelope)
-            .and_then(|info| info.get("reason"))
-            .and_then(Value::as_str)
-            == Some("EXPIRED_SYNC_TOKEN")
-    })
+    error_reasons(body)
+        .iter()
+        .any(|reason| reason == "EXPIRED_SYNC_TOKEN")
 }
 
 /// The `google.rpc.ErrorInfo` among an envelope's `error.details[]`, a list of typed
@@ -300,6 +385,11 @@ pub(crate) fn unread_answer(detail: &str) -> ProviderError {
 
 impl From<GoogleError> for ProviderError {
     fn from(err: GoogleError) -> Self {
+        // The source's own error, passed through as it gave it: its class, and a rate limit's
+        // instant with it.
+        if let GoogleError::Credential(source) = err {
+            return source;
+        }
         let class = err.failure_class();
         let detail = err.to_string();
         // A rate limit is the one class that carries *when*. The outbox obeys a provider's
@@ -310,143 +400,14 @@ impl From<GoogleError> for ProviderError {
         } else {
             ProviderError::new(class, detail)
         };
-        error.with_source(err)
+        err.carrying(error)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "error_cause_tests.rs"]
+mod cause_tests;
 
-    const UNAUTHORIZED: &str = include_str!("../tests/fixtures/error/unauthorized.json");
-    const RATE_LIMIT: &str = include_str!("../tests/fixtures/error/rate_limit.json");
-    const FORBIDDEN: &str = include_str!("../tests/fixtures/error/forbidden.json");
-    const HISTORY_GONE: &str = include_str!("../tests/fixtures/error/history_gone.json");
-    const SYNC_TOKEN_GONE: &str = include_str!("../tests/fixtures/error/sync_token_gone.json");
-    const INVALID_LABEL: &str = include_str!("../tests/fixtures/error/invalid_label.json");
-    const CONTACTS_SYNC_TOKEN_EXPIRED: &str =
-        include_str!("../tests/fixtures/error/contacts_sync_token_expired.json");
-    const CONTACTS_STALE_ETAG: &str =
-        include_str!("../tests/fixtures/error/contacts_stale_etag.json");
-
-    #[test]
-    fn real_error_bodies_yield_their_reason_and_class() {
-        let unauth = GoogleError::status(401, UNAUTHORIZED);
-        assert!(matches!(&unauth, GoogleError::Status { reason: Some(r), .. } if r == "authError"));
-        assert_eq!(unauth.failure_class(), FailureClass::Authentication);
-        // Display carries the status, reason, and body.
-        assert!(unauth.to_string().contains("401"));
-        assert!(unauth.to_string().contains("authError"));
-    }
-
-    #[test]
-    fn a_403_is_a_rate_limit_only_when_its_reason_says_so() {
-        // A 403 whose reason is a rate/quota limit throttles (retry with backoff)…
-        let limited = GoogleError::status(403, RATE_LIMIT);
-        assert!(
-            matches!(&limited, GoogleError::Status { reason: Some(r), .. } if r == "rateLimitExceeded")
-        );
-        assert_eq!(limited.failure_class(), FailureClass::RateLimited);
-        // …while a 403 for insufficient scopes is permanent (never retried).
-        let forbidden = GoogleError::status(403, FORBIDDEN);
-        assert_eq!(forbidden.failure_class(), FailureClass::Permanent);
-    }
-
-    #[test]
-    fn an_unknown_label_is_a_permanent_400_not_a_conflict() {
-        // Captured live: `messages.modify` with `addLabelIds:["ALL_MAIL"]` — the synthetic
-        // id this adapter reserves for its All-Mail mailbox — comes back
-        // `400 invalidArgument: Invalid label: ALL_MAIL`. That is what archiving used to
-        // send, and it is why `mutate::move_to` now adds no label for that destination.
-        //
-        // It must classify **Permanent**: no retry fixes a label Gmail does not have, and
-        // the 400 `FAILED_PRECONDITION` → `Conflict` arm (People's stale-etag write) must
-        // not swallow it into a refetch-and-retry loop.
-        let invalid = GoogleError::status(400, INVALID_LABEL);
-        assert!(
-            matches!(&invalid, GoogleError::Status { reason: Some(r), .. } if r == "invalidArgument")
-        );
-        assert_eq!(invalid.failure_class(), FailureClass::Permanent);
-    }
-
-    #[test]
-    fn calendar_410_needs_resync_but_gmail_404_stays_permanent() {
-        // Calendar's expired syncToken → 410 → a full resync.
-        let sync_gone = GoogleError::status(410, SYNC_TOKEN_GONE);
-        assert_eq!(sync_gone.failure_class(), FailureClass::NeedsResync);
-        // Gmail's aged-out historyId → 404, which is *not* globally a resync (a 404 on
-        // a message get just means gone); the fetch layer special-cases the history call
-        // and converts it into the explicit HistoryExpired signal.
-        let history_gone = GoogleError::status(404, HISTORY_GONE);
-        assert_eq!(history_gone.failure_class(), FailureClass::Permanent);
-        let expired = GoogleError::history_expired("startHistoryId too old");
-        assert_eq!(expired.failure_class(), FailureClass::NeedsResync);
-        assert!(expired.to_string().contains("full resync"));
-    }
-
-    #[test]
-    fn people_expired_sync_token_needs_resync_but_a_stale_etag_stays_a_conflict() {
-        // Captured from a client that last synced contacts more than seven days earlier:
-        // the status and code are a stale-etag write's, and only the `ErrorInfo` differs.
-        let expired = GoogleError::status(400, CONTACTS_SYNC_TOKEN_EXPIRED);
-        assert_eq!(expired.failure_class(), FailureClass::NeedsResync);
-        let stale = GoogleError::status(400, CONTACTS_STALE_ETAG);
-        assert_eq!(stale.failure_class(), FailureClass::Conflict);
-    }
-
-    #[test]
-    fn status_codes_map_to_engine_classes() {
-        assert_eq!(
-            GoogleError::status(429, "{}").failure_class(),
-            FailureClass::RateLimited
-        );
-        assert_eq!(
-            GoogleError::status(503, "{}").failure_class(),
-            FailureClass::Retryable
-        );
-        assert_eq!(
-            GoogleError::status(412, "{}").failure_class(),
-            FailureClass::Conflict
-        );
-        assert_eq!(
-            GoogleError::status(409, "{}").failure_class(),
-            FailureClass::Conflict
-        );
-        assert_eq!(
-            GoogleError::status(400, "{}").failure_class(),
-            FailureClass::Permanent
-        );
-    }
-
-    #[test]
-    fn a_body_without_the_envelope_has_no_reason() {
-        assert!(matches!(
-            GoogleError::status(400, "not json at all"),
-            GoogleError::Status { reason: None, .. }
-        ));
-        assert!(matches!(
-            GoogleError::status(500, r#"{"unexpected":true}"#),
-            GoogleError::Status { reason: None, .. }
-        ));
-    }
-
-    #[test]
-    fn protocol_and_json_errors_are_permanent() {
-        let protocol = GoogleError::protocol("response had no messages array");
-        assert_eq!(protocol.failure_class(), FailureClass::Permanent);
-        assert!(protocol.to_string().contains("no messages array"));
-
-        let json: GoogleError = serde_json::from_str::<Value>("{ not json")
-            .unwrap_err()
-            .into();
-        assert_eq!(json.failure_class(), FailureClass::Permanent);
-        assert!(json.to_string().contains("malformed Google JSON"));
-    }
-
-    #[test]
-    fn converts_into_classified_provider_error_with_source() {
-        let provider: ProviderError = GoogleError::status(401, UNAUTHORIZED).into();
-        assert_eq!(provider.class(), FailureClass::Authentication);
-        assert!(std::error::Error::source(&provider).is_some());
-    }
-}
+#[cfg(test)]
+#[path = "error_tests.rs"]
+mod tests;

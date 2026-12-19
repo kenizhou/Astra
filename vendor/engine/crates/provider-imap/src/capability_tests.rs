@@ -187,3 +187,101 @@ fn a_fetch_never_names_more_than_the_message_limit() {
     assert_eq!(caps(YAHOO).within_message_limit(200), 200);
     assert_eq!(caps(&["IMAP4rev1"]).within_message_limit(0), 0);
 }
+
+#[cfg(feature = "import")]
+#[test]
+fn the_largest_message_a_server_takes_is_its_appendlimit() {
+    // RFC 7889: `APPENDLIMIT=<n>` holds for every mailbox. A bare `APPENDLIMIT` says only that
+    // limits differ per mailbox (asked through `STATUS`), so it states no account-wide size.
+    assert_eq!(caps(YAHOO).append_limit(), Some(41_697_280));
+    assert_eq!(caps(&["IMAP4rev1", "APPENDLIMIT"]).append_limit(), None);
+    assert_eq!(caps(&["IMAP4rev1"]).append_limit(), None);
+}
+
+#[test]
+fn a_role_on_create_is_had_only_where_advertised_on_either_dialect() {
+    // RFC 6154 §3: a client MUST NOT send `CREATE … (USE …)` unless the server advertises
+    // `CREATE-SPECIAL-USE`, which is a capability apart from `SPECIAL-USE`. RFC 9051 folds in
+    // only SPECIAL-USE's list of attributes (Appendix E item 2), and its `CREATE` takes no
+    // parameters (§9, `create`), so a rev2 session has it no more than a rev1 one. The
+    // parameter changes nothing the server sends unbidden, so there is nothing to `ENABLE`.
+    assert!(!Extension::CreateSpecialUse.folded_into_rev2());
+    assert!(!Extension::CreateSpecialUse.needs_enable());
+    assert_eq!(Extension::CreateSpecialUse.atom(), "CREATE-SPECIAL-USE");
+
+    let mut rev2 = caps(&["IMAP4rev2", "SPECIAL-USE"]);
+    rev2.confirm_enabled(&["IMAP4rev2".to_owned()]);
+    assert!(rev2.has(Extension::SpecialUse));
+    assert!(!rev2.has(Extension::CreateSpecialUse));
+    assert!(!caps(&["IMAP4rev1", "SPECIAL-USE"]).has(Extension::CreateSpecialUse));
+    assert!(caps(&["IMAP4rev1", "CREATE-SPECIAL-USE"]).has(Extension::CreateSpecialUse));
+    assert!(
+        !caps(&["IMAP4rev1", "CREATE-SPECIAL-USE"])
+            .enable_arguments()
+            .contains(&"CREATE-SPECIAL-USE")
+    );
+}
+
+#[test]
+fn a_create_may_give_a_role_only_where_it_is_advertised_and_roles_can_be_read_back() {
+    assert!(caps(&["IMAP4rev1", "SPECIAL-USE", "CREATE-SPECIAL-USE"]).may_create_with_role());
+    // Advertised, but no role could be read back to tell a retry or confirm the role.
+    assert!(!caps(&["IMAP4rev1", "CREATE-SPECIAL-USE"]).may_create_with_role());
+    // rev2 makes the role attributes base `LIST` data (RFC 9051 §7.3.1).
+    let mut rev2 = caps(&["IMAP4rev2", "CREATE-SPECIAL-USE"]);
+    rev2.confirm_enabled(&["IMAP4rev2".to_owned()]);
+    assert!(rev2.may_create_with_role());
+    // Roles listed, none settable (Dovecot's capability).
+    assert!(!caps(&["IMAP4rev1", "SPECIAL-USE"]).may_create_with_role());
+}
+
+#[test]
+fn a_server_search_needs_sort_esort_esearch_and_a_non_synchronizing_literal() {
+    let all = ["SORT", "ESORT", "ESEARCH", "LITERAL+"];
+    assert_eq!(caps(&all).mail_search(), Some(Literals::Plus));
+    for missing in 0..all.len() {
+        let mut have = all.to_vec();
+        have.remove(missing);
+        assert_eq!(caps(&have).mail_search(), None, "without {}", all[missing]);
+    }
+    assert_eq!(
+        caps(&["SORT", "ESORT", "ESEARCH", "LITERAL-"]).mail_search(),
+        Some(Literals::Minus)
+    );
+    // Both: the one with no length limit.
+    assert_eq!(
+        caps(&["SORT", "ESORT", "ESEARCH", "LITERAL-", "LITERAL+"]).mail_search(),
+        Some(Literals::Plus)
+    );
+}
+
+#[test]
+fn rev2_folds_in_esearch_and_literal_minus_but_not_sort() {
+    // RFC 9051 Appendix E item 3: `ESEARCH` and `LITERAL-` are base protocol. `SORT` and
+    // `ESORT` are not, so a rev2 server that names neither offers no search.
+    let mut session = caps(&["IMAP4rev2", "IMAP4rev1", "SORT", "ESORT"]);
+    assert_eq!(session.mail_search(), None);
+    session.confirm_enabled(&["IMAP4rev2".to_owned()]);
+    assert_eq!(session.mail_search(), Some(Literals::Minus));
+    assert!(
+        caps(&["IMAP4rev2", "SORT", "ESORT"])
+            .mail_search()
+            .is_none()
+    );
+    let mut bare = caps(&["IMAP4rev2"]);
+    bare.confirm_enabled(&["IMAP4rev2".to_owned()]);
+    assert!(!bare.has(Extension::Sort) && bare.has(Extension::Esearch));
+}
+
+#[test]
+fn the_new_extensions_need_no_enable() {
+    let session = caps(&[
+        "IMAP4rev2",
+        "SORT",
+        "ESORT",
+        "ESEARCH",
+        "LITERAL+",
+        "LITERAL-",
+    ]);
+    assert_eq!(session.enable_arguments(), ["IMAP4rev2"]);
+}

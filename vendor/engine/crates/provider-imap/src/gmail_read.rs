@@ -6,14 +6,14 @@
 //! would file one message's state under another's id.
 
 use engine_core::ids::MailboxId;
-use engine_provider::{ProviderError, ProviderResult};
+use engine_provider::{MessageDetail, ProviderError, ProviderResult};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     error::ImapResult,
     gmail::{GmailFolderState, GmailMessage, GmailQuery, GmailState},
     mail::message_from_fetch,
-    metadata_fetch::FETCH_ITEMS,
+    metadata_fetch::fetch_items,
     parse::FetchRow,
     sync::uid_set_spec,
     transport::Connection,
@@ -23,7 +23,7 @@ use crate::{
 /// What a state read asks for: enough to know where a message is filed and what it is marked.
 const STATE_ITEMS: &str = "UID FLAGS X-GM-MSGID X-GM-THRID X-GM-LABELS";
 
-/// The Gmail items a metadata read adds to [`FETCH_ITEMS`].
+/// The Gmail items a metadata read adds to [`fetch_items`].
 const GMAIL_ITEMS: &str = "X-GM-MSGID X-GM-THRID X-GM-LABELS";
 
 /// UIDs per metadata `FETCH`, lowered to a server's `MESSAGELIMIT` where it states one.
@@ -117,6 +117,12 @@ where
     if let Some(since) = query.since {
         criteria.push(format!("SINCE {}", format_imap_date(since)));
     }
+    if let Some(before) = query.before {
+        criteria.push(format!("BEFORE {}", format_imap_date(before)));
+    }
+    if let Some(label) = &query.label {
+        criteria.push(format!("X-GM-LABELS {}", quote(label)));
+    }
     if let Some(raw) = &query.raw {
         criteria.push(format!("X-GM-RAW {}", quote(raw)));
     }
@@ -137,11 +143,12 @@ pub(crate) async fn messages<S>(
     folder: &MailboxId,
     validity: u32,
     uids: &[u32],
+    detail: MessageDetail,
 ) -> ImapResult<Vec<GmailMessage>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let items = format!("{FETCH_ITEMS} {GMAIL_ITEMS}");
+    let items = format!("{} {GMAIL_ITEMS}", fetch_items(detail));
     let utf7 = connection.negotiated.names_are_modified_utf7();
     let mut out = Vec::with_capacity(uids.len());
     for set in batches(
@@ -149,18 +156,10 @@ where
         connection.negotiated.within_message_limit(FETCH_BATCH),
     ) {
         let mut rows = connection.uid_fetch(&set, &items).await?;
-        connection.settle_attachments(&mut rows).await?;
+        connection.settle_attachments(&mut rows, detail).await?;
         out.extend(rows.into_iter().filter_map(|row| {
             let message = message_from_fetch(&row, folder, validity);
-            let date = row
-                .envelope
-                .as_ref()
-                .and_then(|envelope| envelope.date.clone());
-            state_of(row, utf7).map(|state| GmailMessage {
-                state,
-                message,
-                date,
-            })
+            state_of(row, utf7).map(|state| GmailMessage { state, message })
         }));
     }
     Ok(out)

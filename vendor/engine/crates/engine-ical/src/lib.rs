@@ -27,12 +27,17 @@
 //! host, in another adapter — would be a second attack surface over the same hostile
 //! input, so callers get this one rather than writing their own.
 
+mod alarm;
 mod build;
 mod component;
 mod conference_write;
 mod error;
 mod event;
+mod export;
+mod export_vevent;
 mod format;
+mod free_busy;
+mod import;
 mod lines;
 mod party;
 mod patch;
@@ -41,6 +46,7 @@ mod recurrence;
 mod scheduling_write;
 mod unfold;
 mod value;
+mod vtimezone;
 
 // The create-path serializer: how a transport renders the neutral `EventDraft`.
 pub use build::build_event_ical;
@@ -53,7 +59,16 @@ use engine_core::{
     time::UtcDateTime,
 };
 pub use error::IcalError;
+// Writing a whole event out, for a source that holds no iCalendar of its own.
+pub use export::{EventIcal, ical_document, serialize_event};
+pub use free_busy::{FreeBusyReply, build_free_busy_request, parse_free_busy_reply};
+pub use recur::parse_series_rrule;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fidelity;
 use event::{event_from_vevent, vevent_uid};
+// Storing an object as it was, telling nobody (`CalendarImporter`, behind `engine-provider`'s
+// `import` feature): the iCalendar half, so no adapter re-implements it.
+pub use import::{ImportObject, import_object, object_uid};
 // The fold-aware line-surgery engine: the one implementation of "rewrite this content
 // line, leave every other byte alone", shared by the structural patcher and the CalDAV
 // `imip` RSVP primitive.

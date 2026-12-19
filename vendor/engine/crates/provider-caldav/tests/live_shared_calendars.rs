@@ -16,7 +16,7 @@ use engine_core::{
     sync::{SearchDomain, SyncUpdate},
 };
 use engine_provider::{
-    CalendarUserAddresses, CalendarWrites, Provider, SharedAccount, SharedAccounts,
+    CalendarSync, CalendarUserAddresses, CalendarWrites, Provider, SharedAccount, SharedAccounts,
 };
 use provider_caldav::{CalDavConfig, CalDavProvider, Credentials};
 use stalwart_harness::{
@@ -25,6 +25,15 @@ use stalwart_harness::{
 };
 
 const USER: &str = "alice@test.local";
+
+/// The window an event fetch names: CalDAV reads a calendar whole and ignores it.
+fn whole() -> engine_core::time::Horizon {
+    engine_core::time::Horizon::new(
+        "2000-01-01T00:00:00Z".parse().unwrap(),
+        "2100-01-01T00:00:00Z".parse().unwrap(),
+    )
+    .unwrap()
+}
 
 fn account() -> AccountId {
     AccountId::try_from("live-caldav-shared").unwrap()
@@ -94,7 +103,7 @@ async fn calendars(provider: &CalDavProvider) -> Vec<Calendar> {
 
 async fn events(provider: &CalDavProvider, calendar: &Calendar) -> Vec<Event> {
     let SyncUpdate::Snapshot { objects, .. } = provider
-        .sync_events(&account(), &calendar.id, None)
+        .sync_events(&account(), &calendar.id, None, whole())
         .await
         .expect("sync events")
         .update
@@ -165,8 +174,8 @@ async fn the_shared_stores_are_found_and_open_as_their_owners(server: Server) {
 
     // Alice's own home: what lives in it has no owner, whatever the server says of an in-home
     // share (SabreDAV names the sharee, alice, as `bob-readonly`'s). Stalwart also lists the
-    // calendars shared with her there, each a collection of its owner's home, and each says
-    // whose it is.
+    // calendars shared with her there (STALWART-14), each a collection of its owner's home, and
+    // each says whose it is.
     for calendar in calendars(&own).await {
         let id = calendar.id.as_str().replace("%40", "@");
         match [CALENDAR_SHARE_OWNER, SHARED_GROUP_ACCOUNT]
@@ -176,6 +185,15 @@ async fn the_shared_stores_are_found_and_open_as_their_owners(server: Server) {
             Some(owner) => assert_eq!(calendar.owner.as_deref(), Some(owner), "{calendar:?}"),
             None => assert_eq!(calendar.owner, None, "{calendar:?}"),
         }
+        // Provenance: a calendar in another's home is shared; in the account's own, one it may
+        // not write is a share too (SabreDAV's `bob-readonly`), the rest are its own.
+        let shared = calendar.owner.is_some() || !calendar.access.may_write;
+        let want = if shared {
+            engine_core::calendar::CalendarProvenance::Shared
+        } else {
+            engine_core::calendar::CalendarProvenance::Own
+        };
+        assert_eq!(calendar.provenance, want, "{calendar:?}");
     }
 }
 
@@ -192,8 +210,9 @@ async fn stalwart_shared_calendar_stores() {
         .bound(&store(&dave, CALENDAR_SHARE_OWNER).handle)
         .await;
     assert_eq!(calendars(&bound).await[0].name, SHARED_CALENDAR_NAME);
-    // Stalwart also lists the calendars shared with alice in her own home, so its harness
-    // proves the read-only half of `DAV:current-user-privilege-set` too: dave's, seen there.
+    // Stalwart also lists the calendars shared with alice in her own home (STALWART-14), so its
+    // harness proves the read-only half of `DAV:current-user-privilege-set` too: dave's, seen
+    // there.
     let in_own_home = calendars(&own)
         .await
         .into_iter()

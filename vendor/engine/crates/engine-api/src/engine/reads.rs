@@ -162,8 +162,7 @@ impl Engine {
         }
         let mut messages = Vec::with_capacity(content.len());
         for content in content {
-            // `remove`, not `get`: a second payload for a key already composed is the same
-            // message read out of the other scope holding it (see above).
+            // `remove`, not `get`: a later payload for the key is that message in another scope.
             let Some(row) = rows.remove(content.id.key()) else {
                 continue;
             };
@@ -177,6 +176,7 @@ impl Engine {
                 StoredState {
                     mailboxes,
                     keywords: row.keywords.into_iter().collect(),
+                    categories: row.categories.into_iter().collect(),
                     // The row's thread id can only be the engine's own — a provider-assigned one
                     // rides the payload, and `from_parts` prefers it.
                     thread: row.mail.thread_id.map(ThreadRef::derived),
@@ -206,7 +206,8 @@ impl Engine {
     /// answer per account merged by the host. Messages with no known date sort last, entering the
     /// window only if dated ones do not fill it. Pair with [`Engine::mail_on_threads`] to pull a
     /// shown conversation's older members and [`Engine::mail_by_keys`] to resolve a specific
-    /// message the window omits.
+    /// message the window omits. **Not a folder's list** (a quiet folder can be absent from it):
+    /// read one folder, or a unified inbox, with [`Engine::mailbox_window`].
     ///
     /// # Errors
     ///
@@ -311,17 +312,16 @@ impl Engine {
             if wanted.is_empty() {
                 break;
             }
-            // One key is resolved once and then dropped from `wanted`, so a later scope is
-            // never probed for it. A key can genuinely be in two scopes — a Graph move keeps
-            // the immutable id, so the source and destination folders both hold it until the
-            // source's delta reports the removal — but the payload is the message's immutable
-            // half and is the same bytes in either, and `compose` picks the live row.
-            for key in wanted.iter().cloned().collect::<Vec<_>>() {
-                if let Some(payload) = self.store.object_payload(&scope, &key).await? {
-                    content
-                        .push(serde_json::from_value(payload).map_err(|err| decode_error(&err))?);
-                    wanted.remove(&key);
-                }
+            // One batched read per scope (not a probe per key and scope). A key is resolved once
+            // and then dropped from `wanted`, so a later scope is never asked for it. A key can
+            // genuinely be in two scopes — a Graph move keeps the immutable id, so the source
+            // and destination folders both hold it until the source's delta reports the removal
+            // — but the payload is the message's immutable half and is the same bytes in
+            // either, and `compose` picks the live row.
+            let asked: Vec<ProviderKey> = wanted.iter().cloned().collect();
+            for (key, payload) in self.store.object_payloads(&scope, &asked).await? {
+                content.push(serde_json::from_value(payload).map_err(|err| decode_error(&err))?);
+                wanted.remove(&key);
             }
         }
         self.compose(account, content).await

@@ -98,7 +98,7 @@ pub(crate) fn fetch_batch<'a>(
                 }
                 Err(err) if held_back(&err) => {
                     for (index, _blob) in call {
-                        yield (index, Err(ProviderError::new(err.class(), err.to_string())));
+                        yield (index, Err(err.reworded(err.to_string())));
                     }
                 }
                 Err(_) => alone.extend(call.into_iter().map(|(index, _blob)| index)),
@@ -196,7 +196,7 @@ async fn blob_get(
         if let Some(raw) = data.remove(blob) {
             outcomes.insert(*index, Ok(raw));
         } else if gone.contains(blob) {
-            let err = JmapError::protocol(format!("blob {blob} not found"));
+            let err = JmapError::protocol("a blob asked for was not found");
             outcomes.insert(
                 *index,
                 Err(ProviderError::new(FailureClass::Permanent, err.to_string())),

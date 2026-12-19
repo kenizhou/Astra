@@ -1,11 +1,12 @@
 //! A provider bound to a shared store's principal (`CalDavConfig::with_shared_account`), over
-//! the captured answers of the Stalwart harness for dave's calendar-only share.
+//! the captured answers of the Stalwart harness for dave's share, which holds no mail.
 
 use std::sync::Arc;
 
-use engine_core::{ids::AccountId, sync::SyncUpdate};
+use engine_core::{calendar::CalendarProvenance, ids::AccountId, sync::SyncUpdate};
 use engine_provider::{
-    CalendarUserAddresses, CalendarWrites, IgnoreConnectSteps, Provider, SharedAccounts,
+    CalendarSync, CalendarUserAddresses, CalendarWrites, IgnoreConnectSteps, Provider,
+    SharedAccounts,
 };
 
 use crate::{
@@ -93,6 +94,28 @@ async fn a_calendar_in_the_bound_store_names_its_owner_and_its_rights() {
     assert_eq!(objects[0].name, "Dave Shared");
     assert_eq!(objects[0].owner.as_deref(), Some("dave@test.local"));
     assert!(!objects[0].access.may_write);
+    assert_eq!(objects[0].provenance, CalendarProvenance::Shared);
+}
+
+/// What the account may write does not make a calendar its own: one in another principal's
+/// home is shared, owner named by the listing.
+#[tokio::test]
+async fn a_calendar_in_anothers_home_is_shared_even_where_the_account_may_write() {
+    let writable = fixture("shared-home-stalwart-dave.xml").replace(
+        "<D:privilege><D:read/></D:privilege><D:privilege><D:read-current-user-privilege-set/>",
+        "<D:privilege><D:all/></D:privilege><D:privilege><D:read-current-user-privilege-set/>",
+    );
+    let (provider, _) = bound_to_dave(vec![
+        ok(&writable),
+        ok(&fixture("shared-principal-stalwart-dave.xml")),
+    ])
+    .await;
+    let listing = provider.sync_calendars(&account(), None).await.unwrap();
+    let SyncUpdate::Snapshot { objects, .. } = listing.sync.update else {
+        panic!("a snapshot");
+    };
+    assert!(objects[0].access.may_write, "{objects:?}");
+    assert_eq!(objects[0].provenance, CalendarProvenance::Shared);
 }
 
 #[tokio::test]

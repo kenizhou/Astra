@@ -99,7 +99,7 @@ These were confirmed before/with implementation; do not relitigate without cause
   **A bump is its own PR.** The pin decides what *every* live test in this repo is
   evidence about, so it must not ride along inside a change that is really about
   something else — a provider fix and a server change landing together leave neither
-  attributable. Currently pinned: **v1.0.2**. What a bump owes:
+  attributable. Currently pinned: **v1.2.1**. What a bump owes:
 
   1. Re-resolve the **index** digest (`docker buildx imagetools inspect
      stalwartlabs/stalwart:<tag>` → the top-level `Digest:`, not a per-platform one, or
@@ -117,6 +117,36 @@ These were confirmed before/with implementation; do not relitigate without cause
      Stalwart's — `provider-jmap` had simply never sent `sendSchedulingMessages`, and two
      version bumps were taken partly in the hope of fixing a defect that did not exist
      (#102).
+
+  **The v1.0.2 → v1.2.1 bump** (through v1.0.3, v1.1.0–1 and v1.2.0). Every release note was
+  read. The entrypoint's fields kept their names, and a volume first started on v1.0.2 gains the
+  permissions later releases add to the default roles (`STALWART_UPDATE_ROLE_PERMISSIONS`; CI
+  always starts empty). What changed for this repo:
+
+  - **The reply's Sieve script** is `managed` from v1.2.0 (it was `vacation`), holds the
+    account's server-side rules (`x:MailRule`) too, and keeps a reply switched off under
+    `if false`. The engine learned both shapes in the change below this one (the design note's
+    "Settled for Stalwart 1.2"); on v1.0.2 the same suites still pass.
+  - **`maxSizeScript` is 524,288 bytes** (102,400 before). The ManageSieve size test now writes
+    over 600 KB; `HAVESPACE` still answers `OK` whatever the size (STALWART-10).
+  - **A raw `Content-Type` on a body part is refused** (`invalidProperties`, v1.1.0), with or
+    without `type`, where it was accepted and duplicated. No shape carries iMIP's `method=`, so
+    JMAP still refuses to send a scheduling message (`live_imip.rs`).
+  - **Three departures resolved**: an invalid script is `invalidSieve` (STALWART-5), a `require`
+    of an extension the server does not know is refused (STALWART-8), and a card created without
+    a `uid` is given one (STALWART-11). Their live tests now pin the RFC's answer; the engine's
+    tolerance of the old answers stays, for servers not yet upgraded.
+
+  Read, and needing no change here: the IMAP `IDLE` and `EXISTS` ordering
+  fixes, `Mailbox/changes` on a new account, `/get` listing a repeated id once, draft saves no
+  longer pushed as new mail, `EmailSubmission` to non-public TLDs, the Exchange protocols and
+  MDN (RFC 9007), calendar availability, passkeys and the new OAuth scopes. The shipped
+  per-account limits are unchanged (1,000 signed-in requests and 2,000 IMAP commands a minute).
+
+  `live_concurrency`'s rate arm cannot meet its rate on a Windows host, whose timer paces the
+  400/s block at about 80/s, so there it refused nothing on v1.2.1; a burst of 2,400
+  unpaced requests against the shipped limit drew 1,514 `429`s on v1.2.1. CI's Linux run is the
+  evidence.
 
   **The v0.16.24 → v1.0.2 bump** (through v0.16.25–27 and v1.0.0–1). v1 is a major release
   with a new database layout and a renamed settings schema; neither touches the harness beyond
@@ -187,9 +217,8 @@ These were confirmed before/with implementation; do not relitigate without cause
   - `Calendar/get` with `properties` omitted now returns `isVisible`,
     `includeInAvailability`, `shareWith` and the two `defaultAlerts*` maps as well
     (`AddressBook/get` gains `shareWith`) — the v0.16.21 "return every property" fix. The
-    neutral `Calendar` already has an `is_visible` field that **no** provider populates, so
-    this is newly-available data rather than a defect; tracked separately, because filling it
-    is a cross-provider question, not a JMAP one.
+    neutral `Calendar`'s `is_visible` is now filled from `isVisible` (and from Google's
+    `selected`/`hidden`; the survey is in `calendar-semantics.md` → "A calendar's visibility").
   - A `CalendarEvent/set` carrying JSCalendar `version` went from `invalidProperties` to
     accepted-and-silently-dropped. The "do not send it" conclusion is unchanged (`jmap.md`).
 
@@ -255,10 +284,11 @@ and the cross-compile build.
 | Account | Holds | Used for |
 | --- | --- | --- |
 | `alice@test.local` | **the whole shared seed** (mail, calendar, contacts) | every read/sync/write suite; several assert its exact mailbox and calendar counts |
-| `bob@test.local` | nothing | scratch: the SMTP recipient in the submission tests, the **organizer** in the scheduling suite, and the **grantor** of the read-only share below |
-| `carol@test.local` | nothing | scratch: the **attendee** in the scheduling suite |
-| `dave@test.local` | one calendar, `Dave Shared`, with one event | the **calendar-only** grantor: shares that calendar with Alice read-only, and no mail |
-| `support@test.local` | `12-shared.eml` in its INBOX, `support-rota.ics` in its calendar | a **group** principal — a mailbox with no credentials of its own, which Alice belongs to |
+| `bob@test.local` | nothing | scratch: the SMTP recipient in the submission tests, the **organizer** in the scheduling suite, the **grantor** of the read-only share below, the home of the calendar import suite's scratch calendar (made and removed by each run), and the dated mail the mailbox-window suites plant (`Harness::plant_dated_email_as`) and remove again |
+| `carol@test.local` | nothing | scratch: the **attendee** in the scheduling suite, the import target of `provider-imap`'s and `provider-jmap`'s live import suites, which delete the folders they make, and the account whose out-of-office reply and Sieve scripts `provider-jmap`'s `live_vacation`, `live_rules` and `live_rules_reply`, and `provider-imap`'s ManageSieve suites (`managesieve::live_tests`, `live_provider_tests`, `live_reply_html_tests`, over port 14190), write and then restore (one test function each, so the binaries, which Cargo runs one after another, never touch her scripts at once; the ManageSieve tests share one binary and take a lock, `ONE_AT_A_TIME`); `live_rules_reply` and `live_reply_html_tests` deliver mail to her from Bob, and Bob receives her replies, both removed afterwards by a run marker |
+| `dave@test.local` | one calendar, `Dave Shared`, with one event; one address book, `Dave Shared Contacts`, with one card | the grantor **without mail**: shares that calendar and that address book with Alice read-only |
+| `support@test.local` | `12-shared.eml` in its INBOX, `support-rota.ics` in its calendar, `support-contact.vcf` in its address book | a **group** principal — a mailbox with no credentials of its own, which Alice belongs to |
+| `13-idle.eml`           | `Idle` (**APPEND**ed)        | The IDLE push test's own message. It is left flagged or not, depending on when the watcher reports, so it must share its flags with nothing. |
 
 `Harness::scratch` exposes the two scratch accounts as a pair. They exist because
 some server behaviour cannot be observed without writing to a mailbox: RFC 6638
@@ -268,6 +298,10 @@ exchange through Alice would push her INBOX permanently over the exact count the
 mail suites assert, so the whole two-party exchange happens between Bob and Carol,
 where nothing counts what is delivered. Prefer a scratch account over relaxing an
 assertion on the seeded one.
+
+Mail older than a sync window cannot be seeded by `APPEND` (the seeder stamps the moment of
+seeding), so a depth test plants it in a scratch account over JMAP with the `receivedAt` it
+needs, which Stalwart also serves as the IMAP `INTERNALDATE`, and removes it when it ends.
 
 ### The shared-mailbox fixture: two shares, deliberately unequal
 
@@ -304,12 +338,12 @@ shares with the same owners, so the IMAP contract runs against both (`docker/dov
 The stores Alice can reach besides her own differ in **what** they hold, because a client
 cannot learn that from the session:
 
-| Store | Mail | Calendars |
-| --- | --- | --- |
-| `support@` (group) | every right | its calendar, every right, `support-rota.ics` |
-| bob | `lr` on his INBOX | none — his calendar home answers `403` |
-| dave | none | `Dave Shared`, read-only (JMAP `shareWith` set as dave in `seed.sh`), `dave-shared.ics` |
-| carol | none | none — not in Alice's session at all |
+| Store | Mail | Calendars | Address books |
+| --- | --- | --- | --- |
+| `support@` (group) | every right | its calendar, every right, `support-rota.ics` | its default book, every right, `support-contact.vcf` |
+| bob | `lr` on his INBOX | none — his calendar home answers `403` | none — his address-book home answers `403` |
+| dave | none | `Dave Shared`, read-only (JMAP `shareWith` set as dave in `seed.sh`), `dave-shared.ics` | `Dave Shared Contacts`, read-only (`shareWith` as dave), `dave-contact.vcf` |
+| carol | none | none — not in Alice's session at all | none |
 
 What `smoke_shared_stores.rs` pins, both directions each:
 
@@ -326,10 +360,35 @@ What `smoke_shared_stores.rs` pins, both directions each:
   `principal-collection-set` is `/dav/pal/`, and a Depth-1 `PROPFIND` there lists every
   principal she holds *any* share from (bob for his INBOX included, carol not). Their homes
   answer `403` for bob and carol and `207` for dave and the group. A shared home lists only
-  the collections shared from it, each naming its owner in `DAV:owner`.
+  the collections shared from it, each naming its owner in `DAV:owner`. Address-book homes
+  answer alike, and Alice's own address-book home **also lists** the group's book and dave's
+  shared one, as her calendar home lists the shared calendars.
 
 The SabreDAV fixture carries the same two stores as calendar-proxy delegations, which
 Stalwart does not implement (`docker/sabredav/README.md`).
+
+## Mail submitted to port 25 lands in the INBOX (#108)
+
+A message a test submits over the plaintext SMTP port is, to Stalwart, an unauthenticated one from
+a remote server. The harness has no DNS, so with Stalwart's defaults every such message (a) waited
+out three 12 s DNS timeouts (SPF on `EHLO` and on `MAIL FROM`, then DMARC), a submission of about
+40 s, and (b) was scored by the spam filter on those failures and filed in **Junk Mail**. The
+`250 Message queued` was true and the INBOX stayed empty; a JMAP `Email/query` without an
+`inMailbox` filter found the message, which is why the reply suites that did so never noticed.
+The queue was never the problem (`x:QueuedMessage` is empty a moment after the `250`; the trace
+shows `Delivery completed`, then `Possible spam message ingested`).
+
+The entrypoint now switches off the SPF, DKIM, DMARC and reverse-IP verifications (`x:SenderAuth`)
+and the inbound spam filter (`x:MtaStageData.enableSpamFilter`), then reloads
+(`deliver_inbound_plainly`). A submission takes under a second and lands in INBOX. Authenticated
+submission on 587/465 skips the sender checks, but the spam filter scored its copy delivered to a
+local account as well: a message alice sends herself used to reach her Junk Mail and now reaches
+her INBOX. **A test that submits mail addresses it to `bob@test.local`, never to the seeded
+account**, whose INBOX later suites count exactly (eight messages). A test that wants a sender-authentication result
+needs its own server. Pinned by `crates/stalwart-harness/tests/smoke_smtp_delivery.rs` (it asks
+the INBOX by mailbox, not the whole account). To see why mail went missing: add an
+`x:Tracer` of `@type` `Stdout` at level `trace` and read `docker compose logs`
+(`x:Trace` is Enterprise-only).
 
 ## Rate limiters are disarmed on purpose
 
@@ -382,10 +441,68 @@ One `live_caldav` run fits in the budget; back-to-back runs did not, and once it
 poll drew `429` (`Retry-After` up to a minute) until the wait timed out with
 `harness ready: Timeout(30s)` — 4 of 5 consecutive runs on v0.16.24 (#333). Polling once per test
 binary would only have moved the failure to the DAV connects, so the fix is the limit. Verified:
-five back-to-back `live_caldav` runs, where the fourth used to fail. `rateLimitAuthenticated`
-(1000/minute) is left as shipped. The smoke test `anonymous_requests_are_not_rationed` sends 150
-unauthenticated requests and fails on a harness started before the change, so a stale container
-says so rather than flaking.
+five back-to-back `live_caldav` runs, where the fourth used to fail. The smoke test
+`anonymous_requests_are_not_rationed` sends 150 unauthenticated requests and fails on a harness
+started before the change, so a stale container says so rather than flaking.
+
+### And so are the per-account limits a migration meets
+
+A migration host copies a whole mailbox into one account, and three of Stalwart's per-account
+limits stop that long before the copy is done. The entrypoint raises them, the same way, and logs
+`raised the per-account request and upload limits`:
+
+| Setting | As shipped (v1.0.2, v1.2.1) | On the harness |
+| --- | --- | --- |
+| `x:Http.rateLimitAuthenticated` | 1,000 signed-in requests a minute per account | 1,000,000 a minute |
+| `x:Jmap.uploadQuota` / `maxUploadCount` | 50 MB or 1,000 blobs per account, counted for an hour (`uploadTtl`), imported or not | 1 TB / 1,000,000 blobs |
+| `x:Imap.rateLimit` | 2,000 commands a minute per account | 1,000,000 a minute |
+
+Measured on v1.0.2 before the change, each limit as one account: request 1,001 of a burst drew
+`429`; the third of three 17.5 MB uploads drew `429 Quota exceeded` with `Retry-After: 3075`; IMAP
+command 2,001 drew `NO [LIMIT] Too many requests, retry in 51 seconds` and the server closed the
+connection, so an `APPEND` per message ends a copy there. After it: 1,500 requests in under
+two seconds, four 20 MB uploads (80 MB), 1,100 small uploads and 2,500 IMAP commands, all
+accepted.
+
+**A settings write needs a reload.** `x:<object>/set` is stored and answered `updated`, but the
+running server keeps enforcing the old value until it restarts or is told to reload
+(`x:Action/set` creating `{"@type": "ReloadSettings"}`). Measured on `rateLimitAuthenticated`, the
+limit cheapest to observe (the others are assumed to behave alike): lowered to 1,000 a minute, it
+let 1,100 requests in three seconds all pass; after the reload, the 1,001st drew `429`. A fresh bootstrap hid this, because it restarts once to bind the STARTTLS
+listeners after the limits are written; a warm start on an older volume does not. So the
+entrypoint ends its settings with `reload_settings`, and `Harness::update_settings` reloads after
+every write.
+
+The per-request limits stay as shipped (`maxUploadSize` 50 MB, `maxConcurrentUploads` and
+`maxConcurrentRequests` 4, `maxRequestSize` 10 MB): the session states them, the engine keeps to them, and a real server
+has them too. The smoke test `per_account_limits_fit_a_migration` sends 1,100 signed-in requests
+as one account and reads the upload quota and the IMAP limit back, so a stale container says so.
+
+`provider-caldav/tests/live_concurrency.rs` measures the server's own rate refusals, so it sets
+`rateLimitAuthenticated` back to 1,000 a minute for its run, through the management API
+(`Harness::set_requests_per_minute`), and raises it again after, pass or fail. It restores the
+known raised value (`stalwart_harness::RAISED_REQUESTS_PER_MINUTE`, which must match the
+entrypoint), never the value it read, and refuses to start on a harness already at 1,000, so a
+killed run cannot make the lowering permanent. It also requires
+that run to have been refused something, so it cannot pass against the raised limit: a run whose
+lowering never applied (the missing reload above) refused nothing up to 400/s and failed there. A
+run killed midway leaves the shipped limit in place; `docker compose restart` raises it again.
+
+### The ban on failed sign-ins is not disarmed
+
+`x:Security`'s **`authBanRate`** bans a client IP after **100 failed sign-ins a day** (v1.0.2,
+`authBanPeriod` unset), and every harness test signs in from `127.0.0.1`, so a ban stops every
+live suite at once. The entrypoint leaves it as shipped, because a test that presents a wrong
+password should cost something visible. Such a test counts its wrong attempts against this budget
+and says so in its header: `provider-imap/tests/live_imap_credential.rs` spends three a run.
+Repeated runs of a wrong-password test belong on the Dovecot harness, which bans nobody.
+`x:BlockedIp/get` with `ids: null` lists the addresses banned so far.
+
+When several worktrees share these servers, take a lock (`flock`) around every live run, reseed
+and `docker compose`, so one checkout's reseed cannot land in the middle of another's run. The
+lock also covers `provider-caldav`'s `live_concurrency`, which lowers the request limit server-wide
+for its run: for about three and a half minutes it binds **every account**, and a migration-size
+run beside it would meet `429` from its 1,001st request in a minute.
 
 ## The seed dataset — and the invariant each fixture protects
 
@@ -422,19 +539,24 @@ asserts eight messages in INBOX):
 
 | Mailbox | Contents | The test that owns it |
 | --- | --- | --- |
-| `QResync` | three **COPY**s of INBOX fixtures | the CONDSTORE/QRESYNC delta test — it re-flags one and expunges another |
-| `Idle` | one **COPY** | the IMAP `IDLE` push test, which flag-toggles it on a second connection (`imap-smtp.md`) |
+| `QResync` | three **COPY**s of INBOX fixtures | the CONDSTORE/QRESYNC delta test — it flags the baseline and expunges a message it plants itself (`Harness::plant_email_in_as`), so it can run again on the same seed |
+| `Idle` | `13-idle.eml` | the IMAP `IDLE` push test, which flag-toggles it on a second connection (`imap-smtp.md`) |
 | `JmapState` + `JmapStateArchive` | `08-jmap-state.eml` | the JMAP state-delta test, which moves it between the two |
 | `JmapSent` | `09-jmap-sent.eml` | the sent-observation test, which moves it into the real Sent collection and back |
 | `Reported` | `10-report-junk.eml`, `11-report-phishing.eml` | the JMAP **and** IMAP report suites — one message each |
 
 Two rules that produced this shape, both learned by breaking them:
 
-- **APPEND, never COPY, when the test will *move* the message.** JMAP models a message in
-  several mailboxes as one `Email` with several `mailboxIds`, so an IMAP `COPY` inside one
-  account adds a mailbox to the existing object rather than minting a second one. Moving
-  "the copy" replaces the shared baseline's `mailboxIds` and drags it out of INBOX and
-  Archive.
+- **APPEND, never COPY, when the test will *move* the message or leave its flags changed.**
+  JMAP models a message in several mailboxes as one `Email` with several `mailboxIds`, so an
+  IMAP `COPY` inside one account adds a mailbox to the existing object rather than minting a
+  second one, and its keywords are that object's. Moving "the copy" replaces the shared
+  baseline's `mailboxIds` and drags it out of INBOX and Archive. Flagging it flags every copy:
+  `Idle` was a COPY of the baseline, and the IDLE test, which stops toggling `\Flagged`
+  whenever its watcher reports, left the baseline flagged on an odd count, so the QRESYNC test
+  (the next binary) failed at "the baseline starts unflagged" (#136). `QResync` is still three
+  COPYs, so its test clears the baseline's flag before it starts and after it ends, panic or
+  not, and leaves INBOX's and Archive's copy as it found them.
 - **One message per test, not one per suite.** Cargo runs the tests in a binary
   concurrently and neither CI job passes `--test-threads=1`, so two tests sharing a
   message read each other's writes. `Reported` holds two for exactly this reason — the
@@ -472,6 +594,13 @@ level and `work/`, so they are not in either server's copy of Alice's calendars;
 | `shared/dave-shared.ics` | In dave's `Dave Shared` calendar: a store reached for its calendar alone syncs *its* events. |
 | `shared/support-rota.ics`| In the group's calendar: a writable shared store's events, in none of Alice's calendars. |
 
+Two contact fixtures in `seed/contacts/shared/` go into shared address books the same way:
+
+| Fixture                  | Invariant it protects |
+| ------------------------ | --------------------- |
+| `shared/dave-contact.vcf` | In dave's `Dave Shared Contacts`: a read-only shared book's card (`joris@example.org`), in none of Alice's own books. |
+| `shared/support-contact.vcf` | In the group's default book, written as Alice: a writable shared book's card (`lena@example.org`). |
+
 These map directly onto the requirements in `providers.md` (Stalwart Test Spine)
 and `calendar-semantics.md` (time model, recurrence subset, iTIP/iMIP).
 
@@ -497,6 +626,12 @@ run. Non-negotiable:
   Both read like a broken server. Fix a date when the *client* is what interprets it;
   derive it from today when the *server's* behaviour turns on whether it has passed, and
   when you fix one suite's fixture, grep the others for the same shape.
+- **Tests that share a scratch account need markers no other contains.** The tests of one binary
+  run at once, and a suite that plants mail picks out its own by a subject marker. JMAP's
+  `Email/query` `subject` filter matches substrings, so a residue sweep for `jmapband` can destroy
+  `jmapbandkill`'s mail mid-run, and a `starts_with` check counted that mail as its own: a failure
+  seen on CI only, where the two tests overlapped in time (#393). Give each test a marker that is
+  not a prefix or substring of another's, and match it with the space that follows it.
 - **Readiness, not sleeps.** The compose healthcheck gates on a post-seed marker
   *and* HTTP liveness; `Harness::wait_until_ready` polls `/healthz/live`. Never a
   fixed sleep.

@@ -6,12 +6,12 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use engine_core::sync::{SyncState, SyncUpdate};
-use engine_provider::{ContactSourceSync, ContactsProvider, Provider};
+use engine_provider::{CalendarSync, ContactSourceSync, ContactsProvider, Provider};
 
 use super::{
     JmapProvider,
     bounded_server::{BoundedServer, card, event, mailbox},
-    provider_test_support::account,
+    provider_test_support::{FakeExecutor, account},
 };
 
 const LIMIT: usize = 500;
@@ -33,7 +33,7 @@ async fn an_event_snapshot_larger_than_one_get_arrives_whole() {
     server.seed("CalendarEvent", (0..1203).map(event));
 
     let sync = provider_over(&server)
-        .sync_events(&account(), &any_calendar(), None)
+        .sync_events(&account(), &any_calendar(), None, whole())
         .await
         .unwrap();
 
@@ -56,7 +56,7 @@ async fn a_server_that_caps_its_query_is_paged_to_the_end() {
     server.seed("CalendarEvent", (0..250).map(event));
 
     let sync = provider_over(&server)
-        .sync_events(&account(), &any_calendar(), None)
+        .sync_events(&account(), &any_calendar(), None, whole())
         .await
         .unwrap();
 
@@ -77,7 +77,7 @@ async fn a_destroy_during_the_walk_is_checked_against_a_fresh_listing() {
     let provider = provider_over(&server);
 
     let sync = provider
-        .sync_events(&account(), &any_calendar(), None)
+        .sync_events(&account(), &any_calendar(), None, whole())
         .await
         .unwrap();
 
@@ -94,7 +94,12 @@ async fn a_destroy_during_the_walk_is_checked_against_a_fresh_listing() {
     assert_eq!(server.request_count(), 4, "the walk, then a listing of ids");
 
     let delta = provider
-        .sync_events(&account(), &any_calendar(), Some(&sync.next_cursor))
+        .sync_events(
+            &account(),
+            &any_calendar(),
+            Some(&sync.next_cursor),
+            whole(),
+        )
         .await
         .unwrap();
     let SyncUpdate::Delta { removed, .. } = &delta.update else {
@@ -136,7 +141,7 @@ async fn an_event_delta_larger_than_one_get_arrives_whole() {
     });
 
     let sync = provider_over(&server)
-        .sync_events(&account(), &any_calendar(), Some(&since))
+        .sync_events(&account(), &any_calendar(), Some(&since), whole())
         .await
         .unwrap();
 
@@ -167,7 +172,7 @@ async fn a_paged_delta_keeps_the_last_word_on_each_object() {
     });
 
     let sync = provider_over(&server)
-        .sync_events(&account(), &any_calendar(), Some(&since))
+        .sync_events(&account(), &any_calendar(), Some(&since), whole())
         .await
         .unwrap();
 
@@ -267,7 +272,12 @@ async fn more_changes_without_a_new_state_recovers_with_a_snapshot() {
     let (provider, exec) = super::provider_test_support::recording(vec![stuck, snapshot]);
 
     let sync = provider
-        .sync_events(&account(), &any_calendar(), Some(&SyncState::new("s1")))
+        .sync_events(
+            &account(),
+            &any_calendar(),
+            Some(&SyncState::new("s1")),
+            whole(),
+        )
         .await
         .unwrap();
 
@@ -276,7 +286,121 @@ async fn more_changes_without_a_new_state_recovers_with_a_snapshot() {
     assert_eq!(exec.request_count(), 2);
 }
 
+/// Events and contacts are read whole, not streamed, so a delta that gets stuck past its first
+/// page delivers nothing of it: the pass recovers with a snapshot, and no pass ends short.
+#[tokio::test]
+async fn a_delta_stuck_past_its_first_page_recovers_with_a_snapshot_not_a_short_pass() {
+    let first = serde_json::json!({ "methodResponses": [
+        ["CalendarEvent/changes", { "accountId": "c", "oldState": "s1", "newState": "s2",
+            "hasMoreChanges": true, "created": [], "updated": [], "destroyed": [] }, "0"],
+        ["CalendarEvent/get", { "accountId": "c", "state": "s2", "list": [] }, "1"],
+        ["CalendarEvent/get", { "accountId": "c", "state": "s2", "list": [] }, "2"]
+    ] });
+    let stuck = serde_json::json!({
+        "methodResponses": [["error", { "type": "cannotCalculateChanges" }, "0"]]
+    });
+    let snapshot = serde_json::json!({ "methodResponses": [
+        ["CalendarEvent/query", { "accountId": "c", "queryState": "q1", "ids": [],
+            "position": 0, "total": 0, "canCalculateChanges": false }, "0"],
+        ["CalendarEvent/get", { "accountId": "c", "state": "s3", "list": [] }, "1"]
+    ] });
+    let (provider, _) = super::provider_test_support::recording(vec![first, stuck, snapshot]);
+
+    let sync = provider
+        .sync_events(
+            &account(),
+            &any_calendar(),
+            Some(&SyncState::new("s1")),
+            whole(),
+        )
+        .await
+        .unwrap();
+
+    assert!(sync.update.is_snapshot(), "{:?}", sync.update);
+    assert_eq!(sync.next_cursor.as_str(), "s3");
+}
+
+/// The same for contacts: the first page's changes are not delivered, the snapshot is.
+#[tokio::test]
+async fn a_contact_delta_stuck_past_its_first_page_recovers_with_a_snapshot() {
+    let first = serde_json::json!({ "methodResponses": [
+        ["ContactCard/changes", { "accountId": "c", "oldState": "s1", "newState": "s2",
+            "hasMoreChanges": true, "created": [], "updated": [], "destroyed": [] }, "0"],
+        ["ContactCard/get", { "accountId": "c", "state": "s2", "list": [] }, "1"],
+        ["ContactCard/get", { "accountId": "c", "state": "s2", "list": [] }, "2"]
+    ] });
+    let stuck = serde_json::json!({
+        "methodResponses": [["error", { "type": "cannotCalculateChanges" }, "0"]]
+    });
+    let snapshot = serde_json::json!({ "methodResponses": [
+        ["ContactCard/query", { "accountId": "c", "queryState": "q1", "ids": [],
+            "position": 0, "total": 0, "canCalculateChanges": false }, "0"],
+        ["ContactCard/get", { "accountId": "c", "state": "s3", "list": [] }, "1"]
+    ] });
+    let (provider, _) = super::provider_test_support::recording(vec![first, stuck, snapshot]);
+
+    let ContactSourceSync::Available {
+        sync,
+        cursor_recovered,
+    } = provider
+        .sync_contacts(&account(), Some(&SyncState::new("s1")))
+        .await
+        .unwrap()
+    else {
+        panic!("contacts are available");
+    };
+
+    assert!(
+        cursor_recovered && sync.update.is_snapshot(),
+        "{:?}",
+        sync.update
+    );
+    assert_eq!(sync.next_cursor.as_str(), "s3");
+}
+
 /// JMAP's event state is account-wide, so which calendar asks for it does not matter.
 fn any_calendar() -> engine_core::ids::CalendarId {
     engine_core::ids::CalendarId::try_from("any").unwrap()
+}
+
+/// The window an event fetch names: JMAP reads the account whole and ignores it.
+fn whole() -> engine_core::time::Horizon {
+    engine_core::time::Horizon::new(
+        "2000-01-01T00:00:00Z".parse().unwrap(),
+        "2100-01-01T00:00:00Z".parse().unwrap(),
+    )
+    .unwrap()
+}
+
+/// `Mailbox/get` carries the server's `totalEmails` only when it is not told which properties
+/// to return, so the request must name none. A property list added later for the badge's sake
+/// would silently drop the total, and the canned response would still parse.
+#[tokio::test]
+async fn mailbox_sync_asks_for_every_property() {
+    let response = serde_json::json!({ "methodResponses": [
+        ["Mailbox/query", { "queryState": "q1", "position": 0, "total": 1, "ids": ["m1"] }, "0"],
+        ["Mailbox/get", {
+            "accountId": "c", "state": "s1", "notFound": [],
+            "list": [{ "id": "m1", "name": "Inbox", "role": "inbox",
+                       "totalEmails": 1200, "unreadEmails": 545 }]
+        }, "1"]
+    ] });
+    let exec = Arc::new(FakeExecutor::new(vec![response]));
+    let provider = JmapProvider::with_executor(Box::new(exec.clone()));
+
+    let sync = provider.sync_mailboxes(&account(), None).await.unwrap();
+
+    let request = exec.requests.lock().unwrap()[0].clone();
+    let get = request["methodCalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call[0] == "Mailbox/get")
+        .unwrap_or_else(|| panic!("no Mailbox/get in {request}"));
+    assert!(get[1].get("properties").is_none(), "{request}");
+    let SyncUpdate::Snapshot { objects, .. } = &sync.update else {
+        panic!("a first pass is a snapshot");
+    };
+    assert_eq!(objects[0].total_count, Some(1200));
+    assert_eq!(objects[0].unread_count, Some(545));
 }

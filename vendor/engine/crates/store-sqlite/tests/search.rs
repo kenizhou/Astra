@@ -19,12 +19,16 @@ use engine_search::MailQuery;
 use engine_store::{ApplyBatch, DerivedWrite, LeaseRequest, ManualClock, Store, WorkerId};
 use store_sqlite::SqliteStore;
 
+#[path = "search/address_part.rs"]
+mod address_part;
 #[path = "search/attachment_flag.rs"]
 mod attachment_flag;
 #[path = "search/body.rs"]
 mod body;
 #[path = "search/calendar.rs"]
 mod calendar;
+#[path = "search/labels.rs"]
+mod labels;
 #[path = "search/mail.rs"]
 mod mail;
 

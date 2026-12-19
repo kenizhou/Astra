@@ -14,58 +14,28 @@
 //! expansion comes from the recurrence layer. This keeps the write transaction
 //! short (no expansion under lock).
 
-use core::fmt;
-
 // The full-text row types are defined in engine-core, beside the projection that
 // produces them; they are re-exported here so the store's `DerivedWrite`
 // vocabulary stays discoverable in one place.
 pub use engine_core::search_index::{FtsField, FtsRow};
+// The release an occurrence and its scope's window were expanded under; engine-core owns it
+// so `ExpansionWindow` can carry it.
+pub use engine_core::time::TzdataVersion;
 use engine_core::{
     ids::ProviderKey,
     recipient::RecipientObservation,
     search_index::{
         EventIndexRow, EventParticipantRow, EventProjection, MailAddressRow, MailProjection,
-        MailRefRow, MailRow, MailStateRow, MailThreadRow, MembershipRow,
+        MailRefRow, MailRow, MailStateRow, MailThreadRow, MembershipKind, MembershipRow,
     },
     sync::{SyncObject, SyncState, SyncUpdate},
-    time::UtcDateTime,
+    time::{Horizon, UtcDateTime},
     version::CollectionTag,
     write::PendingOpId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::outbox::PendingOpState;
-
-/// The bundled IANA tzdata release an occurrence was expanded under.
-///
-/// Each materialized occurrence records this so a tzdata-version bump can find
-/// and invalidate exactly the occurrences expanded under an older release, then
-/// re-expand them (`calendar-semantics.md`); occurrences whose zones did not
-/// change stay byte-stable. It is a non-key column — re-expansion updates it in
-/// place. The value is the recurrence layer's bundled tzdb version (e.g.
-/// `"2025b"`, from `jiff-tzdb`); the store treats it as opaque text.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct TzdataVersion(Box<str>);
-
-impl TzdataVersion {
-    /// Wraps a bundled-tzdb version string.
-    #[must_use]
-    pub fn new(version: impl Into<String>) -> Self {
-        Self(version.into().into_boxed_str())
-    }
-
-    /// Returns the version string.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for TzdataVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// One materialized occurrence of a (possibly recurring) event, within the
 /// rolling horizon.
@@ -197,6 +167,33 @@ impl DerivedWrite {
         self.state_changes.push(row);
     }
 
+    /// The messages whose state this write reports, each with the axes of it the server spoke
+    /// for: every axis of a message written whole, and of a state change its keywords plus the
+    /// mailboxes and categories it carries. A queued change to an axis the server did not speak
+    /// for stays as it was shown ([`StateEdit`](engine_core::write::StateEdit)).
+    #[must_use]
+    pub fn state_written(&self) -> Vec<(&ProviderKey, Vec<MembershipKind>)> {
+        let whole = self.messages.iter().map(|row| {
+            let axes = vec![
+                MembershipKind::Keyword,
+                MembershipKind::Mailbox,
+                MembershipKind::Category,
+            ];
+            (&row.key, axes)
+        });
+        let changed = self.state_changes.iter().map(|row| {
+            let mut axes = vec![MembershipKind::Keyword];
+            if row.mailboxes.is_some() {
+                axes.push(MembershipKind::Mailbox);
+            }
+            if row.categories.is_some() {
+                axes.push(MembershipKind::Category);
+            }
+            (&row.key, axes)
+        });
+        whole.chain(changed).collect()
+    }
+
     /// Adds the rows of an event projection ([`engine_core::search_index::project_event`]):
     /// its full-text document, scalar row, participant junctions, and memberships.
     /// Occurrence rows are added separately (they come from recurrence expansion).
@@ -325,9 +322,9 @@ pub struct ApplyBatch<'a, T: SyncObject> {
     /// When the pass that read these objects began reading the server, or `None` for "as of
     /// now".
     ///
-    /// A queued keyword change the server accepted after this instant may be missing from what
+    /// A queued state change the server accepted after this instant may be missing from what
     /// the pass read, so the store keeps showing it over the page
-    /// ([`KeywordEdit`](engine_core::write::KeywordEdit)). Without it, a pass that read a message
+    /// ([`StateEdit`](engine_core::write::StateEdit)). Without it, a pass that read a message
     /// just before the change landed would undo it on screen until the next pass.
     pub observed_from: Option<UtcDateTime>,
     /// The collection's [`CollectionTag`] as the listing read it **before** this pass fetched
@@ -338,6 +335,13 @@ pub struct ApplyBatch<'a, T: SyncObject> {
     /// what is recorded and the next pass fetches it; a tag read afterwards could claim a
     /// change the pass never saw.
     pub collection_tag: Option<&'a CollectionTag>,
+    /// The date window a **windowed** event scope's cursor was opened over, recorded with
+    /// `next_state` and only with it. `None` leaves the recorded window as it is: a delta
+    /// continues the window its cursor was opened over, so only the pass that opened one names it.
+    ///
+    /// Read back by [`StoreRead::fetch_window`](crate::StoreRead::fetch_window): inside it the
+    /// scope holds every event the server has, outside it only what happened to arrive.
+    pub fetch_window: Option<Horizon>,
 }
 
 impl<'a, T: SyncObject> ApplyBatch<'a, T> {
@@ -369,6 +373,7 @@ impl<'a, T: SyncObject> ApplyBatch<'a, T> {
             next_state,
             observed_from: None,
             collection_tag: None,
+            fetch_window: None,
         }
     }
 
@@ -384,6 +389,14 @@ impl<'a, T: SyncObject> ApplyBatch<'a, T> {
     #[must_use]
     pub fn with_collection_tag(mut self, tag: Option<&'a CollectionTag>) -> Self {
         self.collection_tag = tag;
+        self
+    }
+
+    /// Records the window the scope's cursor was opened over
+    /// ([`fetch_window`](Self::fetch_window)).
+    #[must_use]
+    pub fn with_fetch_window(mut self, window: Option<Horizon>) -> Self {
+        self.fetch_window = window;
         self
     }
 

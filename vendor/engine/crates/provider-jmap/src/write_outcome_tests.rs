@@ -23,8 +23,9 @@ use crate::{
     Credentials, JmapConfig, JmapProvider,
     error::JmapError,
     executor::Executor,
-    provider::provider_test_support::{FakeExecutor, account, provider},
-    request::{Request, Response},
+    provider::provider_test_support::{FakeExecutor, account, provider, recording},
+    request::Request,
+    response::Response,
     session::Session,
 };
 
@@ -135,7 +136,12 @@ impl Executor for Refused {
         unreachable!("a create downloads nothing")
     }
 
-    async fn upload(&self, _url: &str, _type: &str, _bytes: &[u8]) -> Result<String, JmapError> {
+    async fn upload(
+        &self,
+        _url: &str,
+        _type: &str,
+        _bytes: &[u8],
+    ) -> Result<engine_core::ids::BlobId, JmapError> {
         unreachable!("a create uploads nothing")
     }
 
@@ -373,3 +379,7 @@ async fn an_event_change_the_answer_never_names_is_unconfirmed() {
         assert!(err.requires_confirmation(), "{arguments}: {err}");
     }
 }
+
+// A create refused for its `uid`: held, or not.
+#[path = "write_uid_tests.rs"]
+mod uid;

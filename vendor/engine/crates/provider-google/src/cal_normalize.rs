@@ -21,9 +21,9 @@
 
 use engine_core::{
     calendar::{
-        Calendar, CalendarAccess, ConferenceService, DetectionSources, Event, EventStatus,
-        FreeBusyStatus, Location, Participant, ParticipantKind, ParticipantRole,
-        ParticipationStatus, Privacy, Recurrence, RecurrenceOverride, add_detected, parse_rrule,
+        Calendar, CalendarAccess, CalendarProvenance, ConferenceService, DetectionSources, Event,
+        EventStatus, FreeBusyStatus, Location, Participant, ParticipantKind, ParticipantRole,
+        ParticipationStatus, Privacy, Recurrence, RecurrenceOverride, add_detected,
     },
     ids::{CalendarId, Uid},
     membership::Memberships,
@@ -31,7 +31,7 @@ use engine_core::{
     time::{CalendarDate, CalendarDateTime, LocalDateTime, TimeZoneId},
     version::{ETag, RevisionTokens},
 };
-use engine_ical::parse_recurrence_dates;
+use engine_ical::{parse_recurrence_dates, parse_series_rrule};
 use serde_json::Value;
 
 use crate::{
@@ -60,6 +60,10 @@ pub(crate) fn calendar_from_json(value: &Value) -> Result<Calendar, GoogleError>
         .filter(|c| !c.is_empty())
         .map(str::to_owned);
     calendar.is_default = bool_field(value, "primary");
+    // `selected` is "whether the calendar content shows up in the calendar UI" (default false:
+    // an unselected entry omits it); `hidden` is sent, as true, only for a calendar hidden from
+    // the list.
+    calendar.is_visible = Some(bool_field(value, "selected") && !bool_field(value, "hidden"));
     // The primary calendar's id is the account's own address.
     if calendar.is_default {
         calendar.owner = opt_str(value, "id").map(str::to_owned);
@@ -67,14 +71,45 @@ pub(crate) fn calendar_from_json(value: &Value) -> Result<Calendar, GoogleError>
     calendar.time_zone = match opt_str(value, "timeZone") {
         Some(zone) => Some(
             TimeZoneId::iana(zone)
-                .map_err(|e| GoogleError::protocol(format!("bad calendar zone {zone:?}: {e}")))?,
+                .map_err(|e| GoogleError::protocol(format!("bad calendar zone: {e}")))?,
         ),
         None => None,
     };
     calendar.access = access_role(opt_str(value, "accessRole"));
+    calendar.provenance = provenance(value);
     calendar.native_conferences = native_conferences(value);
     calendar.revisions = revisions(value);
     Ok(calendar)
+}
+
+/// Whose calendar a `calendarList` entry is to the account (`google.md`, "Calendar
+/// provenance"). Google states it in the calendar's id and the account's `accessRole`:
+///
+/// - `primary`: the account's own;
+/// - `…@import.calendar.google.com`: a calendar added by its `.ics` URL;
+/// - `<name>#<kind>@group.v.calendar.google.com`: one Google makes (`en.dutch#holiday@…`,
+///   `addressbook#contacts@…` for birthdays);
+/// - role `owner`: a calendar the account made (an owner role another user granted looks the same);
+/// - a lesser role: another user's calendar, shared with the account.
+///
+/// An entry with no role keeps the default, the account's own.
+fn provenance(value: &Value) -> CalendarProvenance {
+    let id = opt_str(value, "id").unwrap_or_default();
+    if bool_field(value, "primary") {
+        CalendarProvenance::Own
+    } else if id.ends_with("@import.calendar.google.com") {
+        CalendarProvenance::Subscribed
+    } else if id
+        .strip_suffix("@group.v.calendar.google.com")
+        .is_some_and(|name| name.contains('#'))
+    {
+        CalendarProvenance::Generated
+    } else {
+        match opt_str(value, "accessRole") {
+            None | Some("owner") => CalendarProvenance::Own,
+            Some(_) => CalendarProvenance::Shared,
+        }
+    }
 }
 
 /// The meetings the calendar's server makes itself, from
@@ -176,7 +211,7 @@ pub(crate) fn event_from_json(
     };
     event.created = datetime(value, "created")?;
     event.updated = datetime(value, "updated")?;
-    event.recurrence = recurrence(value)?;
+    event.recurrence = recurrence(value, &event.start)?;
     event.participants = participants(value);
     event.locations = locations(value);
     event.conferences = cal_conference::conferences(value);
@@ -208,17 +243,17 @@ pub(crate) fn parse_endpoint(
         .get(key)
         .ok_or_else(|| GoogleError::protocol(format!("event has no {key}")))?;
     if let Some(date) = opt_str(obj, "date") {
-        let parsed: CalendarDate = parse_date(date)
-            .ok_or_else(|| GoogleError::protocol(format!("bad all-day {key} {date:?}")))?;
+        let parsed: CalendarDate =
+            parse_date(date).ok_or_else(|| GoogleError::protocol(format!("bad all-day {key}")))?;
         return Ok(CalendarDateTime::Date(parsed));
     }
     let raw = req_str(obj, "dateTime")?;
     let local: LocalDateTime = strip_offset(raw)
         .parse()
-        .map_err(|e| GoogleError::protocol(format!("bad {key} dateTime {raw:?}: {e}")))?;
+        .map_err(|e| GoogleError::protocol(format!("bad {key} dateTime: {e}")))?;
     let zone_name = opt_str(obj, "timeZone").or(default_zone).unwrap_or("UTC");
     let zone = TimeZoneId::iana(zone_name)
-        .map_err(|e| GoogleError::protocol(format!("bad IANA zone {zone_name:?}: {e}")))?;
+        .map_err(|e| GoogleError::protocol(format!("bad IANA zone: {e}")))?;
     Ok(CalendarDateTime::Zoned { local, zone })
 }
 
@@ -250,13 +285,13 @@ fn parse_date(s: &str) -> Option<CalendarDate> {
 /// The event's recurrence, read off the `recurrence` array — which is **raw iCalendar
 /// lines**, whatever else the rest of this API is.
 ///
-/// `RRULE`/`EXRULE` go through the shared rule parser; `EXDATE`/`RDATE` become overrides,
-/// which is what they are: a date the series does not produce, or one it produces on top of
-/// the rule. Both are parsed by `engine-ical`, because the engine has one iCalendar parser
-/// and a second one here would eventually disagree with it.
+/// `RRULE`/`EXRULE` go through the shared series rule parser (a UTC `UNTIL` read in the series'
+/// zone); `EXDATE`/`RDATE` become overrides, which is what they are: a date the series does not
+/// produce, or one it produces on top of the rule. Both are parsed by `engine-ical`, because the
+/// engine has one iCalendar parser and a second one here would eventually disagree with it.
 ///
 /// Returns `None` when the event is not recurring.
-fn recurrence(value: &Value) -> Result<Option<Recurrence>, GoogleError> {
+fn recurrence(value: &Value, start: &CalendarDateTime) -> Result<Option<Recurrence>, GoogleError> {
     let lines = value.get("recurrence").and_then(Value::as_array);
     let Some(lines) = lines else {
         return Ok(None);
@@ -265,11 +300,13 @@ fn recurrence(value: &Value) -> Result<Option<Recurrence>, GoogleError> {
     for line in lines.iter().filter_map(Value::as_str) {
         if let Some(rule) = line.strip_prefix("RRULE:") {
             recurrence.rules.push(
-                parse_rrule(rule).map_err(|e| GoogleError::protocol(format!("bad RRULE: {e}")))?,
+                parse_series_rrule(rule, start)
+                    .map_err(|e| GoogleError::protocol(format!("bad RRULE: {e}")))?,
             );
         } else if let Some(rule) = line.strip_prefix("EXRULE:") {
             recurrence.excluded_rules.push(
-                parse_rrule(rule).map_err(|e| GoogleError::protocol(format!("bad EXRULE: {e}")))?,
+                parse_series_rrule(rule, start)
+                    .map_err(|e| GoogleError::protocol(format!("bad EXRULE: {e}")))?,
             );
         } else if starts_with_property(line, "EXDATE") {
             for at in parse_recurrence_dates(line) {
@@ -359,7 +396,11 @@ fn merge_attendee(existing: &mut Participant, entry: Participant) {
 
 /// One Google attendee → a [`Participant`], mapping `optional`/`resource` to a role and
 /// `responseStatus` to a participation status.
-fn attendee_from_json(attendee: &Value, addr: &str, name: Option<String>) -> Participant {
+pub(crate) fn attendee_from_json(
+    attendee: &Value,
+    addr: &str,
+    name: Option<String>,
+) -> Participant {
     let mut participant = Participant::attendee(addr);
     participant.name = name;
     participant.roles = if bool_field(attendee, "optional") {
@@ -409,3 +450,11 @@ fn revisions(value: &Value) -> RevisionTokens {
 #[cfg(test)]
 #[path = "cal_normalize_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cal_visibility_tests.rs"]
+mod visibility_tests;
+
+#[cfg(test)]
+#[path = "cal_provenance_tests.rs"]
+mod provenance_tests;

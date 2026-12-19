@@ -1,10 +1,9 @@
-//! Href arithmetic: the collection href a calendar id names, and the canonical
-//! percent-encoding a minted resource href must use.
+//! Href arithmetic for the strings a server hands over: where discovery starts, where a redirect
+//! leads, how a reference resolves, and the hash a name falls back to.
 //!
-//! Split out of `provider.rs` — these are pure string functions with no transport and no
-//! provider state, and they are where two subtle CalDAV rules live: a collection href
-//! always ends in a slash, and a minted href must be encoded the way the server
-//! canonicalizes it or a later `If-Match`/`DELETE` misses the resource.
+//! What names an object is not decided here. Every id the adapter hands out is a
+//! [`DavHref`](engine_core::dav_href::DavHref), canonical whichever way a server listed it; a
+//! string in this file is one a server issued, followed once and never stored.
 
 use crate::error::CalDavError;
 
@@ -38,6 +37,16 @@ pub(crate) fn redirect_href(current: &str, location: &str) -> Option<String> {
     Some(location.to_owned())
 }
 
+/// Why [`redirect_href`] refused `location`: a hop off TLS, as the insecure credential failure it
+/// is (every discovery request carries the credential), or else a `Location` that does not
+/// resolve.
+pub(crate) fn redirect_refusal(current: &str, location: &str) -> crate::CalDavError {
+    match engine_provider::redirect_off_tls(current, location) {
+        Some(insecure) => insecure.into(),
+        None => crate::CalDavError::protocol(engine_provider::redirect_refused(location)),
+    }
+}
+
 /// Resolves `reference`, an href a response carried, against `at`, the URL of the request
 /// that returned it (RFC 4918 §8.3; RFC 3986 §5).
 ///
@@ -58,67 +67,29 @@ pub(crate) fn resolve_reference(at: &str, reference: &str) -> Result<String, Cal
     }
     base.join(reference)
         .map(String::from)
-        .map_err(|e| CalDavError::protocol(format!("bad href {reference:?}: {e}")))
+        .map_err(|e| CalDavError::protocol(format!("bad href: {e}")))
 }
 
-/// The collection href a calendar id names: the href the listing gave the calendar, ending in
-/// the slash every collection path ends in.
-///
-/// A calendar is named by that href alone, because its event scope and its events are keyed on
-/// the id: a second spelling of one calendar would sync it twice. A bare name is refused.
-///
-/// # Errors
-///
-/// Returns [`CalDavError::Protocol`] when `calendar` is neither an absolute path nor a URL.
-pub(crate) fn collection_href(calendar: &str) -> Result<String, CalDavError> {
-    if calendar.starts_with('/') || calendar.contains("://") {
-        return Ok(with_trailing_slash(calendar));
+/// `sha256-` and the hex SHA-256 of `bytes`: a resource name every schema takes, the same for the
+/// same bytes.
+#[cfg(any(test, feature = "import"))]
+pub(crate) fn hashed_name(bytes: &[u8]) -> String {
+    digest_name(&<sha2::Sha256 as sha2::Digest>::digest(bytes).into())
+}
+
+/// `sha256-` and the hex of `digest`, a SHA-256 already taken: [`hashed_name`]'s form.
+pub(crate) fn digest_name(digest: &[u8; 32]) -> String {
+    let mut name = String::from("sha256-");
+    for byte in digest {
+        name.push(hex_lower(byte >> 4));
+        name.push(hex_lower(byte & 0x0f));
     }
-    Err(CalDavError::protocol(format!(
-        "{calendar:?} is not a calendar's href"
-    )))
+    name
 }
 
-/// Ensures `href` ends with a single trailing slash.
-fn with_trailing_slash(href: &str) -> String {
-    if href.ends_with('/') {
-        href.to_owned()
-    } else {
-        format!("{href}/")
-    }
-}
-
-/// Percent-encodes one URL path segment to its **canonical** form: only RFC 3986
-/// `unreserved` bytes (`ALPHA` / `DIGIT` / `-` / `.` / `_` / `~`) are kept verbatim;
-/// every other byte — including `@`, sub-delims, and path-unsafe bytes — is
-/// `%`-encoded. Encoding everything outside `unreserved` matches how CalDAV servers
-/// store and report resource hrefs (Stalwart returns `@` as `%40`, verified live),
-/// so a minted create href round-trips to the same href the server canonicalizes to
-/// — otherwise a later `If-Match`/`DELETE` against the minted href would miss the
-/// server's differently-encoded resource.
-pub(crate) fn encode_path_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for &byte in segment.as_bytes() {
-        if is_unreserved(byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(hex_upper(byte >> 4));
-            out.push(hex_upper(byte & 0x0f));
-        }
-    }
-    out
-}
-
-/// Whether `byte` is an RFC 3986 `unreserved` character (never percent-encoded;
-/// `%XX` and the literal byte are equivalent only for this set, §2.3).
-fn is_unreserved(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
-}
-
-/// The upper-case hex digit for a 0–15 nibble.
-fn hex_upper(nibble: u8) -> char {
-    char::from_digit(u32::from(nibble), 16).map_or('0', |c| c.to_ascii_uppercase())
+/// The lower-case hex digit for a 0–15 nibble.
+fn hex_lower(nibble: u8) -> char {
+    char::from_digit(u32::from(nibble), 16).unwrap_or('0')
 }
 
 /// `url` with every `%25` that is followed by two hex digits decoded once, so `%2540` becomes
