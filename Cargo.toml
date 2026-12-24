@@ -145,7 +145,7 @@ tar = "0.4"
 dirs = "6"
 # Streaming pull-parser for the Mozilla autoconfig XML autodetect reads; no custom
 # entity expansion, so a hostile document cannot balloon in memory.
-quick-xml = "0.42"
+quick-xml = "0.43"
 # Mozilla's compiled-in Public Suffix List; derives a provider's registrable domain
 # from an MX or server hostname for the autodetect MX fallback.
 psl = "2"
@@ -159,6 +159,6 @@ hickory-resolver = "0.26"
 # below 0.38 and the engine's rusqlite needs 0.38.x, and Cargo allows only
 # one linked sqlite3 per dependency graph. The same version line as the
 # engine so one libsqlite3-sys serves both stores.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # CorrelationId generation: the v4 UUID spelling, as the kylins ledgers use.
 uuid = { version = "1", features = ["v4"] }
