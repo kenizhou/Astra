@@ -193,6 +193,42 @@ each over its own `GraphClient` on the same token. The mail layers:
   link keeps the `$select` it was opened with and does not show it, so the cursor records its
   detail (`mail_cursor`: a full-detail cursor is the link itself, an identity one carries a
   mark), and a listing handed a cursor of another detail starts over as a snapshot.
+- **A stored cursor that holds no link starts its listing over** (`delta_link`), for mail, contacts
+  and calendars. A mail or calendar snapshot that Graph ends without an `@odata.deltaLink` stores a
+  placeholder. A request for a string that is no URL fails before it is sent, as retryable, so
+  Graph can never answer `410` and the listing would fail on every pass
+  (`tests/live_cursor_without_link.rs`). The cost: a folder or calendar that never gets a link is
+  listed whole on every pass, and nothing reports that to the host. A contact pass that ends
+  without a link is an error.
+- **An expired cursor restarts a pass once.** A snapshot that is itself answered `410` ends the
+  pass as `NeedsResync`, for mail, contacts and calendars (`delta_link_tests.rs`, one test each).
+- **What Graph answers to a link it refuses depends on the token.** One it can read but not follow
+  (another listing's, for example) is `410 SyncStateInvalid`, and the listing starts over. One it
+  cannot read (cut short, or a character changed) is `400 BadRequest`, "Badly formed token.", and
+  the listing starts over too, under the same limit of one restart a pass. Measured on a personal
+  Microsoft account, for its mail, calendars and own contacts, which answer alike
+  (`tests/live_refused_cursor.rs`).
+  - **What is matched** (`delta_link::is_refused`): the status, the code and that exact message; the
+    answer holds nothing narrower. The status and code alone would be too wide: `BadRequest` is also
+    what Graph says of a call an account does not support, and a snapshot would hide that. Should
+    Graph reword the message, such a listing fails on every pass; the live test sees it.
+  - **Every other `400` to a stored link stays `Permanent`**, and so does this one to a first
+    listing or to its later pages. Graph says the same of a `$skiptoken` it cannot read.
+  - **A refused later page of a delta**, `410` or this `400`, fails a mail or calendar pass: a
+    restart is only for the first page. Contacts are handed on whole at the end of their pass, so
+    theirs starts over until a page has held a changed card (`refused_page_tests.rs`).
+  - **Organisational contacts and directory users** read a `400` as a permission they lack. This
+    one, to a stored link, restarts them first; if the new listing is refused as well, the source is
+    unavailable. What Graph answers these two to such a token was not measured: another wording
+    still reads as a missing permission.
+  - **A link that lost its whole token is not recovered.** Mail and contacts answer it `200` with a
+    first listing, which is read as a delta, so what was deleted since the last pass stays stored. A
+    calendar answers `400 ErrorInvalidParameter`, since a first listing needs its time window, and
+    fails on every pass.
+  - **Nothing bounds restarts across passes**, after a `410` or this `400`. The refused cursor stays
+    stored until the new listing has ended, so where that fails on a later page, or where Graph
+    refuses each new link in turn, every pass lists the scope from its first page. A sync report
+    says that contacts started over (`cursor_recovered`), and nothing of a mail folder or calendar.
 - **Incremental delta: full objects, except lightweight changes.** Microsoft's
   [delta-query-messages](https://learn.microsoft.com/graph/delta-query-messages)
   guidance says a changed entry is a *full* object — and it is for substantive
@@ -242,11 +278,21 @@ each over its own `GraphClient` on the same token. The mail layers:
   whole-scope `sync_email` drain fetches under. The `chunk_size` knob is the commit
   granularity; the `fetch_batch` knob is each delta page's `odata.maxpagesize` (**Page
   size**, above).
+- **What a snapshot does not prove.** Microsoft documents that a delta answer can lack a change
+  already accepted ("due to replication delays, the changes to the object do not show up
+  immediately", [delta query overview](https://learn.microsoft.com/en-us/graph/delta-query-overview))
+  and that a message delta under a `$filter` "returns only up to 5,000 messages"
+  ([messages](https://learn.microsoft.com/en-us/graph/delta-query-messages)). Neither shows in the
+  answer, so the snapshot's last chunk is marked `with_unproven` and the bridge
+  ends it as `Listed` (`providers.md`), after `LostCheckpoint` when the pass was given a cursor:
+  what was deleted between an expired deltaLink and the start of the snapshot is in no pass.
 - **Keyword/revision mapping.** `isRead`→`$seen`, `isDraft`→`$draft`,
   `flag.flagStatus == "flagged"`→`$flagged`; `internetMessageId` is preserved
   bracket-stripped as a threading hint (never identity); `conversationId`→thread
   provenance; `@odata.etag`→`ETag` and (full `GET` only) `changeKey`→`ChangeKey`
-  revision tokens; `bodyPreview`→the snippet.
+  revision tokens; `bodyPreview`→the snippet. A date, an `internetMessageId` or a `conversationId`
+  that cannot be read is left out (`modeling.md`): a message with no conversation is grouped by its
+  headers. Only an unusable `id` or `parentFolderId` fails the page.
 
 ## Submission (mail send)
 

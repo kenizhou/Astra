@@ -12,7 +12,8 @@ use engine_core::{
     ids::{AccountId, MailboxId, ProviderKey},
     mail::Message,
     search_index::project_state_change,
-    sync::{SyncScope, SyncState, SyncUpdate},
+    sync::{SyncScope, SyncState, SyncUpdate, Widening},
+    time::UtcDateTime,
 };
 use engine_provider::EmailStream;
 use engine_store::{
@@ -55,13 +56,14 @@ where
     S: Store + StoreRead,
     O: SyncObserver,
 {
-    /// Commits `stream` chunk by chunk, stamping each cursor with `stamp`. `widening` marks the
-    /// commits as a widening's for the observer. On an error the lease is still held.
+    /// Commits `stream` chunk by chunk, stamping each cursor with `stamp`. `widening` is the one
+    /// this stream is of, if it is one: it marks the commits for the observer, and dates the mail
+    /// it adds without a readable arrival. On an error the lease is still held.
     pub(crate) async fn drain(
         &mut self,
         mut stream: EmailStream<'_>,
         stamp: &(dyn Fn(SyncState) -> SyncState + Sync),
-        widening: bool,
+        widening: Option<&Widening>,
         timing: &mut SyncTiming,
     ) -> Result<Drained, SyncError> {
         let mut present: BTreeSet<ProviderKey> = BTreeSet::new();
@@ -78,7 +80,7 @@ where
             // now does it speak for the mail it did not report, unless changes were left unread; a
             // widening reads older mail alone, and speaks for none.
             let Some(item) = next else {
-                return if widening || cut_short {
+                return if widening.is_some() || cut_short {
                     Ok(Drained::Ended)
                 } else {
                     self.end_pass().await
@@ -97,9 +99,12 @@ where
             let projected = Instant::now();
             // The shared window and patch rules (`EmailChunk::into_update`). On the snapshot path
             // depth is the adapter's, and `prune_account_mail_outside_window` is the backstop.
-            let (update, advance_to) = chunk.into_update(&self.tuning.window, &mut present);
+            let (mut update, advance_to) = chunk.into_update(&self.tuning.window, &mut present);
             let advance_to = advance_to.map(stamp);
             let mut derived = derive_messages(changed_of(&update));
+            if let Some(widening) = widening {
+                derived.arrived_by = latest_arrivals(widening, changed_of(&update));
+            }
             for change in update.patched() {
                 derived.push_state_change(project_state_change(change));
             }
@@ -117,6 +122,7 @@ where
                     applied.upserted = applied.upserted.saturating_sub(repeats);
                     self.totals.add(applied);
                     fetched += count;
+                    self.fill_arrivals(changed_of_mut(&mut update)).await;
                     self.observer.committed(&SyncCommit {
                         scope: self.scope,
                         fetched,
@@ -124,7 +130,7 @@ where
                         upserted: changed_of(&update),
                         removed: removed_of(&update),
                         tombstoned: applied.tombstoned,
-                        widening,
+                        widening: widening.is_some(),
                     });
                     // A reconcile ends on its final (tombstoning) chunk.
                     if is_reconcile_final {
@@ -133,6 +139,30 @@ where
                 }
                 Err(SyncError::Store(StoreError::StaleLease)) => return Ok(Drained::Stale),
                 Err(other) => return Err(other),
+            }
+        }
+    }
+
+    /// Gives each of the just-committed `messages` the server gave no arrival for the one its row
+    /// is dated by, so a host that splices the commit places it where a read of the store does.
+    ///
+    /// The commit is durable by now, so it is reported whatever this read answers: where it fails,
+    /// those messages are reported without an arrival.
+    async fn fill_arrivals(&self, messages: &mut [Message]) {
+        let keys: Vec<ProviderKey> = messages
+            .iter()
+            .filter(|message| message.received_at.is_none())
+            .map(|message| message.id.key().clone())
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let Ok(arrived) = self.store.mail_arrivals(self.scope, &keys).await else {
+            return;
+        };
+        for message in messages {
+            if message.received_at.is_none() {
+                message.received_at = arrived.get(message.id.key()).copied();
             }
         }
     }
@@ -212,6 +242,27 @@ impl RunningApplied {
 
 /// The upserted objects of an update (a delta's `changed` or a snapshot's `objects`).
 fn changed_of(update: &SyncUpdate<Message>) -> &[Message] {
+    match update {
+        SyncUpdate::Delta { changed, .. } => changed,
+        SyncUpdate::Snapshot { objects, .. } => objects,
+    }
+}
+
+/// The latest each of `messages` can have arrived, for those the server gave no arrival for:
+/// `widening` listed them as older than what the store covered.
+fn latest_arrivals(widening: &Widening, messages: &[Message]) -> Vec<(ProviderKey, UtcDateTime)> {
+    messages
+        .iter()
+        .filter(|message| message.received_at.is_none())
+        .filter_map(|message| {
+            let latest = widening.latest_arrival(message.mailboxes.iter())?;
+            Some((message.id.key().clone(), latest))
+        })
+        .collect()
+}
+
+/// [`changed_of`], to be filled in.
+fn changed_of_mut(update: &mut SyncUpdate<Message>) -> &mut [Message] {
     match update {
         SyncUpdate::Delta { changed, .. } => changed,
         SyncUpdate::Snapshot { objects, .. } => objects,

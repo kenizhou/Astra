@@ -4,17 +4,19 @@
 //! The reachable way to narrow sync depth is to clear the mail cursors and re-sync:
 //! the provider snapshot under the narrower window tombstones the out-of-window rows
 //! (`store-and-sync.md`). That path needs the provider. When the account cannot reach
-//! it, a host still wants the reduced depth to hold locally — so this prune reproduces
-//! the *same* end state offline, tombstoning exactly the mail a narrower-window
-//! snapshot would have.
+//! it, a host still wants the reduced depth to hold locally, so this prune removes offline
+//! what such a snapshot would.
 //!
-//! It filters on `message.date_utc`, which is the message's `received_at` (falling
-//! back to `sent_at`) — the very field a provider window maps to (IMAP `SINCE`, JMAP
-//! `after` on `receivedAt`, Graph `receivedDateTime ge`). Comparison is on the UTC
-//! **date** prefix against the window's inclusive floor date, so a message *on* the
-//! floor date is kept and only strictly-earlier mail is dropped. Mail with **no** date
-//! is kept: an undated message is not provably out of window, and a prune must not
-//! over-delete.
+//! It filters on the arrival the server gave, the date a provider window compares (IMAP `SINCE`,
+//! JMAP `after` on `receivedAt`, Graph `receivedDateTime ge`). Comparison is on the UTC **date**
+//! prefix against the window's inclusive floor date, so a message *on* the floor date is kept and
+//! only strictly-earlier mail is dropped.
+//!
+//! A message the server gave **no arrival** for is kept, however long ago this device first
+//! stored it. A sync admits it under every window, so one removed here would be stored anew by
+//! the next pass that lists it, and arrive again as new mail. `message.date_utc` holds the
+//! device's date for it and does not say whose it is; the payload, which holds only what the
+//! server gave, does.
 //!
 //! A mailbox the host holds further back ([`MailboxWindows::deepen`]) keeps its older mail: a
 //! message is kept when the window of any mailbox it is filed in admits it, the same rule a sync
@@ -36,15 +38,14 @@ use engine_core::{
 use engine_store::{Clock, PruneReport, Result};
 use rusqlite::{Connection, Transaction};
 
-use crate::{SqliteStore, convert, mail_ops, scope_ops};
+use crate::{SqliteStore, arrival::SERVER_ARRIVAL, convert, mail_ops, scope_ops};
 
 impl<C: Clock> SqliteStore<C> {
     /// Removes `account`'s locally-stored mail whose date falls **before** `window`'s
-    /// floor, keeping in-window mail, undated mail, non-mail objects, account metadata,
-    /// and every other account. This is the offline counterpart of a sync-depth
-    /// reduction: after the user narrows the window a host calls this so the new depth
-    /// holds even without a provider round trip, producing the same local state a
-    /// narrower-window re-snapshot would (`store-and-sync.md`).
+    /// floor, keeping in-window mail, mail the server gave no arrival for, non-mail objects,
+    /// account metadata, and every other account. This is the offline counterpart of a
+    /// sync-depth reduction: after the user narrows the window a host calls this so the new
+    /// depth holds even without a provider round trip.
     ///
     /// `window` is a plain [`SyncWindow`](engine_core::sync::SyncWindow) for the whole
     /// account, or [`MailboxWindows`] when some mailboxes are held further back: a message
@@ -108,8 +109,8 @@ fn prune_account_mail(
 }
 
 /// The provider keys of a scope's mail dated strictly before the account's `floor` (a
-/// `YYYY-MM-DD` UTC date) that no deeper mailbox window holds. Rows with a `NULL` `date_utc`
-/// are excluded: an undated message is not provably out of window, so it is kept. Collected
+/// `YYYY-MM-DD` UTC date) that no deeper mailbox window holds. A message whose payload carries no
+/// arrival is excluded: its row's date is this device's, which no window is about. Collected
 /// up front so the read statement is released before the tombstone deletes run against the
 /// same transaction.
 fn out_of_window_keys(
@@ -119,15 +120,18 @@ fn out_of_window_keys(
     windows: &MailboxWindows,
 ) -> Result<Vec<String>> {
     let mut stmt = tx
-        .prepare(
+        .prepare(&format!(
             "SELECT m.provider_key, m.date_utc,
                     (SELECT group_concat(b.value, char(10)) FROM membership b
                       WHERE b.scope_key = m.scope_key AND b.provider_key = m.provider_key
                         AND b.kind = 'mailbox')
                FROM message m
               WHERE m.scope_key = ?1 AND m.date_utc IS NOT NULL
-                AND substr(m.date_utc, 1, 10) < ?2",
-        )
+                AND substr(m.date_utc, 1, 10) < ?2
+                AND EXISTS (SELECT 1 FROM object o
+                             WHERE o.scope_key = m.scope_key AND o.provider_key = m.provider_key
+                               AND {SERVER_ARRIVAL} IS NOT NULL)",
+        ))
         .map_err(convert::backend)?;
     let rows = stmt
         .query_map((scope_key, floor), |r| {

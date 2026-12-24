@@ -38,16 +38,16 @@ impl Engine {
     /// account is reachable, a host narrows depth by clearing the mail cursors and
     /// re-syncing: the provider snapshot under the narrower `window` tombstones the
     /// out-of-window rows. This is the counterpart for a disconnected account: it drops
-    /// the same mail locally, producing the state that re-snapshot would, so the app can
-    /// enforce the new depth immediately and wait to reconcile until the next sync.
+    /// that mail locally, so the app can enforce the new depth immediately and wait to
+    /// reconcile until the next sync.
     ///
     /// `window` is the account's [`SyncWindow`](crate::SyncWindow), or the
     /// [`MailboxWindows`] the account syncs under when a mailbox is held further back; a
     /// message filed in a deepened mailbox is kept while that mailbox's window admits it, so
     /// this never removes what a deeper pass fetched.
     ///
-    /// It keeps in-window and undated mail (an undated message is not provably out of
-    /// window), non-mail data, account metadata, and every other account; each removed
+    /// It keeps in-window mail and mail the server gave no arrival for (which a sync admits under
+    /// every window), non-mail data, account metadata, and every other account; each removed
     /// message takes its derived search/thread/occurrence rows with it (the same
     /// tombstone a sync applies) **and its cached body and raw source**, which are the bulk
     /// of what the mail occupied. An unbounded `window` is a no-op. It advances no cursor,

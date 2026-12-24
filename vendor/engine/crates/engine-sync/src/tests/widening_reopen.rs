@@ -7,6 +7,7 @@ use engine_core::{
     time::CalendarDate,
 };
 use engine_provider::{CalendarSync, CalendarWrites};
+use engine_store::MailSelector;
 
 use super::*;
 
@@ -18,8 +19,21 @@ fn dated(id: &str, received: &str) -> Message {
 
 struct Reopening {
     messages: Vec<Message>,
+    /// The messages whose arrival the server filters by and writes unreadably.
+    unreadable: Vec<&'static str>,
     fresh_starts: Mutex<usize>,
     fail_after: Mutex<Option<usize>>,
+}
+
+impl Reopening {
+    /// `message` as an adapter reads it from this server.
+    fn read(&self, message: &Message) -> Message {
+        let mut message = message.clone();
+        if self.unreadable.contains(&message.id.as_str()) {
+            message.received_at = None;
+        }
+        message
+    }
 }
 
 #[async_trait::async_trait]
@@ -80,7 +94,7 @@ impl Provider for Reopening {
             .messages
             .iter()
             .filter(|m| window.admits(m.mailboxes.iter(), m.received_at))
-            .cloned()
+            .map(|m| self.read(m))
             .collect();
         let fail_after = if start == 0 {
             self.fail_after.lock().unwrap().take()
@@ -147,10 +161,12 @@ async fn a_reopen_killed_mid_way_is_continued_and_ends() {
             dated("m3", "2026-02-10T09:00:00Z"),
             dated("m4", "2026-01-10T09:00:00Z"),
         ],
+        unreadable: vec!["m1", "m4"],
         fresh_starts: Mutex::new(0),
         fail_after: Mutex::new(None),
     };
-    let store = SqliteStore::open_in_memory(clock()).unwrap();
+    let clock = ManualClock::new("2026-07-01T00:00:00Z".parse().unwrap());
+    let store = SqliteStore::open_in_memory(clock).unwrap();
     let scope = SyncScope::JmapType {
         account: account(),
         data_type: JmapDataType::Email,
@@ -174,4 +190,55 @@ async fn a_reopen_killed_mid_way_is_continued_and_ends() {
             .unwrap(),
     );
     assert_eq!(stamp.covered(), &since(1), "never reached the wider depth");
+    // The pass that continued the reopen read `m4`, which is as old as one the first pass read.
+    assert_eq!(
+        dates(&store).await,
+        [
+            ("m1".to_owned(), "2026-07-01T00:00:00Z".to_owned()),
+            ("m4".to_owned(), "2026-03-31T23:59:59Z".to_owned()),
+            ("m2".to_owned(), "2026-03-10T09:00:00Z".to_owned()),
+            ("m3".to_owned(), "2026-02-10T09:00:00Z".to_owned()),
+        ]
+    );
+}
+
+/// The list, newest first, with the date of each row.
+async fn dates(store: &SqliteStore<ManualClock>) -> Vec<(String, String)> {
+    let rows = store
+        .list_mail(&[account()], MailSelector::Newest, usize::MAX)
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| {
+            let date = row.mail.date_utc.unwrap().to_string();
+            (row.mail.key.as_str().to_owned(), date)
+        })
+        .collect()
+}
+
+/// A reopen lists the held mail again beside the older mail it adds. Where the server's arrivals
+/// cannot be read, only the added mail is dated before the depth the store covered.
+#[tokio::test]
+async fn a_reopen_dates_only_the_mail_it_adds_before_the_depth_covered() {
+    let p = Reopening {
+        messages: vec![
+            dated("held", "2026-06-10T09:00:00Z"),
+            dated("added", "2026-02-10T09:00:00Z"),
+        ],
+        unreadable: vec!["held", "added"],
+        fresh_starts: Mutex::new(0),
+        fail_after: Mutex::new(None),
+    };
+    let clock = ManualClock::new("2026-07-01T00:00:00Z".parse().unwrap());
+    let store = SqliteStore::open_in_memory(clock.clone()).unwrap();
+    assert!(pass(&p, &store, since(4)).await);
+    clock.advance(Duration::from_hours(1));
+    assert!(pass(&p, &store, since(1)).await);
+    assert_eq!(
+        dates(&store).await,
+        [
+            ("held".to_owned(), "2026-07-01T00:00:00Z".to_owned()),
+            ("added".to_owned(), "2026-03-31T23:59:59Z".to_owned()),
+        ]
+    );
 }

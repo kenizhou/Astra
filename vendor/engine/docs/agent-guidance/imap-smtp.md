@@ -142,6 +142,20 @@ is authoritative for the `provider-caldav` calendar client.
   before offering the choice. A parked connection holds no permit, so the pool dials
   only with nothing parked, and a watch reuses a parked connection rather than dialling
   beside it — otherwise `parked + borrowed + watches` exceeds the ceiling.
+- **A dropped command closes its connection.** A future dropped between a command and its tagged
+  completion, or inside a line, leaves a reply the next borrower would take for its own. Every
+  command marks its connection from its first byte to its completion (`Connection::mid_exchange`),
+  and `ImapPool::park` closes a marked one, at the cost of one dial. A streamed fetch dropped
+  between two rows is the exception: nothing of it is lost, so its connection is parked and the
+  next command reads the rest to the abandoned tag (`pending_tag`). Three cases of it still
+  close: a drop inside a row, a line that is neither a row nor the fetch's own completion, and
+  whole bodies still asked for (`fetch_batch`, `GmailMail::sources`). Up to 24 messages can be
+  left in the first and 49 in the second, usually dearer to read than a dial. The size of what is
+  left is not known, so one small body, or a completion that only says the rest were expunged,
+  closes the connection too. `Connection::completion` recognises a command's end and clears the
+  mark, so a new command waits for its end there; `myrights`, whose tags complete in any order,
+  clears it itself. Offline: `pool_cancel_tests.rs`, and `pool_reuse_tests.rs` for each way of
+  sending a command, whose connection the next borrower must get.
 - **When a connection is proved alive.** A parked connection is checked with `NOOP`
   before reuse once it has rested `pool::VALIDATE_AFTER_REST` (30 s, on the **wall**
   clock — Linux's monotonic clock stops during suspend, so a laptop that slept an hour
@@ -152,8 +166,12 @@ is authoritative for the `provider-caldav` calendar client.
   dropped socket or desynchronised reply does not, and telling them apart at every call
   site is more fragile than one extra dial after a rare refusal), and
   `ImapAccount::invalidate` drops every resting connection for a host that has seen the
-  network change. A stream abandoned mid-fetch parks normally: `pending_tag` drains its
-  leftover response before the next command.
+  network change. **A folder pass or band does tell them apart** (`PooledConnection::end_failed`):
+  one that ended in a `NO` or `BAD` read to its completion parks its connection, because a server
+  that refuses folder after folder (`[INUSE]`, a throttle, a folder that is gone) would otherwise
+  be asked for a login after each; any other failure closes it. Either way that happens before the
+  error is yielded, so a caller that stops there hands on nothing unusable. A stream dropped at an
+  item parks its connection, with the exceptions above.
 - **A dial refused beside working connections waits, and lowers the ceiling.** Five is our
   number, and the server's limit is shared with every other client of the user's. A caller
   whose dial fails while another *worker* holds a connection waits for one to come back
@@ -215,10 +233,15 @@ is authoritative for the `provider-caldav` calendar client.
   resumes below the watermark instead of restarting; the last group clears the
   watermark to the steady-state `frontier` cursor (the `UIDNEXT`/`HIGHESTMODSEQ`
   captured when the backfill first started, so mail arriving during it is caught by the
-  first delta afterwards). Previews are **not** hydrated on this path (reading bodies
+  first delta afterwards). A resumed backfill saw only the rest of the keys, so its last chunk
+  is additive and marked `with_unproven`: the store tombstones nothing by it, and a feed ends as
+  `Listed` (`providers.md`). A backfill that replaced a cursor of an older sync carries `;x` beside
+  `;b`, so that end says what was lost: with QRESYNC the deltas after it name what vanished since
+  the backfill began, and nothing before. Previews are **not** hydrated on this path (reading bodies
   would defeat fast metadata streaming); a host fetches bodies on demand. The
   connection **self-heals** a dropped mid-command streamed fetch: an abandoned tag is
-  recorded in `pending_tag` and drained by the next command (`drain_pending`). A
+  recorded in `pending_tag` and drained by the next command (`drain_pending`), except in the three
+  cases that close the connection ("A dropped command closes its connection", above). A
   **delta** (new arrivals, or a QRESYNC flag/expunge reconcile) or a `UIDVALIDITY`-reset
   **re-snapshot** instead delegates to the tested `sync_page_selected` (reusing the one
   `SELECT`) and re-chunks each page with `split_page` — small (a delta) or rare (a
@@ -304,7 +327,8 @@ is authoritative for the `provider-caldav` calendar client.
   limit. A window search (`transport_search`) that returns `n` matches, or is refused with
   `NO [LIMIT]`, is read as cut off: the window (or a band, with its `BEFORE` and its UID bound
   too) is then decided from each message's own `INTERNALDATE`, compared by day as `SINCE` and
-  `BEFORE` compare, fetched `PARTIAL 1:<n>` at a time
+  `BEFORE` compare (a message whose date cannot be read is in the window and in no band, as the
+  engine admits one whose arrival is unknown), fetched `PARTIAL 1:<n>` at a time
   where `PARTIAL` is advertised and in UID spans of width `n` otherwise. Yahoo is why: it
   answers `UID SEARCH SINCE` with the newest `n` matches by date and a plain `OK`, in either
   mode, and cuts before any other criterion, so narrowing by UID finds nothing more; its
@@ -786,11 +810,13 @@ credential.
   drops the connection mid-`DATA` with nothing queued (RFC 5321 §4.1.1.4), and the send is
   retried; a `.` that could not be written is as ambiguous as a lost reply.
 - **Post-`DATA` disposition.** `2xx` → delivered; `5xx` → permanent rejection;
-  `4xx` → transient (retryable — the message was not queued); any **unreadable
-  acknowledgement once the message bytes are on the wire** — a dropped connection,
-  a reply that did not come within the `submission` bound, *or* a malformed final reply —
-  → **ambiguous** (never a plain transport error, so
-  an already-sent message is never reported as a clean failure). The
+  `4xx` → transient (retryable: the message was not queued). Anything else once the message bytes
+  are on the wire is **ambiguous**, never a plain transport error, so an already-sent message is
+  never reported as a clean failure: a dropped connection, a reply that did not come within the
+  `submission` bound, a malformed final reply, one whose lines are of different classes (`250-…`
+  then `550 …`; RFC 5321 §4.2.1 requires one code on every line), or one that neither accepts nor
+  refuses the message (`1xx`, a stray second `354`, a code outside `2xx`–`5xx`). In the reply to
+  any other command the last line's code is the answer, whatever the lines before it say. The
   ambiguous case becomes `ProviderError::needs_confirmation`, which
   `engine_sync::submit_mail` routes to `PendingOutcome::NeedsConfirmation` rather
   than `Failed` — so the outbox never blind-retries and risks a double-send
@@ -803,7 +829,8 @@ credential.
   delivers the mail and loses the copy.
   Three rules follow, and the third is the one that was missing:
   1. A delivered send is **never** returned as an error for a filing failure. The mail has
-     gone; a caller that saw `Err` would re-send it.
+     gone; a caller that saw `Err` would re-send it. So the copy is assembled before the send,
+     `Bcc` header included: a value no header can carry refuses the message while it is still here.
   2. The placement is **retried once on a connection proved alive** (`acquire_checked`: a
      parked one that answers `NOOP`, else a fresh dial), because a dead pooled connection
      is the expected cause, not an exotic one — the failed one is discarded, not parked. The retry first asks whether the copy
@@ -1455,8 +1482,7 @@ it does not re-root.
   (RFC 9051 §5.5; `Connection::pipeline`), so forty folders cost a few round trips, not eighty.
   Folders go over up to three connections, the first awaited and the others only if the pool has a
   permit free at that moment (held for the call, so a sync can wait for it), and at most twenty folders to a write. One folder's refusal (gone, not selectable) is
-  its own entry. The last `pending_tag` is set until every completion is read, so a read abandoned
-  half way is finished by the next command, as an abandoned streamed `FETCH` is. Each
+  its own entry. A read abandoned half way closes its connection, as any dropped command does. Each
   connection is noted as having open what its last `EXAMINE` left: that folder if it answered `OK`
   and read, else nothing (a refused `EXAMINE` deselects, RFC 9051 §6.3.2).
 - **Reads of the hits.** `arrivals` (`INTERNALDATE`) and `messages` (the account's
@@ -1481,7 +1507,7 @@ it does not re-root.
   `SINCE` and `BEFORE` compare `INTERNALDATE` days in the server's zone (RFC 9051 §6.4.4), where
   JMAP's `after` and `before` are UTC midnights, so mail near midnight can fall on either side of
   a day on the two. IMAP matches a string as a substring, where a server keeps to the RFC, and a
-  phrase too; Stalwart matches whole words (`spec-deviations.md`, STALWART-TBD-1).
+  phrase too; Stalwart matches whole words (`spec-deviations.md`, STALWART-19).
 - **Refused, never dropped** (`InvalidState`, naming the missing ability, never a provider): a
   location term, `has_attachment` ("an attachment filter": IMAP has no criterion for it), a
   non-empty `mailbox` or `label` (a search runs in the folders it is given; resolving those to

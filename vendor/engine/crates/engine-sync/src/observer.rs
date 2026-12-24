@@ -29,7 +29,9 @@ pub struct SyncCommit<'a> {
     pub fetched: usize,
     /// The provider's total for the pass, if known (the `X` in "Y of X").
     pub total: Option<usize>,
-    /// Messages created or updated in **this** commit — ready to render, no re-read.
+    /// Messages created or updated in **this** commit — ready to render, no re-read. One the
+    /// server gave no arrival for carries the one the store dates it by, or none where the store
+    /// could not be asked.
     pub upserted: &'a [Message],
     /// Keys explicitly removed in **this** commit (a delta's destroyed ids, a
     /// QRESYNC `VANISHED` set) — ready to splice out.

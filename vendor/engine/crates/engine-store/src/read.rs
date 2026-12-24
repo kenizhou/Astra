@@ -63,6 +63,10 @@ impl MailListRow {
     /// way the store does — so it happens here, through the same
     /// [`project_message`](engine_core::search_index::project_message), rather than a second time
     /// in each host with its own idea of what a row's sender or preview is.
+    ///
+    /// The columns only a store knows are left empty: a derived thread, a computed preview, and
+    /// the date of a message that has no `received_at`. A message a sync has committed carries
+    /// the last one.
     #[must_use]
     pub fn project(account: &AccountId, message: &engine_core::mail::Message) -> Self {
         Self {
@@ -207,6 +211,21 @@ pub trait StoreRead: Send + Sync {
         keys: &[ProviderKey],
     ) -> Result<Vec<(ProviderKey, Value)>>;
 
+    /// The stored date of each message of `scope` named by `keys`: when it arrived
+    /// ([`MailRow::date_utc`]). A key the scope holds no dated message for is absent.
+    ///
+    /// Asked of one scope, because two of an account's scopes can hold one key while a message
+    /// moves between their folders, each with a date of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn mail_arrivals(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<BTreeMap<ProviderKey, UtcDateTime>>;
+
     /// Every live (non-tombstoned) object in a scope as `(provider key, normalized
     /// payload)` pairs, in ascending key order. A batch read for building per-account
     /// views, so a host need not make an N+1 [`object_payload`](StoreRead::object_payload)
@@ -253,10 +272,10 @@ pub trait StoreRead: Send + Sync {
     /// Returns `StoreError::Backend` on a backend failure.
     async fn has_ungrouped_graphed_mail(&self, account: &AccountId) -> Result<bool>;
 
-    /// Rows sort newest first with undated messages last — they enter a window only if dated ones
-    /// leave room — and the order is **total**: ties break on the row's own identity, so two
-    /// reads of an unchanged store return the same sequence and a host reconciling by row id sees
-    /// no movement.
+    /// Rows sort newest first by when each message arrived, which is when this store first held it
+    /// where the server gave no arrival ([`MailRow::date_utc`]), and the order is **total**: ties
+    /// break on the row's own identity, so two reads of an unchanged store return the same sequence
+    /// and a host reconciling by row id sees no movement.
     ///
     /// # Errors
     ///

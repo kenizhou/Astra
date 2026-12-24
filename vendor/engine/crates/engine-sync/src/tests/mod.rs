@@ -48,6 +48,7 @@ use super::{
 #[macro_use]
 mod reads_through;
 
+mod arrival;
 pub(super) mod before_claim;
 mod calendar_expansion_wait;
 mod calendar_fanout;
@@ -87,6 +88,7 @@ mod unknown_edit;
 mod unrecordable;
 mod vanished;
 mod widening;
+mod widening_arrival;
 mod widening_fake;
 mod widening_reopen;
 mod window_change;

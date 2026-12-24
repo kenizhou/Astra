@@ -223,7 +223,7 @@ pub(crate) fn apply(
         }
     }
 
-    derived_ops::apply_derived(&tx, scope_key, derived)?;
+    derived_ops::apply_derived(&tx, scope_key, derived, pass.observed_from.unwrap_or(now))?;
     // The server's word on these messages' state is in; a change still queued goes back on top
     // of it.
     let written = derived.state_written();
@@ -260,10 +260,11 @@ pub(crate) fn maintenance(
     scope_key: &str,
     token: u64,
     derived: &DerivedWrite,
+    now: UtcDateTime,
 ) -> Result<()> {
     let tx = conn.transaction().map_err(convert::backend)?;
     check_token(&tx, scope_key, token)?;
-    derived_ops::apply_derived(&tx, scope_key, derived)?;
+    derived_ops::apply_derived(&tx, scope_key, derived, now)?;
     tx.commit().map_err(convert::backend)?;
     Ok(())
 }

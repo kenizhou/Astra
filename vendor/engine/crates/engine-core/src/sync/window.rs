@@ -89,9 +89,10 @@ impl SyncWindow {
 
     /// Whether a message dated `date` belongs inside this window.
     ///
-    /// `date` is the message's `received_at` falling back to `sent_at` — the same value
-    /// `MailRow::date_utc` carries and every adapter maps its protocol's date filter to, so
-    /// what a pass fetches and what the engine keeps cannot disagree.
+    /// `date` is the arrival the **server** gave, and nothing in its place: that is what each
+    /// adapter's date filter compares. Neither a message's `sent_at` nor the instant this device
+    /// first stored it stands in, so a sync and a local prune answer alike: a message the server
+    /// gave no arrival for is inside every window.
     ///
     /// Two rules, both deliberate:
     ///
@@ -99,8 +100,8 @@ impl SyncWindow {
     ///   any hour of the floor day is inside. A provider's date filter has date granularity (IMAP
     ///   `SINCE` takes `dd-Mon-yyyy`), so an instant comparison here would reject mail the fetch
     ///   deliberately asked for.
-    /// - **Undated mail is admitted.** A message with neither timestamp is not provably outside the
-    ///   window, and dropping it would lose mail on the strength of a missing header.
+    /// - **Undated mail is admitted.** A message whose arrival is unknown is not provably outside
+    ///   the window, and dropping it would lose mail on the strength of a date nobody could read.
     ///
     /// An unbounded window admits everything.
     #[must_use]
@@ -132,7 +133,8 @@ impl SyncWindow {
 /// message is filed in exactly that folder, so the rule reduces to the folder's own window.
 ///
 /// What a pass fetches, what a delta may store and what a local prune keeps all read the depth
-/// from here, so the three cannot disagree about a mailbox (`store-and-sync.md`).
+/// from here, so the three hold a mailbox to one floor, and all three compare the arrival the
+/// server gave ([`SyncWindow::admits`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MailboxWindows {
     account: SyncWindow,

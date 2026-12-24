@@ -179,7 +179,9 @@ lookup is case-insensitive) is preserved bracket-stripped as a threading **hint*
 identity — the Gmail message `id` is identity. `internalDate` (epoch-millis) →
 `received_at`; the `Date` header (RFC 5322) → `sent_at`, through `engine_mime::date`. The IMAP
 pass reads the same header off `ENVELOPE` with the same parser inside `provider-imap`, so a
-message says it was sent at one instant whichever pass read it (`modeling.md`).
+message says it was sent at one instant whichever pass read it (`modeling.md`). A date or a
+`Message-Id` that cannot be read is left out; only an unusable `id`, `threadId` or label id fails
+the read.
 
 ## Sync (backfill, reconcile, history delta)
 
@@ -253,6 +255,15 @@ part way; `reconcile;h=…` is a backfill finished and not yet reconciled.
   `historyId` the backfill reached, and the delta after it replays everything since. A pass of
   its own because a pass is one mode throughout, and a backfill must be additive to be
   checkpointed.
+  It reads no history, so mail that arrived and changes made since that `historyId` are not in it,
+  and its last chunk is marked `with_unproven`: the bridge ends it as `Listed` (`providers.md`). A
+  first sync ends so too, having lost nothing. After an expired `historyId`, what was deleted
+  between it and the `historyId` taken when the backfill restarted is in no pass; what is deleted
+  later comes by the deltas. The cursors of such a backfill carry `;lost` after the `historyId`
+  (also when it expired before a first sync's backfill was done), and the end is
+  `Listed` after `LostCheckpoint`. A host reads `Progress` from the backfill first, and `Listed`
+  from the pass that resumes it. `Provider`'s sync does not read the mark: its store tombstones by
+  the listed ids.
 - **Delta** (cursor `Some`): `history.list?startHistoryId=…` returns
   `messagesAdded`/`labelsAdded`/`labelsRemoved` — whose message objects are **partials**
   (id + labelIds only) — and `messagesDeleted`, which tombstones. This is an **additive**

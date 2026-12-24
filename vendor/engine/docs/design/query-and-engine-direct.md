@@ -127,9 +127,9 @@ pub enum MailSortKey { Received, Sent, Size, From, Subject }
 ```
 
 `Received` is JMAP `receivedAt`, IMAP `ARRIVAL` (`INTERNALDATE`), Graph `receivedDateTime`, Gmail
-`internalDate`, and the store's `date_utc` (which falls back to `sent_at`; `search.md`). The DSL
-does not gain a `sort:` operator, nor operators for the three new filters: order, an unread
-toggle, a folder set and a spot check are host choices, not something typed into a search box.
+`internalDate`, and the store's `date_utc` (`search.md`). The DSL does not gain a `sort:`
+operator, nor operators for the three new filters: order, an unread toggle, a folder set and a spot
+check are host choices, not something typed into a search box.
 
 Every source has a way to express the three filters (decision 5); the two Graph forms marked
 "verify" are settled by the live tests below. Several values combine as JMAP's `AND` operator
@@ -283,6 +283,11 @@ and delegated by the `Box<dyn Provider>` impl:
 fn mail_queries(&self) -> Option<&dyn MailQueries> { None }
 fn mail_reads(&self) -> Option<&dyn MailReads> { None }
 ```
+
+The first `MailQueries` is narrower and reached from `Account::mail_queries`
+(`docs/agent-guidance/providers.md`, "One account, explicit endings"): `page` lists one mailbox,
+newest first, by message or by conversation, on JMAP. `MailQuery`, continuations and snippets
+extend that trait when they land.
 
 A host holding `Box<dyn Provider>` reaches the capability without upcasting, so the cost
 `providers.md` measured for a sub-trait (97 changed files against 36) does not arise; "not
@@ -515,7 +520,7 @@ that asks for the ability was sent and its answer captured:
   `CONTEXT=SORT`, `PARTIAL` or `LITERAL-`. Dovecot (both harness services) advertises `SORT`,
   `ESORT`, `ESEARCH`, `CONTEXT=SEARCH`, `LITERAL+` and `PREVIEW`, and answers the same line the
   same way. Stalwart matches text by whole words and indexes behind the import
-  (`spec-deviations.md`, STALWART-TBD-1).
+  (`spec-deviations.md`, STALWART-19).
 
 ## Decisions (2026-11-23)
 

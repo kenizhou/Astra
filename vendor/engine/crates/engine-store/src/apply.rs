@@ -10,14 +10,16 @@
 //! expansion and text/structured extraction run in pure engine code *before* the
 //! call: the full-text and structured rows come from
 //! [`engine_core::search_index`] (re-exported below and assembled with
-//! [`DerivedWrite::push_mail`]/[`DerivedWrite::push_event`]), and occurrence
-//! expansion comes from the recurrence layer. This keeps the write transaction
+//! [`DerivedWrite::push_mail`]/[`DerivedWrite::push_event`]), and the occurrence
+//! rows from the recurrence layer's expansion. This keeps the write transaction
 //! short (no expansion under lock).
 
-// The full-text row types are defined in engine-core, beside the projection that
-// produces them; they are re-exported here so the store's `DerivedWrite`
-// vocabulary stays discoverable in one place.
-pub use engine_core::search_index::{FtsField, FtsRow};
+// The full-text and occurrence row types are defined in engine-core, beside the other
+// derived rows; they are re-exported here so the store's `DerivedWrite` vocabulary stays
+// discoverable in one place.
+use std::collections::BTreeMap;
+
+pub use engine_core::search_index::{FtsField, FtsRow, OccurrenceRow};
 // The release an occurrence and its scope's window were expanded under; engine-core owns it
 // so `ExpansionWindow` can carry it.
 pub use engine_core::time::TzdataVersion;
@@ -37,31 +39,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::outbox::PendingOpState;
 
-/// One materialized occurrence of a (possibly recurring) event, within the
-/// rolling horizon.
-///
-/// Range queries use these rows, not the master event (`store-and-sync.md`).
-/// `start`/`end` are resolved UTC instants for indexing; the floating/zoned
-/// semantics stay on the master event. `recurrence_id` is set for an overridden
-/// instance. `tzdata_version` records the bundled tzdb release the resolution used
-/// (`calendar-semantics.md`). Unlike the full-text and structured rows,
-/// occurrences are **not** produced by [`engine_core::search_index`]: expanding
-/// recurrence to UTC instants needs bundled tzdata and lives in the
-/// recurrence/index layer, so this carrier type stays here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OccurrenceRow {
-    /// The master event this occurrence expands from.
-    pub event: ProviderKey,
-    /// The occurrence start instant.
-    pub start: UtcDateTime,
-    /// The occurrence end instant (exclusive).
-    pub end: UtcDateTime,
-    /// The `RECURRENCE-ID` instant if this is an overridden instance.
-    pub recurrence_id: Option<UtcDateTime>,
-    /// The bundled tzdata release this occurrence was expanded under.
-    pub tzdata_version: TzdataVersion,
-}
-
 /// Precomputed derived rows for one scope.
 ///
 /// Written atomically with the objects (inside [`ApplyBatch`]) or alone via
@@ -77,6 +54,13 @@ pub struct DerivedWrite {
     pub occurrences: Vec<OccurrenceRow>,
     /// Mail rows to upsert.
     pub messages: Vec<MailRow>,
+    /// The latest instant a message can have arrived, for those the reader knows one for although
+    /// the server gave no arrival that can be read: a widening adds only mail older than what the
+    /// store covered ([`Widening::latest_arrival`](engine_core::sync::Widening::latest_arrival)).
+    ///
+    /// A message **stored for the first time** is dated no later than this. One already held keeps
+    /// its date, and an arrival the server gives stands.
+    pub arrived_by: Vec<(ProviderKey, UtcDateTime)>,
     /// Keyword-only mail changes: each rewrites its message row's `flags` and replaces that
     /// message's `keyword`-kind memberships, and touches nothing else — no other column, no
     /// full-text document, no address junction, and **not the normalized payload**.
@@ -167,6 +151,17 @@ impl DerivedWrite {
         self.state_changes.push(row);
     }
 
+    /// The dates for a message this write stores with no arrival from the server, read by a pass
+    /// that began at `began`: the one a message stored for the first time gets, by key where that
+    /// is not `began` ([`arrived_by`](Self::arrived_by)).
+    #[must_use]
+    pub fn first_dates(&self, began: UtcDateTime) -> BTreeMap<&ProviderKey, UtcDateTime> {
+        self.arrived_by
+            .iter()
+            .map(|(key, latest)| (key, began.min(*latest)))
+            .collect()
+    }
+
     /// The messages whose state this write reports, each with the axes of it the server spoke
     /// for: every axis of a message written whole, and of a state change its keywords plus the
     /// mailboxes and categories it carries. A queued change to an axis the server did not speak
@@ -230,8 +225,8 @@ pub struct SyncApplied {
 /// A prune drops an account's locally-stored mail whose date falls outside a
 /// narrowed [`SyncWindow`](engine_core::sync::SyncWindow) without a live provider —
 /// the offline counterpart of the reachable "clear cursors + re-snapshot under the
-/// narrower window" path, which tombstones the same out-of-window rows
-/// (`store-and-sync.md`). `messages_removed` counts the mail objects tombstoned.
+/// narrower window" path (`store-and-sync.md`). `messages_removed` counts the mail objects
+/// tombstoned.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruneReport {
     /// Mail objects removed (each with its derived search/thread/occurrence rows).
@@ -336,6 +331,12 @@ pub struct ApplyBatch<'a, T: SyncObject> {
     /// the pass read, so the store keeps showing it over the page
     /// ([`StateEdit`](engine_core::write::StateEdit)). Without it, a pass that read a message
     /// just before the change landed would undo it on screen until the next pass.
+    ///
+    /// It is also the arrival of a message first stored by this pass that the server gave none
+    /// for ([`MailRow::date_utc`]), unless [`arrived_by`](DerivedWrite::arrived_by) says it is
+    /// older. Mail the server takes in while the pass runs is read by the next one, and must not
+    /// be older than what this one dated. A date such a message already has and that lies after
+    /// this instant comes back to it: what a pass read had arrived when it began.
     pub observed_from: Option<UtcDateTime>,
     /// The collection's [`CollectionTag`] as the listing read it **before** this pass fetched
     /// its members, recorded with `next_state` and only with it: a streaming page leaves the

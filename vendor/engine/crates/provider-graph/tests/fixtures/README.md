@@ -301,7 +301,10 @@ contact ids → `contact-N`, folder ids → `contact-folder-*`, `changeKey`/`@od
 | `contacts/child_folders.json` | `GET /me/contactFolders/{id}/childFolders` | the recursive-discovery leg (child's parent is the folder above) |
 | `error/contacts_msa_unsupported.json` | `GET /contacts/delta` (org contacts) | the tenant-source refusal on a personal account (see Finding 15) |
 | `error/contacts_directory_unauthorized.json` | `GET /users/delta` (directory) | the directory refusal on a personal account (see Finding 15) |
-| `error/contacts_delta_token_bad.json` | `GET /me/contacts/delta?$deltatoken=bogus` | a malformed delta token → `400`, **not** the `410` resync signal |
+| `error/contacts_delta_token_bad.json` | `GET /me/contacts/delta?$deltatoken=bogus`; the same on the contacts' own link with its token cut short or one character changed, December 2026 | a delta token Graph cannot read → `400`, **not** the `410` resync signal: `BadRequest` with the message `Badly formed token.`, on which the listing starts over (`unreadable_token_tests.rs`) |
+| `error/mail_delta_token_bad.json`, `error/calendar_delta_token_bad.json` | the inbox's and a calendar's own delta link, its token cut to half its length, December 2026 | the same refusal from the other two listings: equal but for the ids and the date |
+| `error/calendar_window_missing.json` | `GET /me/calendarView/delta` with no window, December 2026 | a `400` to a delta request that says nothing of a token, `ErrorInvalidParameter`: the pass fails |
+| `error/sync_state_invalid.json` | the inbox's delta link requested on the archive's path, December 2026 | the `410` Graph refuses a readable token with, its code `SyncStateInvalid`: `NeedsResync`, so the listing starts over (`delta_link_tests.rs`). A calendar given another calendar's token, and contacts given a calendar's, answer the same status and code. The token is a placeholder |
 
 15. **The tenant contact sources do not answer `403` on a personal account.** They are
     "optional, permission-gated" sources, but a personal MSA refuses them by *shape*, not
@@ -313,9 +316,10 @@ contact ids → `contact-N`, folder ids → `contact-folder-*`, `changeKey`/`@od
     that simply does not exist for this account type.
 16. **A malformed `$deltatoken` is `400 BadRequest` ("Badly formed token"), not `410`.**
     Graph documents `410 Gone`/`resyncRequired` for an *expired* token; a syntactically
-    bad one is a plain `400`. The fixtures pin the `400` shape only — an expiry-driven
-    `410` cannot be forced on demand (a fresh token never ages out mid-test), so that
-    recovery stays proven by the offline fake.
+    bad one is a plain `400`. A listing whose stored link is answered either way starts
+    over. The fixtures pin both answers (`error/*_delta_token_bad.json`,
+    `error/sync_state_invalid.json`); the `410` is Graph's to another listing's token, since
+    an expiry cannot be forced on demand (a fresh token never ages out mid-test).
 17. **Unset string fields are `null` on an API-created contact and `""` on a
     hand-created one.** The two captured contacts differ this way across `title`,
     `middleName`, `generation`, and `jobTitle`, so normalization must treat empty string

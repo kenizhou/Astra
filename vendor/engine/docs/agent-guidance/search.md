@@ -79,8 +79,9 @@ into the V2 schema (`store-sqlite::schema::V2`). The mapping:
 
 Projection decisions (settled with the user):
 
-- **`message.date_utc` = `received_at` ?? `sent_at`** (JMAP `Email/query`
-  convention); `NULL` excludes a message from date filters.
+- **`message.date_utc` is when the message arrived**: `received_at`, or the instant
+  this device first stored it where the server gave none (`store-and-sync.md`), so
+  `before:`/`after:` and the order of the hits never follow the `Date` header.
 - **`label:` takes a label's id** (`LabelId`, `modeling.md`): `label:keyword:x`,
   `label:mailbox:x` or `label:category:x`, matching the `keyword`, `mailbox` or
   `category` membership row of that value. Any other value is a mailbox id, so
@@ -102,8 +103,8 @@ Projection decisions (settled with the user):
   called or addressed that and `from:a@example.com` never finds
   `ba@example.com`. Separately, the address text is also folded into the FTS `body`
   (see "FTS5"), so an *unscoped* search-box term prefix-matches an address.
-- **`OccurrenceRow`s are not projected by `search_index`** — expanding recurrence
-  to UTC instants needs bundled tzdata, so it lives in `engine_recurrence::expand`
+- **`OccurrenceRow`s are defined in `search_index` and not projected by it**: expanding
+  recurrence to UTC instants needs bundled tzdata, so it lives in `engine_recurrence::expand`
   (`calendar-semantics.md`), which the ingest/maintenance path runs before the store
   call. The executor consumes the materialized `event_occurrence` rows unchanged;
   calendar `before:`/`after:` matches occurrences within the host horizon.
