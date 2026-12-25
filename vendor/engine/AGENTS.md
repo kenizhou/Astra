@@ -21,6 +21,7 @@ Read the matching doc in `docs/agent-guidance/` before the work it covers:
 - `http-throttling.md`: how an HTTP provider answers a `429` (`engine-http`, a provider's transport send path, a host's throttle reporting).
 - `deadlines.md`: how long a provider waits on a server (`engine_provider::Deadlines`, a transport's connect/read/write, `engine-http`'s send funnel, how a timed-out submission is classified).
 - `tls.md`: TLS trust (`engine-tls`, a provider's transport/`connect` construction, a host's certificate-trust wiring).
+- `oauth.md`: OAuth for hosts (`engine-oauth`: sign-in, discovery, registration, the stored grant and when it is refreshed), or a host's grant store, refresh guard or suspension hold.
 - `store-and-sync.md`: the store trait, sync orchestration, the outbox.
 - `search.md`: the query AST/DSL, the search executor, projection→index rows.
 - `search-coverage.md`: search result completeness, provider-search fallback.
@@ -118,7 +119,7 @@ practical, also tighten the offline fake to assert the shape it was sent.
 | CalDAV · CardDAV (a second implementation) | the **SabreDAV** fixture (`docker/sabredav`) | `crates/provider-caldav/tests/live_sabredav.rs`, `live_sabredav_contacts.rs` |
 | CalDAV · CardDAV (a real deployment) | the **Nextcloud** fixture (`docker/nextcloud`) | `crates/provider-caldav/tests/live_nextcloud.rs`, `live_nextcloud_contacts.rs` |
 | Gmail · Google Calendar · Google People | a **throwaway Google test account** | `tools/google-oauth` mints the token; `crates/provider-google/tests/live_*.rs` |
-| Microsoft Graph | a **test Microsoft account** | `tools/graph-oauth` mints the token; `crates/provider-graph/tests/live_*.rs` |
+| Microsoft Graph | a **test Microsoft account** | `tools/graph-oauth` mints the token; `crates/provider-graph/tests/live_*.rs` and `src/fetch_window_live_tests.rs` |
 | Zoom (meetings only) | a **test Zoom account** | a user token from the Zoom app's PKCE sign-in; `crates/provider-zoom/tests/live_zoom_meetings.rs` |
 | IMAP/SMTP **SASL OAuth** (`OAUTHBEARER`, `XOAUTH2`) | a **throwaway Gmail account**; a **Yahoo test account** once its mail scope is approved | `tools/google-oauth token` (default scope `https://mail.google.com/`) and `tools/yahoo-oauth`; `crates/provider-imap/tests/live_imap_oauth.rs`. Both servers advertise both mechanisms (Yahoo's docs say otherwise), so the client's preference picks the mechanism. |
 
