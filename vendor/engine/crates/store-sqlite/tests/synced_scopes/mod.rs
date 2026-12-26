@@ -40,6 +40,10 @@ fn mail_scopes() -> Vec<(SyncScope, SyncState)> {
     let gmail = |id: &str| SyncScope::GmailMessages {
         account: account(id),
     };
+    let graph = |id: &str| SyncScope::GraphFolder {
+        account: account("graph"),
+        folder: mailbox(id),
+    };
     let folder = "AAMkAGI2TGuLAAA=";
     let covered = MailboxWindows::new(since("2026-04-01"))
         .deepen(mailbox("Sent\\Old"), since("2020-01-01"))
@@ -64,6 +68,17 @@ fn mail_scopes() -> Vec<(SyncScope, SyncState)> {
                 )
                 .band_begun()
                 .to_state(),
+        ),
+        // A widening's place beside the state: the last ids read, then the state.
+        (
+            jmap("jmap-band", JmapDataType::Email),
+            StampedCursor::new(
+                SyncState::new("band:eaaaaab eaaaaac\nsabcdy"),
+                MailboxWindows::new(since("2026-04-01")),
+            )
+            .widening_to(MailboxWindows::new(since("2025-04-01")))
+            .band_begun()
+            .to_state(),
         ),
         (
             SyncScope::ImapMailboxList {
@@ -90,6 +105,47 @@ fn mail_scopes() -> Vec<(SyncScope, SyncState)> {
             imap("Restarted/No modseq"),
             SyncState::new("v1782900003;n900;g1;x;b450"),
         ),
+        // A widening that has read down to 120.
+        (
+            imap("Widening"),
+            StampedCursor::new(
+                SyncState::new("v1782900004;n4392;g1;m715194045007;r;w120"),
+                MailboxWindows::new(since("2026-04-01")),
+            )
+            .widening_to(MailboxWindows::new(since("2025-04-01")))
+            .band_begun()
+            .to_state(),
+        ),
+        // The same forms as version 2 writes them, whose `;r` says that the folder was counted.
+        (
+            imap("Counted"),
+            SyncState::new("v1782900005;n4392;g2;m715194045007;r"),
+        ),
+        (
+            imap("Counted/Descending"),
+            SyncState::new("v1782900006;n900;g2;m715194045007;b450"),
+        ),
+        (
+            imap("Counted/Widening"),
+            SyncState::new("v1782900009;n4392;g2;m715194045007;r;w120"),
+        ),
+        (
+            imap("Counted/Restarted"),
+            SyncState::new("v1782900010;n900;g2;m715194045007;x;b450"),
+        ),
+        (
+            imap("Counted/No modseq"),
+            SyncState::new("v1782900011;n900;g2;r"),
+        ),
+        // A pass that could not count the folder, and one that may have missed a message as well.
+        (
+            imap("Uncounted"),
+            SyncState::new("v1782900007;n4392;g2;m715194045007"),
+        ),
+        (
+            imap("Uncounted/Missed"),
+            SyncState::new("v1782900008;n4392;g2;m715194045007;x"),
+        ),
         (
             SyncScope::GraphFolderList {
                 account: account("graph"),
@@ -106,6 +162,16 @@ fn mail_scopes() -> Vec<(SyncScope, SyncState)> {
                  ?$deltatoken=bWFpbA"
             )),
         ),
+        // Listed for identities alone.
+        (
+            graph("AAMkAGI2TGuLIDE="),
+            SyncState::new(
+                "identity https://graph.microsoft.com/v1.0/me/mailFolders('AAMkAGI2TGuLIDE=')\
+                 /messages/delta?$deltatoken=aWRz",
+            ),
+        ),
+        // A listing that ended without a delta link.
+        (graph("AAMkAGI2TGuLPEN="), SyncState::new("graph-pending")),
         (
             SyncScope::GmailLabelList {
                 account: account("gmail"),

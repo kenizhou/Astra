@@ -8,7 +8,7 @@ use engine_core::{
 use super::*;
 use crate::{
     FeedStream, ListedAfter, RAW_STATE_FEED, SyncKind,
-    feed_test_support::{at, flagged, folder, key, message, moved, read, scope},
+    feed_test_support::{at, flagged, folder, key, message, moved, read, read_within, scope},
 };
 
 /// A feed that replays `items` whatever it is asked, and lists the mail of one folder.
@@ -28,8 +28,17 @@ impl Replayed {
         }
     }
 
+    pub(super) fn proving(self, guarantee: FeedGuarantee) -> Self {
+        Self { guarantee, ..self }
+    }
+
     pub(super) fn throttled_after(items: Vec<FeedItem>) -> Self {
-        let failure = || PassFailure::Failed(ProviderError::rate_limited("429", None));
+        Self::failing_after(items, || {
+            PassFailure::Failed(ProviderError::rate_limited("429", None))
+        })
+    }
+
+    pub(super) fn failing_after(items: Vec<FeedItem>, failure: fn() -> PassFailure) -> Self {
         Self {
             failure: Some(failure),
             ..Self::explicit(items)
@@ -190,10 +199,7 @@ async fn a_destroy_seen_by_an_unfinished_pass_reaches_the_next_one() {
 
 #[tokio::test]
 async fn a_feed_that_proves_no_end_finishes_no_delta() {
-    let feed = Replayed {
-        guarantee: FeedGuarantee::ProgressOnly,
-        ..Replayed::explicit(vec![exhausted("s1", "s2")])
-    };
+    let feed = Replayed::explicit(vec![exhausted("s1", "s2")]).proving(FeedGuarantee::ProgressOnly);
     assert_eq!(unfinished(&feed).await.why(), Stopped::Unproven);
 }
 
@@ -266,7 +272,8 @@ async fn a_pass_that_fails_after_a_checkpoint_says_how_far_it_got() {
 #[tokio::test]
 async fn only_this_module_collects_a_stream() {
     let stream: FeedStream<'_> = Box::pin(futures_util::stream::iter([Ok(exhausted("s1", "s2"))]));
-    let collected = Collected::collect(FeedPass::new(stream), true, |m| m).await;
+    let collected =
+        Collected::collect(FeedPass::new(stream), FeedGuarantee::EndsExplicitly, |m| m).await;
     assert!(matches!(collected, Ok(Collected::Finished(_))));
 }
 
@@ -295,10 +302,10 @@ async fn a_snapshot_covers_no_message_from_before_its_window() {
     let finish = async |window: MailboxWindows| {
         let feed = Replayed::explicit(vec![FeedItem::End(PassOutcome::Complete {
             to: at("s9"),
-            window,
+            window: window.clone(),
             fell_back: true,
         })]);
-        match read(&feed, &scope(), Some(&at("s1"))).await {
+        match read_within(&feed, &scope(), Some(&at("s1")), window).await {
             Ok(Collected::Finished(finished)) => (feed, finished),
             other => panic!("a complete snapshot finishes: {other:?}"),
         }
@@ -376,6 +383,33 @@ fn a_message_that_could_not_be_read_is_named_until_it_is() {
     assert_eq!(ids(&held.changed), ["m1", "m3"]);
     assert_eq!(held.removed, []);
     assert_eq!(held.unreadable, [key("m1"), key("m2"), key("m4")]);
+}
+
+/// A state change is news of a message the server holds, so it takes back an earlier destroy. A
+/// destroy after it takes the change back.
+#[test]
+fn a_state_change_and_a_destroy_of_one_message_leave_the_later() {
+    let destroyed = || FeedChanges {
+        removed: vec![key("m1"), key("m2")],
+        ..FeedChanges::default()
+    };
+    let changed = || FeedChanges {
+        patched: vec![flagged("m1")],
+        ..FeedChanges::default()
+    };
+    let mut net = NetChanges::default();
+    net.absorb(destroyed());
+    net.absorb(changed());
+    let back = net.into_changes();
+    assert_eq!(back.removed, [key("m2")]);
+    assert_eq!(back.patched, [flagged("m1")]);
+
+    let mut net = NetChanges::default();
+    net.absorb(changed());
+    net.absorb(destroyed());
+    let gone = net.into_changes();
+    assert_eq!(gone.removed, [key("m1"), key("m2")]);
+    assert_eq!(gone.patched, []);
 }
 
 /// The message a host looks for, by its `Message-ID` for example, may be the one nobody could

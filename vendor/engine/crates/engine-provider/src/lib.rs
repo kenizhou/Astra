@@ -128,7 +128,8 @@ pub use capability_calendar::{OverrideSurvival, RsvpControls};
 pub use cause::{CauseCode, CauseStatus, FailureCause, ReplyStatus};
 pub use change_log::{ChangeLog, before_change, recording_changes};
 pub use collected::{
-    Collected, Coverage, Finished, ReadFailure, Seen, SeenParts, Stopped, Unfinished,
+    Collected, Coverage, Finished, FinishedPages, PagedPass, PagedStep, ReadFailure, Seen,
+    SeenParts, Stopped, Unfinished, UnfinishedPages,
 };
 pub use collection::{AddressBookCollections, CalendarCollections, NewAddressBook, NewCalendar};
 pub use connect_observer::{ConnectObserver, ConnectService, ConnectStep, IgnoreConnectSteps};
@@ -158,7 +159,9 @@ pub use identity::{IdentityControls, SenderIdentity, SenderIdentityId};
 pub use keyword_name::{KeywordName, keyword_named};
 pub use mail_edit::{MailEdit, MailEditReceipt};
 pub use mail_labels::{LabelChange, LabelReceipt, MailLabels};
-pub use mail_queries::{ListFolder, ListPage, ListState, ListThread, MailList, MailQueries};
+pub use mail_queries::{
+    ListFolder, ListFrom, ListPage, ListState, ListThread, MailList, MailQueries,
+};
 pub use mail_rules::{MailRules, guard_version};
 pub use mailbox_edit::{CreateRoleError, MailboxEdit, MailboxEditReceipt};
 pub use mailbox_write::MailboxWrites;

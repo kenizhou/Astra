@@ -93,17 +93,23 @@ mailbox list is built from. Five selectors, one projection:
 - `Newest` — one ordered statement over every account named. **A unified inbox is a
   predicate, not a loop with a merge above it**: the ordering across accounts is the
   backend's, so two accounts cannot be interleaved differently by two callers.
-- `FiledIn(&[(AccountId, MailboxId)])` — the newest rows filed in any named mailbox, each matched
-  within **its own account** (a mailbox id is the account's own), a message in several of them
-  once, ordered exactly like `Newest` (ties on account, scope, key): **a folder's list, and a
-  unified inbox**. The SQLite read walks the partial index
+- `FiledIn(&[(AccountId, MailboxId)], after)` — the newest rows filed in any named mailbox, each
+  matched within **its own account** (a mailbox id is the account's own), a message in several of
+  them once: **a folder's list, and a unified inbox**. Its order is `MailPlace`'s, date, account,
+  key, all descending, so a tie between two scopes of one account breaks on the key where `Newest`
+  breaks it on the scope. A row therefore names its own place, and `after` starts the read below
+  one, whether or not that message is still stored. A message held in two scopes (a move that
+  only one folder's sync has seen) is listed once; the copy kept may name its old folder until the
+  next sync. The SQLite read walks the partial index
   `membership_mailbox_date (value, scope_key, date_utc, provider_key) WHERE kind = 'mailbox'`
-  newest-first, key-only and covering, one seek per mailbox and account scope; the walks are
-  merged, de-duplicated on `(account, scope, key)` and cut at `limit`, and only then are the
-  survivors projected. No sort, and it costs the rows returned, not the folder or the account.
+  newest-first, key-only and covering, one seek per mailbox and account scope; the walks are merged,
+  de-duplicated on `(date, account, key)` and cut at `limit`, and only then are the survivors
+  projected. No sort, and it costs the rows returned, not the folder, the account or how far down
+  `after` is.
   The index needs the message's date on the junction row, `membership.date_utc` (v24), a copy of
   `message.date_utc` that **triggers** keep (a membership insert, a message insert, and a change of
-  its date), so no write path has to remember it. `Engine::mailbox_window` is the facade.
+  its date), so no write path has to remember it. `Engine::mailbox_window` and
+  `Engine::mailbox_page` are the facade.
 - `Mailbox { mailbox, since, until }` — one mailbox over a span of time.
 - `Threads(&[ThreadId])` and `Keys(&[ProviderKey])` — targeted seeks, one cached
   statement per value, against `message_account_thread` / `message_account_key`.
@@ -522,7 +528,7 @@ explicit `removed` keys, a `present` id set (reconcile only), an optional `total
   resumes from the last committed checkpoint instead of re-downloading from the start:
   the IMAP cold backfill checkpoints its lowest-committed UID per fetch group
   (`imap-smtp.md`), so a killed backfill of a large mailbox continues below the
-  watermark. (A JMAP/Graph backfill is fast HTTP paging that is not cheaply resumable
+  watermark. (A JMAP/Graph pass over `stream_email` is fast HTTP paging that is not cheaply resumable
   mid-pass, so its intermediate chunks are *held* — visible but no checkpoint — and a
   final marker chunk carries the cursor; a crash there re-runs the pass.)
 - **Reconcile** — a re-snapshot: an IMAP `UIDVALIDITY` reset, a JMAP
@@ -535,6 +541,22 @@ explicit `removed` keys, a `present` id set (reconcile only), an optional `total
   checkpoint-resumable (a crash re-runs the pass), acceptable because a re-snapshot is
   the rare path. A crash mid-reconcile leaves the prior cursor intact, so the next sync
   re-runs it idempotently.
+
+**A pass over a feed.** Where the adapter offers a feed that proves its ends (`providers.md`,
+`Provider::mail_feed`), `engine-sync::feed_drain` reads it step by step through `PagedPass` and
+commits by the same helpers, windows and stamps. What differs is what ends a pass:
+
+- **Only `PagedStep::Finished` concludes anything.** A complete snapshot applies the accumulated
+  present set (the reconcile's last commit, above); an exhausted delta ends the pass, which lets the
+  store settle a change whose answer was lost. After `CutShort`, `Listed`, `Progress`, a bare end or
+  an error nothing is removed or settled: the store keeps the last checkpoint, and the next pass
+  goes on from it.
+- **A checkpoint is stored as it comes**, so a JMAP delta that breaks off resumes from its last page.
+- **A message the feed names as unreadable fails the pass**, `Permanent`, before its item or any
+  later checkpoint is stored, which is what `stream_email` does. The store has no place to say that
+  a message is missing, so a cursor stored past it would lose it for good.
+- **The feed is handed its own cursor.** The depth stamp comes off before the `Checkpoint` is made
+  and goes on every cursor stored.
 
 **Two decoupled knobs (`StreamTuning { window, fetch_batch, chunk_size }`).** A single
 page size used to conflate network batching with commit granularity. `fetch_batch`
@@ -898,8 +920,8 @@ not. The cursor clear leaves scope rows and objects in place — the re-snapshot
 and tombstones them — so nothing is orphaned, and the durable outbox is untouched.
 
 A fix to one adapter's **sync**, rather than to decoding, does not need this: the adapter
-versions its own cursor and reads an older one as no cursor, so only its scopes re-sync
-(IMAP: `CURSOR_VERSION`, `imap-smtp.md`).
+versions its own cursor and reads an older one as no cursor, or as one whose position holds and
+whose claims do not, so only its scopes re-sync (IMAP: `CURSOR_VERSION`, `imap-smtp.md`).
 
 Version **6** is a bump that is not about decoding bytes: a mailbox now carries the caller's
 rights (`Mailbox::access`, `modeling.md`), read from JMAP `myRights` and the IMAP `MYRIGHTS`
