@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::{ContactFieldSet, ContactProperty, PropertyId};
 use crate::{
     extended::ExtendedProperties,
-    ids::{AddressBookId, ContactId},
+    ids::{AddressBookId, ContactId, Uid},
     membership::Memberships,
     raw::{RawJsContact, RawProviderJson, RawVcard},
     time::UtcDateTime,
@@ -71,11 +71,16 @@ pub enum NameComponentKind {
 
 /// One structured name component.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct NameComponent {
     /// Component kind.
     pub kind: NameComponentKind,
     /// Component text.
     pub value: String,
+    /// The component's phonetic form, in the system [`ContactName::phonetic_system`] names
+    /// (RFC 9553 §2.2.1.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonetic: Option<String>,
 }
 
 impl NameComponent {
@@ -85,7 +90,15 @@ impl NameComponent {
         Self {
             kind,
             value: value.into(),
+            phonetic: None,
         }
+    }
+
+    /// Sets the phonetic form.
+    #[must_use]
+    pub fn with_phonetic(mut self, phonetic: impl Into<String>) -> Self {
+        self.phonetic = Some(phonetic.into());
+        self
     }
 }
 
@@ -99,13 +112,29 @@ pub struct ContactName {
     pub components: Vec<NameComponent>,
     /// Sort strings keyed by component kind/name.
     pub sort_as: BTreeMap<String, String>,
-    /// Phonetic transcription system, when declared.
+    /// The system the components' phonetic forms are in, when declared: an RFC 9553 §2.2.1.1
+    /// value (`ipa`, `jyut`, `piny`), or [`PHONETIC_SYSTEM_SCRIPT`] for a form that respells the
+    /// name in another script (kana for a kanji name) and names no system. RFC 9553 has no
+    /// default: a card with a phonetic form must say one of the two.
     pub phonetic_system: Option<String>,
     /// Unknown name data.
     pub extensions: ExtendedProperties,
 }
 
+/// The [`ContactName::phonetic_system`] of a phonetic form that is a script, not a system.
+pub const PHONETIC_SYSTEM_SCRIPT: &str = "script";
+
 impl ContactName {
+    /// Declares the phonetic forms as written in a script, when some component has one and no
+    /// system is declared.
+    pub fn declare_phonetic_script(&mut self) {
+        if self.phonetic_system.is_none()
+            && self.components.iter().any(|part| part.phonetic.is_some())
+        {
+            self.phonetic_system = Some(PHONETIC_SYSTEM_SCRIPT.to_owned());
+        }
+    }
+
     /// Returns a deterministic human-readable name.
     #[must_use]
     pub fn display(&self) -> Option<String> {
@@ -301,8 +330,20 @@ pub struct PersonalInfo {
 pub struct ContactCard {
     /// Provider object id.
     pub id: ContactId,
-    /// Portable JSContact/vCard UID, when supplied.
-    pub uid: Option<String>,
+    /// The card's own `UID`: the vCard `UID` (RFC 6350 §6.7.6) or JSContact `uid` (RFC 9553
+    /// §2.1.9), the identity it keeps across systems. A provider's own object id is never a
+    /// `Uid` (it is [`id`](Self::id)); a source without a real UID gives `None`.
+    ///
+    /// Every deserialization reads it leniently: a value no [`Uid`] takes (empty, or over
+    /// [`Uid::MAX_OCTETS`]) becomes `None` without an error, whether it comes from a stored card
+    /// written before the field was a `Uid` or from a host's JSON. So a host that sends such a
+    /// value gets a card without a `uid`, silently.
+    ///
+    /// On a create, a target that requires one mints it when this is `None`; that is a fallback
+    /// that keeps a retried create of the same draft stable, not an identity, so a host that has
+    /// one sets it here.
+    #[serde(deserialize_with = "lenient_uid")]
+    pub uid: Option<Uid>,
     /// Non-empty address-book membership.
     pub address_books: Memberships<AddressBookId>,
     /// Authority class of the source that supplied this record.
@@ -393,6 +434,15 @@ impl ContactCard {
     pub fn populated_fields(&self) -> ContactFieldSet {
         ContactFieldSet::from_card(self)
     }
+}
+
+/// Reads a stored `uid` written when the field was a plain string: one that is no [`Uid`] loads
+/// as `None` rather than failing the card, and with it every card the store reads in one pass.
+fn lenient_uid<'de, D>(deserializer: D) -> Result<Option<Uid>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.and_then(|uid| Uid::new(uid).ok()))
 }
 
 impl Default for ContactCard {

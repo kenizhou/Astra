@@ -11,6 +11,11 @@
 //! serialization mechanism (an older token is rejected even before its lease
 //! expires once a newer claim bumps the generation).
 //!
+//! It ends with its process, so no other build of the engine ever wrote to it. The rules a store
+//! on disk adds for what an older one left behind have nothing to act on here: a send attempted
+//! without saying what came of it ([`is_unproven_send`](crate::is_unproven_send)), a write in
+//! flight with no mark, a message synced past its own unsettled change.
+//!
 //! [`contract`]: crate::contract
 
 use core::fmt;
@@ -22,7 +27,6 @@ use std::{
 use engine_core::{
     error::FailureClass,
     ids::{AccountId, ContactId, MessageId, ProviderKey},
-    mail::Keyword,
     people::{CanonicalEmail, PeopleSnapshot},
     recipient::{RecipientCoverage, RecipientObservation},
     search_index::{
@@ -30,7 +34,7 @@ use engine_core::{
         MembershipRow,
     },
     sync::{SyncObject, SyncScope, SyncState},
-    time::{ExpansionWindow, UtcDateTime},
+    time::{ExpansionWindow, Horizon, UtcDateTime},
     version::CollectionTag,
     write::{IdempotencyKey, PendingOp, PendingOpId},
 };
@@ -45,10 +49,11 @@ use crate::{
 };
 
 mod contact;
-mod keyword_edits;
 mod lifecycle;
+mod list_order;
 mod outbox;
 mod read;
+mod state_edits;
 mod threading;
 mod write;
 
@@ -87,6 +92,8 @@ pub(super) struct ScopeCell {
     window: Option<ExpansionWindow>,
     /// The collection tag recorded with `state`.
     collection_tag: Option<CollectionTag>,
+    /// The fetch window recorded with `state` (windowed event scopes only).
+    fetch_window: Option<Horizon>,
     objects: HashMap<ProviderKey, Value>,
     fts: HashMap<ProviderKey, Vec<FtsField>>,
     occurrences: HashMap<ProviderKey, Vec<OccurrenceRow>>,
@@ -108,6 +115,7 @@ impl ScopeCell {
             state: None,
             window: None,
             collection_tag: None,
+            fetch_window: None,
             objects: HashMap::new(),
             fts: HashMap::new(),
             occurrences: HashMap::new(),
@@ -162,7 +170,12 @@ impl ScopeCell {
     /// (idempotent on replay); occurrences append (the store keys them by instant,
     /// so a real backend is idempotent — the reference store's append is the known
     /// divergence noted in `store-and-sync.md`).
-    fn apply_derived(&mut self, derived: &DerivedWrite) {
+    ///
+    /// `began` is when the pass began reading the server: the date of a message stored for the
+    /// first time that the server gave no arrival for, unless the write says it is older, and the
+    /// latest such a message already held can be dated.
+    fn apply_derived(&mut self, derived: &DerivedWrite, began: UtcDateTime) {
+        let first = derived.first_dates(began);
         for key in &derived.removed {
             self.remove_derived(key);
         }
@@ -182,13 +195,19 @@ impl ScopeCell {
             let mut row = row.clone();
             // `thread_id` and `preview` are the two columns no provider supplies: the first is
             // engine-derived wherever the provider assigns no thread ids, the second computed by
-            // the body sync wherever there is no server snippet. `None` from a whole object means
-            // "nothing to say", so what is stored is kept rather than blanked (matches
-            // `store-sqlite`'s `COALESCE`).
+            // the body sync wherever there is no server snippet. The date is the device's where
+            // the server gave no arrival. `None` from a whole object means "nothing to say", so
+            // what is stored is kept rather than blanked (matches `store-sqlite`'s `COALESCE`).
             if let Some(existing) = self.messages.get(&row.key) {
                 row.thread_id = row.thread_id.or_else(|| existing.thread_id.clone());
                 row.preview = row.preview.or_else(|| existing.preview.clone());
+                row.date_utc = row
+                    .date_utc
+                    .or(existing.date_utc.map(|held| held.min(began)));
             }
+            row.date_utc = row
+                .date_utc
+                .or_else(|| Some(first.get(&row.key).copied().unwrap_or(began)));
             self.messages.insert(row.key.clone(), row);
         }
         for row in &derived.state_changes {
@@ -220,6 +239,14 @@ impl ScopeCell {
                 memberships.extend(mailboxes.iter().map(|value| MembershipRow {
                     key: row.key.clone(),
                     kind: MembershipKind::Mailbox,
+                    value: value.clone(),
+                }));
+            }
+            if let Some(categories) = &row.categories {
+                memberships.retain(|m| m.kind != MembershipKind::Category);
+                memberships.extend(categories.iter().map(|value| MembershipRow {
+                    key: row.key.clone(),
+                    kind: MembershipKind::Category,
                     value: value.clone(),
                 }));
             }
@@ -264,8 +291,11 @@ struct OpCell {
     /// The token of the attempt that recorded handing the message over, while it matters.
     handed_over: Option<FenceToken>,
     /// When the op reached a terminal state, once it has; set by the sweep that applies its
-    /// keyword change ([`Inner::settle_keyword_edits`]).
+    /// state change ([`Inner::settle_state_edits`]).
     settled_at: Option<UtcDateTime>,
+    /// Whether the server has said what it holds since the op was let go, so its change is no
+    /// longer shown.
+    server_spoke: bool,
 }
 
 /// The whole store state, behind one mutex (a reference impl, not a throughput
@@ -284,9 +314,12 @@ struct Inner {
     /// Keyed by (account, contact, **resource**) — a card can carry several media
     /// resources and they must not share a cache entry.
     contact_photos: BTreeMap<(AccountId, ContactId, String), PhotoCell>,
-    /// The keywords the server last reported for a message with a queued change still unsettled
-    /// ([`KeywordEdit`](engine_core::write::KeywordEdit)).
-    server_keywords: HashMap<(AccountId, ProviderKey), BTreeSet<Keyword>>,
+    /// What the server last reported on one axis of a message with a queued change to it still
+    /// unsettled ([`StateEdit`](engine_core::write::StateEdit)).
+    server_sets: HashMap<state_edits::ServerSetKey, BTreeSet<String>>,
+    /// Each account's cached list of labels
+    /// ([`Store::replace_account_labels`](crate::Store::replace_account_labels)).
+    labels: BTreeMap<AccountId, Vec<engine_core::mail::Label>>,
 }
 
 /// One cached photo entry: the bytes, or a stamped record that there are none.
@@ -303,6 +336,27 @@ pub(super) struct PhotoCell {
 struct ObservationCell {
     observation: RecipientObservation,
     suppressed: bool,
+}
+
+/// Records `observation` once per `(account, source message, email)`. A replay changes nothing
+/// but a sent instant the stored observation lacks: it is the source message's, which never
+/// changes, so the replay read what the first read could not.
+fn record_observation(
+    observations: &mut BTreeMap<(AccountId, MessageId, CanonicalEmail), ObservationCell>,
+    observation: &RecipientObservation,
+) {
+    let key = (
+        observation.account.clone(),
+        observation.source_message.clone(),
+        observation.email.clone(),
+    );
+    let cell = observations.entry(key).or_insert_with(|| ObservationCell {
+        observation: observation.clone(),
+        suppressed: false,
+    });
+    if cell.observation.sent_at.is_none() {
+        cell.observation.sent_at = observation.sent_at;
+    }
 }
 
 /// An in-memory [`Store`](crate::Store) + [`StoreRead`](crate::StoreRead),
@@ -336,7 +390,8 @@ impl<C: Clock> MemStore<C> {
                 recipient_coverage: BTreeMap::new(),
                 contact_availability: BTreeMap::new(),
                 contact_photos: BTreeMap::new(),
-                server_keywords: HashMap::new(),
+                server_sets: HashMap::new(),
+                labels: BTreeMap::new(),
             }),
         }
     }

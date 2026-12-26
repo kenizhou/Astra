@@ -12,7 +12,7 @@ use reqwest::{RequestBuilder, Response, header::RETRY_AFTER};
 
 use crate::{
     classify::{StatusAlone, ThrottleClassifier},
-    deadline::{Exchange, drain, send_bounded},
+    deadline::{Exchange, chunk_within, drain, send_bounded},
     error::SendError,
     gate::RequestGate,
     observer::{IgnoreThrottles, ThrottleEvent, ThrottleObserver},
@@ -163,7 +163,7 @@ impl RetryConfig {
 ///
 /// # What counts as throttled
 ///
-/// A `429`, or a `503` on an idempotent request — and, where the adapter supplied a
+/// A `429`, or a `503` on a request that changes nothing, and, where the adapter supplied a
 /// [`ThrottleClassifier`], whatever else that classifier recognises in a body. The status
 /// rule is applied first and on its own, so the replies that were already waited out are
 /// waited out on exactly the path they always were, and a classifier can only ever add to
@@ -174,7 +174,7 @@ impl RetryConfig {
 /// that lets a `429` be: a throttle is a request the server refused rather than performed, so
 /// a replay cannot apply it twice. That is a promise the classifier makes — see
 /// [`ThrottleClassifier::throttle`](crate::ThrottleClassifier::throttle) — not one the status
-/// carries, which is why the `503` rule still asks about idempotency and this does not.
+/// carries, which is why the `503` rule still asks about the method and this does not.
 ///
 /// # Errors
 ///
@@ -190,7 +190,7 @@ pub async fn send_retrying(
     // Held until this returns, so the account's ceiling counts a retrying request once,
     // from its first attempt to its last.
     let _lane = retry.gate.acquire().await;
-    let idempotent = pending.method().is_idempotent();
+    let safe = pending.method().is_safe();
     let mut number: u32 = 0;
     let mut waited = Duration::ZERO;
     loop {
@@ -200,7 +200,7 @@ pub async fn send_retrying(
         let replay = pending.try_clone();
         let mut response = send_bounded(&client, pending, exchange).await?;
         let status = response.status().as_u16();
-        let (body, stated) = if retryable(status, idempotent) {
+        let (body, stated) = if retryable(status, safe) {
             // The status settles it, so the body is never touched — which matters beyond
             // efficiency: a JMAP EventSource stream comes back through here, and reading
             // one to the end never returns.
@@ -363,6 +363,39 @@ impl Sent {
         let mut response = self.response;
         let body = drain(&mut response).await?;
         decode(&response, body).await
+    }
+
+    /// This reply with up to `limit` bytes of its body read, for no longer than `within`, so
+    /// its connection is free while the reply is kept. Best effort: a read that fails, runs
+    /// past `limit` or out of time keeps what arrived, and the reply stands as it is. For a
+    /// refusal, whose body nothing depends on.
+    pub(crate) async fn read_refusal(self, limit: usize, within: Duration) -> Self {
+        if self.body.is_some() {
+            return self;
+        }
+        let Self {
+            mut response,
+            stated,
+            ..
+        } = self;
+        let deadline = tokio::time::Instant::now() + within;
+        let mut body = Vec::new();
+        while body.len() < limit {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match chunk_within(&mut response, left).await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        body.truncate(limit);
+        Self {
+            response,
+            body: Some(body),
+            stated,
+        }
     }
 
     /// The reply itself, for a caller that wants to stream the body rather than hold it.

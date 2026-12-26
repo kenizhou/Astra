@@ -4,62 +4,29 @@
 //! for a host to render what the store already holds. The writer/lease/outbox half is
 //! [`Store`](crate::Store), in `store.rs`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use async_trait::async_trait;
 use engine_core::{
     ids::{AccountId, MailboxId, ProviderKey, ThreadId},
-    mail::Keyword,
+    mail::{Category, Keyword, Label, LabelId, LabelMailboxes},
     search_index::MailRow,
     sync::SyncScope,
-    time::{ExpansionWindow, Horizon},
+    time::{ExpansionWindow, Horizon, UtcDateTime},
     version::CollectionTag,
-    write::PendingOpId,
+    write::{PendingOpId, PendingOpKind, ResourceKey},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::read_counts::{IndexRowCounts, MailboxCounts};
 use crate::{
     apply::OccurrenceRow,
     error::Result,
+    list_order::{MailFilter, MailListScope, MailOrder},
     outbox::{PendingOpRow, PendingOpState},
+    place::MailPlace,
+    schema_status::SchemaStatus,
 };
-
-/// Counts of the derived index rows an object holds, one field per derived kind.
-///
-/// Returned by [`StoreRead::index_row_counts`] for contract verification and
-/// diagnostics — the searchable query path is the per-store executor, not this
-/// surface. `fts`, `message`, and `event_index` are 0 or 1 (one row per
-/// object); the junction counts are unbounded.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct IndexRowCounts {
-    /// Full-text documents (0 or 1).
-    pub fts: usize,
-    /// Materialized occurrences.
-    pub occurrences: usize,
-    /// Stored mail rows (0 or 1).
-    pub message: usize,
-    /// Mail address-junction rows.
-    pub addresses: usize,
-    /// Membership rows.
-    pub memberships: usize,
-    /// Event scalar-index rows (0 or 1).
-    pub event_index: usize,
-    /// Event participant-junction rows.
-    pub participants: usize,
-}
-
-impl IndexRowCounts {
-    /// Returns `true` if the object has no derived rows of any kind.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.fts == 0
-            && self.occurrences == 0
-            && self.message == 0
-            && self.addresses == 0
-            && self.memberships == 0
-            && self.event_index == 0
-            && self.participants == 0
-    }
-}
 
 /// One row of a mail list read: the stored [`MailRow`], the account it belongs to, and the
 /// collections it is filed in.
@@ -83,6 +50,8 @@ pub struct MailListRow {
     /// `Message` from storage gets the complete set here rather than from a second read that
     /// could be forgotten.
     pub keywords: Vec<Keyword>,
+    /// Every category on the message; empty where the provider keeps none.
+    pub categories: Vec<Category>,
     /// The stored row.
     pub mail: MailRow,
 }
@@ -95,56 +64,26 @@ impl MailListRow {
     /// way the store does — so it happens here, through the same
     /// [`project_message`](engine_core::search_index::project_message), rather than a second time
     /// in each host with its own idea of what a row's sender or preview is.
+    ///
+    /// The columns only a store knows are left empty: a derived thread, a computed preview, and
+    /// the date of a message that has no `received_at`. A message a sync has committed carries
+    /// the last one.
     #[must_use]
     pub fn project(account: &AccountId, message: &engine_core::mail::Message) -> Self {
         Self {
             account: account.clone(),
             mailboxes: message.mailboxes.iter().cloned().collect(),
             keywords: message.keywords.iter().cloned().collect(),
+            categories: message.categories.iter().cloned().collect(),
             mail: engine_core::search_index::project_message(message).row,
         }
     }
-}
 
-/// Where a store's schema stands — what the data is at, what this build expects, and whether
-/// opening it moved.
-///
-/// A support answer, deliberately in the neutral layer rather than in one backend: "which schema
-/// is this user's store on, and did this launch upgrade it" is the same question whether the rows
-/// live in SQLite, in Postgres, or nowhere at all. A backend with no persistent schema reports
-/// `version == expected` and never migrates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchemaStatus {
-    /// The schema version the stored data is at now.
-    pub version: u32,
-    /// The version this build of the engine expects.
-    ///
-    /// Equal to [`version`](SchemaStatus::version) on a store this build can use. A store left
-    /// *ahead* of it — written by a newer build — is refused at open rather than reported here,
-    /// because reading it could misinterpret a shape this build does not know.
-    pub expected: u32,
-    /// The version the store was at when this process opened it, if opening upgraded it.
-    ///
-    /// `None` when nothing moved: an already-current store, or a freshly created one. A host logs
-    /// this once at startup, which is what turns "it broke after the update" into a version pair.
-    pub migrated_from: Option<u32>,
-}
-
-impl SchemaStatus {
-    /// A store that is at the version this build expects and did not migrate on open.
+    /// The message's labels, on whichever axis its provider keeps them ([`LabelId`]).
+    /// `label_mailboxes` is its account's, from the account's mailbox list.
     #[must_use]
-    pub fn current(version: u32) -> Self {
-        Self {
-            version,
-            expected: version,
-            migrated_from: None,
-        }
-    }
-
-    /// Whether opening this store upgraded it.
-    #[must_use]
-    pub fn migrated(&self) -> bool {
-        self.migrated_from.is_some()
+    pub fn labels(&self, label_mailboxes: &LabelMailboxes) -> Vec<LabelId> {
+        label_mailboxes.labels_of(&self.keywords, &self.mailboxes, &self.categories)
     }
 }
 
@@ -159,6 +98,26 @@ pub enum MailSelector<'a> {
     /// The messages named by these provider keys. Keys not found (moved, tombstoned) are simply
     /// absent; an empty slice selects nothing.
     Keys(&'a [ProviderKey]),
+    /// The messages filed in one mailbox and dated within `[since, until)`. Undated mail has no
+    /// place in a span of time and is not selected; an empty span selects nothing.
+    Mailbox {
+        /// The mailbox the messages are filed in (among any others).
+        mailbox: &'a MailboxId,
+        /// The inclusive lower bound.
+        since: UtcDateTime,
+        /// The exclusive upper bound.
+        until: UtcDateTime,
+    },
+    /// The newest messages filed in any of these `(account, mailbox)` pairs, whatever their date —
+    /// the windowed list of one folder, or of several (a unified inbox).
+    ///
+    /// Each mailbox is matched **within its own account only**: a mailbox id is the provider's
+    /// own, so the same one on two accounts (`INBOX`) names two folders. A pair whose account is
+    /// not among the accounts the read is given selects nothing. A message filed in several of
+    /// the named mailboxes, or held in two scopes, is one row. In the order of [`MailPlace`];
+    /// undated mail is selected, and last. An empty slice selects nothing. With a place, only the
+    /// rows that follow it.
+    FiledIn(&'a [(AccountId, MailboxId)], Option<&'a MailPlace>),
 }
 
 /// A minimal lease-free read/inspection surface.
@@ -212,6 +171,17 @@ pub trait StoreRead: Send + Sync {
     /// Returns `StoreError::Backend` on a backend failure.
     async fn collection_tag(&self, scope: &SyncScope) -> Result<Option<CollectionTag>>;
 
+    /// The date window a windowed event scope's cursor was opened over, or `None` if no pass
+    /// has recorded one ([`ApplyBatch::fetch_window`](crate::ApplyBatch::fetch_window)).
+    ///
+    /// A lease-free read: the engine compares it with the range a host wants before claiming
+    /// the scope, so a range already inside it is never fetched again.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn fetch_window(&self, scope: &SyncScope) -> Result<Option<Horizon>>;
+
     /// The provider keys of live (non-tombstoned) objects in a scope.
     ///
     /// # Errors
@@ -226,6 +196,37 @@ pub trait StoreRead: Send + Sync {
     ///
     /// Returns `StoreError::Backend` on a backend failure.
     async fn object_payload(&self, scope: &SyncScope, key: &ProviderKey) -> Result<Option<Value>>;
+
+    /// The live objects of a scope named by `keys`, as `(provider key, normalized payload)` pairs
+    /// in ascending key order: [`object_payload`](StoreRead::object_payload) for many keys in one
+    /// read, so resolving a set of keys costs a query per scope and not one per key and scope.
+    ///
+    /// A key the scope does not hold (or holds tombstoned) is absent, a key named twice is
+    /// returned once, and an empty `keys` or an unknown scope reads back empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn object_payloads(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<Vec<(ProviderKey, Value)>>;
+
+    /// The stored date of each message of `scope` named by `keys`: when it arrived
+    /// ([`MailRow::date_utc`]). A key the scope holds no dated message for is absent.
+    ///
+    /// Asked of one scope, because two of an account's scopes can hold one key while a message
+    /// moves between their folders, each with a date of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn mail_arrivals(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<BTreeMap<ProviderKey, UtcDateTime>>;
 
     /// Every live (non-tombstoned) object in a scope as `(provider key, normalized
     /// payload)` pairs, in ascending key order. A batch read for building per-account
@@ -273,10 +274,10 @@ pub trait StoreRead: Send + Sync {
     /// Returns `StoreError::Backend` on a backend failure.
     async fn has_ungrouped_graphed_mail(&self, account: &AccountId) -> Result<bool>;
 
-    /// Rows sort newest first with undated messages last — they enter a window only if dated ones
-    /// leave room — and the order is **total**: ties break on the row's own identity, so two
-    /// reads of an unchanged store return the same sequence and a host reconciling by row id sees
-    /// no movement.
+    /// Rows sort newest first by when each message arrived, which is when this store first held it
+    /// where the server gave no arrival ([`MailRow::date_utc`]), and the order is **total**: ties
+    /// break on the row's own identity, so two reads of an unchanged store return the same sequence
+    /// and a host reconciling by row id sees no movement.
     ///
     /// # Errors
     ///
@@ -287,6 +288,81 @@ pub trait StoreRead: Send + Sync {
         select: MailSelector<'_>,
         limit: usize,
     ) -> Result<Vec<MailListRow>>;
+
+    /// The rows of `scope` that meet `filter` (every row when `None`), ranked by `order`
+    /// ([`MailOrder::compare`]) and capped at `limit`: a folder's list sorted or narrowed by the
+    /// person reading it.
+    ///
+    /// The whole scope is filtered and ranked before the cap, so the window is the true top of the
+    /// order and not a re-ranking of the newest rows. With no filter and
+    /// [`MailOrder::newest_first`] it returns what [`list_mail`](Self::list_mail) does, but for a
+    /// date tied between two scopes of one account and a message held in both
+    /// ([`MailPlace`]). An empty scope returns nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn list_mail_ordered(
+        &self,
+        scope: MailListScope<'_>,
+        filter: Option<MailFilter<'_>>,
+        order: MailOrder,
+        limit: usize,
+    ) -> Result<Vec<MailListRow>>;
+
+    /// How many rows of `scope` meet `filter` (every row when `None`): the length of the list
+    /// [`list_mail_ordered`](Self::list_mail_ordered) reads with no cap, without reading it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn count_mail(
+        &self,
+        scope: MailListScope<'_>,
+        filter: Option<MailFilter<'_>>,
+    ) -> Result<usize>;
+
+    /// The date of the oldest message `account` holds in `mailbox`: how far back this store
+    /// reaches for that mailbox, whatever window synced it. `None` when the mailbox holds no
+    /// dated mail.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn oldest_in_mailbox(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<Option<UtcDateTime>>;
+
+    /// How many messages `account` holds in each mailbox, and how many of them are unread, read
+    /// from the index alone: no payload is opened and no message is built.
+    ///
+    /// A message filed in several mailboxes (JMAP, Gmail labels) counts in each. A mailbox that
+    /// holds no message has no entry: absent means `0 / 0`. Counts are of what this device
+    /// **holds**, not of what the server does (a window that has not been backfilled is not in
+    /// them), and move with every sync and every queued flag change.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn mailbox_counts(
+        &self,
+        account: &AccountId,
+    ) -> Result<BTreeMap<MailboxId, MailboxCounts>>;
+
+    /// The counts [`mailbox_counts`](Self::mailbox_counts) gives `mailbox` alone, at the cost of
+    /// that mailbox's size rather than the account's. A mailbox that holds nothing has zero counts
+    /// (not an absent entry), as does an account the store has never seen.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn mailbox_counts_of(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<MailboxCounts>;
 
     /// The materialized occurrences in a scope that overlap `window`, ascending by
     /// `(start, end, event)`.
@@ -341,6 +417,43 @@ pub trait StoreRead: Send + Sync {
     /// Returns `StoreError::Backend` on a backend failure.
     async fn list_pending_ops(&self, account: AccountId) -> Result<Vec<PendingOpRow>>;
 
+    /// `account`'s sends awaiting confirmation: the rows of
+    /// [`list_pending_ops`](Self::list_pending_ops) of that kind and state.
+    ///
+    /// Every mail pass asks this, so a backend that can leaves the payloads of the other ops
+    /// unread: a draft waiting to be saved or sent carries its attachments.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn list_unconfirmed_sends(&self, account: AccountId) -> Result<Vec<PendingOpRow>> {
+        let mut rows = self.list_pending_ops(account).await?;
+        rows.retain(|row| {
+            row.kind == Some(PendingOpKind::MailSubmit)
+                && row.state == PendingOpState::NeedsConfirmation
+        });
+        Ok(rows)
+    }
+
+    /// `account`'s ops still waiting to run on `resource`: the rows of
+    /// [`list_pending_ops`](Self::list_pending_ops) on it that are `Pending`, in id order.
+    ///
+    /// A drain asks this before each op, so a backend that can reads the payloads of these ops
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn list_waiting_ops(
+        &self,
+        account: AccountId,
+        resource: &ResourceKey,
+    ) -> Result<Vec<PendingOpRow>> {
+        let mut rows = self.list_pending_ops(account).await?;
+        rows.retain(|row| row.resource_key == *resource && row.state == PendingOpState::Pending);
+        Ok(rows)
+    }
+
     /// The counts of derived index rows currently stored for an object, across
     /// every derived kind. Zero for an absent or fully-tombstoned object.
     ///
@@ -352,4 +465,26 @@ pub trait StoreRead: Send + Sync {
         scope: &SyncScope,
         key: &ProviderKey,
     ) -> Result<IndexRowCounts>;
+
+    /// The labels the account listed at its last refresh
+    /// ([`Store::replace_account_labels`](crate::Store::replace_account_labels)), in the order
+    /// it listed them. Empty for an account that keeps no list and for one never refreshed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn account_labels(&self, account: &AccountId) -> Result<Vec<Label>>;
+
+    /// The labels the account's stored messages carry, whether or not the account lists them:
+    /// every distinct keyword that [`LabelId::is_label_keyword`] accepts (never a protocol's own
+    /// or a junk verdict) and every distinct category.
+    ///
+    /// Labels that are mailboxes (Gmail) are **not** read from the messages: a message's
+    /// mailbox memberships mix folders and labels, and which mailbox is a label is the
+    /// mailbox list's to say, so those come from the registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Backend` on a backend failure.
+    async fn labels_in_use(&self, account: &AccountId) -> Result<BTreeSet<LabelId>>;
 }

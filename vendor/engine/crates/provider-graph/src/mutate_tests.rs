@@ -12,6 +12,7 @@ use engine_provider::MailEdit;
 use super::*;
 use crate::{
     GraphClient,
+    categories::Categories,
     test_support::{
         capturing_server, fake_client, fake_client_fallible, json, retry, tls, user_agent,
     },
@@ -74,7 +75,9 @@ async fn set_keywords_with_both_sides_empty_is_a_no_op() {
         add: set(&[]),
         remove: set(&[]),
     };
-    let receipt = edit_mail(&client, &edit).await.unwrap();
+    let receipt = edit_mail(&client, &Categories::default(), &edit)
+        .await
+        .unwrap();
     assert_eq!(receipt.message_key, target());
 }
 
@@ -83,7 +86,9 @@ async fn set_keywords_patches_and_returns_the_target_key() {
     // Routed to the captured real PATCH response; the receipt carries the unchanged key.
     let client = fake_client(vec![("/messages/message-write", json(PATCHED))]);
     let edit = MailEdit::mark_seen(target(), true);
-    let receipt = edit_mail(&client, &edit).await.unwrap();
+    let receipt = edit_mail(&client, &Categories::default(), &edit)
+        .await
+        .unwrap();
     assert_eq!(receipt.message_key, target());
 }
 
@@ -93,37 +98,46 @@ async fn move_returns_the_unchanged_target_key() {
     // receipt key is the target; the destination reconciles on its next sync.
     let client = fake_client(vec![("/messages/message-write/move", json(MOVED))]);
     let edit = MailEdit::move_to(target(), MailboxId::try_from("folder-archive").unwrap());
-    let receipt = edit_mail(&client, &edit).await.unwrap();
+    let receipt = edit_mail(&client, &Categories::default(), &edit)
+        .await
+        .unwrap();
     assert_eq!(receipt.message_key, target());
 }
 
 #[tokio::test]
-async fn delete_succeeds_and_is_idempotent_on_404() {
+async fn deleting_a_message_that_is_not_there_is_done() {
     // A 204 (no body) → success.
     let ok = fake_client(vec![("/permanentDelete", serde_json::Value::Null)]);
     assert_eq!(
-        edit_mail(&ok, &MailEdit::delete(target()))
+        edit_mail(&ok, &Categories::default(), &MailEdit::delete(target()))
             .await
             .unwrap()
             .message_key,
         target()
     );
-    // Already gone (404) → idempotent success.
-    let gone = fake_client_fallible(vec![("/permanentDelete", Err((404, json("{}"))))]);
-    assert!(edit_mail(&gone, &MailEdit::delete(target())).await.is_ok());
+    let body = serde_json::json!({ "error": { "code": "ErrorItemNotFound", "message": "no" } });
+    let gone = fake_client_fallible(vec![("/permanentDelete", Err((404, body)))]);
+    assert!(
+        edit_mail(&gone, &Categories::default(), &MailEdit::delete(target()))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
-async fn delete_propagates_an_ambiguous_re_delete() {
-    // The re-delete of an already-purged message is `403 ErrorCannotDeleteObject`, not a
-    // clean 404; it propagates (the outbox's NeedsConfirmation owns the ambiguous retry).
-    let body =
-        serde_json::json!({ "error": { "code": "ErrorCannotDeleteObject", "message": "no" } });
-    let client = fake_client_fallible(vec![("/permanentDelete", Err((403, body)))]);
-    let err = edit_mail(&client, &MailEdit::delete(target()))
-        .await
-        .unwrap_err();
-    assert_eq!(err.class(), FailureClass::Permanent);
+async fn a_message_that_may_not_be_deleted_is_reported() {
+    // The first is also how Graph answers for a message in Purges, which nothing tells apart.
+    for code in ["ErrorCannotDeleteObject", "ErrorAccessDenied"] {
+        let body = serde_json::json!({ "error": { "code": code, "message": "no" } });
+        let client = fake_client_fallible(vec![("/permanentDelete", Err((403, body)))]);
+        let edit = MailEdit::delete(target());
+        let deleted = edit_mail(&client, &Categories::default(), &edit).await;
+        assert_eq!(
+            deleted.unwrap_err().class(),
+            FailureClass::Permanent,
+            "{code}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -139,7 +153,9 @@ async fn writes_send_the_expected_request_shapes_over_the_real_transport() {
         add: set(&[SystemKeyword::Seen, SystemKeyword::Flagged]),
         remove: set(&[]),
     };
-    edit_mail(&client, &edit).await.unwrap();
+    edit_mail(&client, &Categories::default(), &edit)
+        .await
+        .unwrap();
     let req = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert!(
         req.starts_with("PATCH /me/messages/message-write "),
@@ -154,7 +170,9 @@ async fn writes_send_the_expected_request_shapes_over_the_real_transport() {
     let (base, rx) = capturing_server("201 Created", MOVED);
     let client = GraphClient::with_base("tok", base, tls(), &retry(), &user_agent()).unwrap();
     let edit = MailEdit::move_to(target(), MailboxId::try_from("folder-archive").unwrap());
-    edit_mail(&client, &edit).await.unwrap();
+    edit_mail(&client, &Categories::default(), &edit)
+        .await
+        .unwrap();
     let req = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert!(
         req.starts_with("POST /me/messages/message-write/move "),
@@ -167,7 +185,7 @@ async fn writes_send_the_expected_request_shapes_over_the_real_transport() {
     // 3. Delete → POST /me/messages/{id}/permanentDelete (empty body).
     let (base, rx) = capturing_server("204 No Content", "");
     let client = GraphClient::with_base("tok", base, tls(), &retry(), &user_agent()).unwrap();
-    edit_mail(&client, &MailEdit::delete(target()))
+    edit_mail(&client, &Categories::default(), &MailEdit::delete(target()))
         .await
         .unwrap();
     let req = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

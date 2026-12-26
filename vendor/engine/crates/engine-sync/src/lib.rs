@@ -59,6 +59,17 @@ pub enum SyncError {
     /// was not claimable).
     #[error("outbox error: {0}")]
     Outbox(String),
+    /// The write is recorded and has not been sent: an older one to the same thing still waits, or
+    /// is taking its time, and goes first. The next [`drain_outbox`] sends it. A
+    /// [`MailEdit`](engine_provider::MailEdit) says so with [`MailEditSent::Queued`] instead.
+    ///
+    /// Not a failure, and nothing to do again: another call could queue a second write. A calendar
+    /// or contact write is never answered so, because no drain sends one.
+    #[error("the write is queued behind an earlier one to the same thing")]
+    Queued {
+        /// The durable op that will be sent.
+        op: engine_core::write::PendingOpId,
+    },
     /// A stored object payload could not be deserialized back into its domain type
     /// (a corrupt row, or a payload written by an incompatible schema).
     #[error("decode error: {0}")]
@@ -161,6 +172,22 @@ pub(crate) trait ScopeSyncer: Sync {
     /// The scope this syncer claims and applies under.
     fn scope(&self, account: &AccountId) -> SyncScope;
 
+    /// Reads from the store what the fetch depends on, once the scope's lease is held and
+    /// before every fetch, a re-claim's included: `cursor` is the one the claim returned.
+    ///
+    /// A read made before the claim can be overtaken by the pass that held the lease, and a
+    /// fetch decided on it then undoes what that pass recorded. Returning a halt releases the
+    /// lease without fetching. Only the event scope has anything to read.
+    async fn prepare(
+        &self,
+        store: &dyn StoreRead,
+        scope: &SyncScope,
+        cursor: Option<&SyncState>,
+    ) -> Result<Option<Self::Halt>, SyncError> {
+        let _ = (store, scope, cursor);
+        Ok(None)
+    }
+
     /// Fetches the scope's changes since `cursor`.
     async fn fetch(
         &self,
@@ -176,7 +203,15 @@ pub(crate) trait ScopeSyncer: Sync {
 
     /// The collection's tag as the listing read it before this pass, recorded with the cursor
     /// ([`ApplyBatch::collection_tag`]). Only a scope that is one listed collection has one.
-    fn collection_tag(&self) -> Option<&engine_core::version::CollectionTag> {
+    fn collection_tag(&self) -> Option<engine_core::version::CollectionTag> {
+        None
+    }
+
+    /// The window `sync`'s cursor was opened over, recorded with it
+    /// ([`ApplyBatch::fetch_window`]). Only a windowed event scope that has just opened one has
+    /// it; a delta continues its cursor's window and leaves the recorded one.
+    fn fetch_window(&self, sync: &ScopeSync<Self::Object>) -> Option<engine_core::time::Horizon> {
+        let _ = sync;
         None
     }
 
@@ -224,6 +259,17 @@ where
         let claim = store
             .claim_sync_scope(account.clone(), &scope, req.clone())
             .await?;
+        match syncer.prepare(store, &scope, claim.state.as_ref()).await {
+            Ok(None) => {}
+            Ok(Some(halt)) => {
+                store.release_sync_scope(claim.lease).await?;
+                return Ok(ScopeRun::Halted(halt));
+            }
+            Err(err) => {
+                let _ = store.release_sync_scope(claim.lease).await;
+                return Err(err);
+            }
+        }
         // Release the lease if the provider fetch fails (e.g. the account is offline),
         // so a leaked lease does not block the next sync with a spurious `ScopeHeld`.
         let fetched = match syncer.fetch(account, claim.state.as_ref()).await {
@@ -251,9 +297,11 @@ where
                 return Err(err);
             }
         };
+        let tag = syncer.collection_tag();
         let batch = ApplyBatch::new(&sync.update, &derived, &[], &sync.next_cursor)
             .with_recipient_observations(&observations)
-            .with_collection_tag(syncer.collection_tag());
+            .with_collection_tag(tag.as_ref())
+            .with_fetch_window(syncer.fetch_window(&sync));
         let batch = read_since(batch, &claim.lease, req);
         match store.apply_sync_update(&claim.lease, batch).await {
             Ok(applied) => {
@@ -316,7 +364,7 @@ pub(crate) fn derive_messages(messages: &[Message]) -> DerivedWrite {
 }
 
 /// Marks `batch` as read by the pass holding `lease`, claimed under `req`, so the store keeps
-/// showing a queued keyword change the server accepted after the pass began reading.
+/// showing a queued state change the server accepted after the pass began reading.
 ///
 /// The pass start is read off the lease rather than a clock of this crate's: a lease's expiry is
 /// the store's clock at the claim plus the TTL asked for, and the handle keeps that expiry however
@@ -348,17 +396,22 @@ mod body;
 mod calendar;
 mod calendar_scopes;
 mod contact;
+mod feed_drain;
 mod horizon;
 mod keep_alive;
+mod labels;
 mod mail_account;
 mod mail_report;
 mod observer;
 mod outbox;
 mod progress;
+mod reach;
 mod recipients;
+mod scope_wait;
 mod sent_copies;
 mod source_answer;
 mod stream;
+mod stream_drain;
 mod threading;
 mod vanished;
 mod warm;
@@ -383,14 +436,15 @@ pub use mail_report::{FolderSync, MailSyncReport, SyncTiming};
 pub use observer::{IgnoreCommits, SyncCommit, SyncObserver};
 pub use outbox::{
     CalendarWriteOutcome, ContactWriteOutcome, DraftPut, DrainOutcome, DrainReport, DrainedOp,
-    MailEditOutcome, MailEditSent, MailboxChange, MailboxEditOutcome, MailboxNameError,
-    MailboxPlace, PutDraftOutcome, ReportOutcome, SubmitOutcome, create_calendar_event,
-    create_contact, delete_calendar_event, delete_contact, delete_draft_mail, drain_outbox,
-    edit_mail, edit_mailbox, mail_edit_op, patch_calendar_event, patch_contact,
-    put_calendar_document, put_draft_mail, queue_mail_edit, report_message, rsvp_calendar_event,
-    send_mail_edit, submit_mail, validate_mailbox_name,
+    LabelEditOutcome, MailEditOutcome, MailEditSent, MailboxChange, MailboxEditOutcome,
+    MailboxNameError, MailboxPlace, PutDraftOutcome, ReportOutcome, SubmitOutcome, WithdrawnOp,
+    create_calendar_event, create_contact, delete_calendar_event, delete_contact,
+    delete_draft_mail, drain_outbox, edit_label, edit_mail, edit_mailbox, mail_edit_op,
+    patch_calendar_event, patch_contact, put_calendar_document, put_draft_mail, queue_mail_edit,
+    report_message, rsvp_calendar_event, send_mail_edit, submit_mail, validate_mailbox_name,
 };
 pub use progress::{AccountProgress, ProgressSnapshot};
+pub use reach::{CalendarReach, EventScopeReach, ScopeReach, reach_calendar};
 pub use stream::StreamTuning;
 pub use threading::{ThreadRebuildReport, rebuild_thread_index};
 pub use vanished::{forget_vanished_folders, reconcile_folders};

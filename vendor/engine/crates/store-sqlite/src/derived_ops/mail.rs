@@ -9,6 +9,7 @@
 use engine_core::{
     ids::{MessageIdHeader, ThreadId},
     search_index::{MailRow, MailStateRow, MailThreadRow, MembershipKind},
+    time::UtcDateTime,
     version::{ChangeKey, ETag},
 };
 use engine_store::Result;
@@ -30,6 +31,11 @@ use crate::{convert, sql};
 /// the row a user is looking at while a resync lands. A provider that *does* assign them sends
 /// them on every object, so `excluded` wins there and a re-thread still lands.
 ///
+/// **`date_utc` is the arrival, and every row has one.** Where the server gave none, a message
+/// stored for the first time gets `first`, and one already held keeps the date it has, brought
+/// back to `began` where it lies after it: what a pass read had arrived when it began. So the date
+/// this device gives is given once, and an arrival the server does give replaces it.
+///
 /// **`has_attachment` yields to the message's own source** once one has been read
 /// (`source_attachment`, written by `set_mail_has_attachment`). The provider's value is a guess
 /// made without the bytes, and a key's source never changes, so a re-snapshot or re-fetch must
@@ -40,21 +46,23 @@ pub(crate) fn upsert_message(
     scope_key: &str,
     account: &str,
     row: &MailRow,
+    began: UtcDateTime,
+    first: UtcDateTime,
 ) -> Result<()> {
     sql::execute(
         tx,
         "INSERT INTO message (scope_key, provider_key, account, thread_id, message_id, date_utc,
                               flags, has_attachment, size_octets, from_name, from_addr, subject,
-                              preview, last_modified, etag, change_key, mod_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                              preview, last_modified, etag, change_key, mod_seq, importance)
+         VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, ?20), ?7,
                  COALESCE((SELECT has_attachment FROM source_attachment
                             WHERE account = ?3 AND provider_key = ?2), ?8),
-                 ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(scope_key, provider_key) DO UPDATE SET
              account = excluded.account,
              thread_id = COALESCE(excluded.thread_id, message.thread_id),
              message_id = excluded.message_id,
-             date_utc = excluded.date_utc,
+             date_utc = COALESCE(?6, MIN(message.date_utc, ?19), ?20),
              flags = excluded.flags,
              has_attachment = excluded.has_attachment,
              size_octets = COALESCE(excluded.size_octets, message.size_octets),
@@ -65,7 +73,8 @@ pub(crate) fn upsert_message(
              last_modified = excluded.last_modified,
              etag = excluded.etag,
              change_key = excluded.change_key,
-             mod_seq = excluded.mod_seq",
+             mod_seq = excluded.mod_seq,
+             importance = excluded.importance",
         rusqlite::params![
             scope_key,
             row.key.as_str(),
@@ -87,6 +96,9 @@ pub(crate) fn upsert_message(
                 .mod_seq
                 .as_ref()
                 .and_then(|m| i64::try_from(m.get()).ok()),
+            row.importance.as_str(),
+            convert::instant_to_text(began),
+            convert::instant_to_text(first),
         ],
     )?;
     Ok(())
@@ -188,6 +200,15 @@ pub(super) fn apply_state_change(
             row.key.as_str(),
             MembershipKind::Mailbox,
             mailboxes,
+        )?;
+    }
+    if let Some(categories) = &row.categories {
+        replace_kind(
+            tx,
+            scope_key,
+            row.key.as_str(),
+            MembershipKind::Category,
+            categories,
         )?;
     }
     Ok(())

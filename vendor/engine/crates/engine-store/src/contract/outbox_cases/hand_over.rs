@@ -86,7 +86,6 @@ pub(in crate::contract) async fn the_hand_over_is_recorded_under_the_current_lea
             PendingOutcome::Failed {
                 class: FailureClass::Retryable,
                 retry_after: Some(engine_core::time::Duration::ZERO),
-                detail: String::new(),
             },
         )
         .await
@@ -199,6 +198,11 @@ pub(in crate::contract) async fn a_dead_send_that_never_handed_over_is_retried_o
 /// A dead attempt that recorded the hand-over may have delivered the message, and every path
 /// that can meet it says so: it awaits confirmation, no claim takes it, neither host verb acts
 /// on it, and only a confirmation resolves it.
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "one scenario following each dead send down a different path; the assertions are \
+              the contract"
+)]
 pub(in crate::contract) async fn a_dead_send_that_handed_over_awaits_confirmation_on_every_path<
     S: Store + StoreRead,
 >(

@@ -10,17 +10,24 @@
 //! [`ThreadRef`] — and a whole [`Thread`] — carry [`ThreadProvenance`].
 //!
 //! The three axes are kept separate throughout: object identity, collection
-//! membership, and keyword state. See `modeling.md`.
+//! membership, and keyword state, with [`Category`] a further state axis. A [`LabelId`] names
+//! a person's tag on whichever of them its provider keeps it. See `modeling.md`.
 
 mod access;
 mod address;
 mod body;
+mod category;
 mod content;
 mod flags;
 mod header;
+mod importance;
 mod keyword;
+mod label;
+mod label_list;
 mod mailbox;
+mod mailbox_name;
 mod message;
+mod metadata;
 mod payload;
 mod role;
 mod state;
@@ -29,14 +36,23 @@ mod thread;
 pub use access::MailboxAccess;
 pub use address::{EmailAddress, EmailAddressGroup};
 pub use body::EmailBodyPart;
+pub use category::{Category, CategoryError};
 pub use content::{
     AttachmentPartId, InlinePart, MessageAttachment, MessageAttachmentContent, MessageBody,
 };
 pub use flags::MailFlags;
 pub use header::{EmailHeader, Envelope};
+pub use importance::{Importance, ImportanceHeaders};
 pub use keyword::{Keyword, KeywordError, SystemKeyword};
-pub use mailbox::Mailbox;
+pub use label::{LabelId, LabelIdError, LabelMailboxes};
+pub use label_list::{
+    Label, LabelAxis, LabelColour, LabelColours, LabelRename, LabelSupport, Rgb, RgbError,
+    keyword_for_label,
+};
+pub use mailbox::{Mailbox, MailboxKind};
+pub use mailbox_name::{MailboxNameError, validate_mailbox_name};
 pub use message::Message;
+pub use metadata::MessageMetadata;
 pub use payload::{MailContent, StoredContent};
 pub use role::MailboxRole;
 pub use state::{MailState, MailStateChange, StoredState};

@@ -20,10 +20,10 @@ use serde_json::Value;
 
 use crate::{error::FailureClass, ids::ProviderKey, sync::SearchDomain, time::Duration};
 
-#[path = "write_keyword_edit.rs"]
-mod keyword_edit;
+#[path = "write_state_edit.rs"]
+mod state_edit;
 
-pub use keyword_edit::KeywordEdit;
+pub use state_edit::StateEdit;
 
 /// Defines a non-empty string newtype used by the write contract.
 macro_rules! nonempty_str {
@@ -138,6 +138,8 @@ pub enum PendingOpKind {
     /// Changing an account's folder tree: creating, renaming, moving, trashing or deleting
     /// a folder.
     MailboxEdit,
+    /// Changing an account's list of labels: creating, renaming, recolouring or deleting one.
+    MailLabelEdit,
     /// Creating an event.
     CalendarCreate,
     /// Applying an edit to a stored event.
@@ -163,13 +165,14 @@ impl PendingOpKind {
     /// a new variant impossible to forget: adding one there is a compile error, and the
     /// round-trip test over this list is what then catches a missing decode arm, which no
     /// compiler sees because decoding matches strings.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::MailSubmit,
         Self::MailEdit,
         Self::MailReport,
         Self::MailDraftPut,
         Self::MailDraftDelete,
         Self::MailboxEdit,
+        Self::MailLabelEdit,
         Self::CalendarCreate,
         Self::CalendarPatch,
         Self::CalendarDocument,
@@ -190,7 +193,8 @@ impl PendingOpKind {
             | Self::MailReport
             | Self::MailDraftPut
             | Self::MailDraftDelete
-            | Self::MailboxEdit => SearchDomain::Mail,
+            | Self::MailboxEdit
+            | Self::MailLabelEdit => SearchDomain::Mail,
             Self::CalendarCreate
             | Self::CalendarPatch
             | Self::CalendarDocument
@@ -220,11 +224,12 @@ pub struct PendingOp {
     pub resource_key: ResourceKey,
     /// The operation description, interpreted by the outbox/provider layer.
     pub payload: Value,
-    /// The keyword change this op makes, which the store shows from the moment it is queued
-    /// until the server confirms it or refuses it for good ([`KeywordEdit`]). `None` for every
-    /// op whose effect the store learns only from the server.
-    #[serde(default)]
-    pub keyword_edit: Option<KeywordEdit>,
+    /// The state change this op makes, which the store shows from the moment it is queued
+    /// until the server confirms it or refuses it for good ([`StateEdit`]). `None` for every
+    /// op whose effect the store learns only from the server. Serialized under its earlier
+    /// name, so an op queued before the rename reads back with it.
+    #[serde(default, rename = "keyword_edit")]
+    pub state_edit: Option<StateEdit>,
 }
 
 impl PendingOp {
@@ -242,14 +247,14 @@ impl PendingOp {
             depends_on: Vec::new(),
             resource_key,
             payload,
-            keyword_edit: None,
+            state_edit: None,
         }
     }
 
     /// The same op, showing `edit` in the store while it is queued.
     #[must_use]
-    pub fn with_keyword_edit(mut self, edit: KeywordEdit) -> Self {
-        self.keyword_edit = Some(edit);
+    pub fn with_state_edit(mut self, edit: StateEdit) -> Self {
+        self.state_edit = Some(edit);
         self
     }
 }
@@ -269,17 +274,11 @@ pub enum PendingOutcome {
         class: FailureClass,
         /// How long to wait before retrying, if retryable.
         retry_after: Option<Duration>,
-        /// The provider's own words on the refusal, for the row the host
-        /// shows (empty when it gave none — e.g. an interrupted attempt the
-        /// recovery recorded). Defaulted so an outcome serialized before the
-        /// detail was carried still decodes.
-        #[serde(default)]
-        detail: String,
     },
-    /// The outcome is genuinely ambiguous (e.g. a post-DATA SMTP failure that may
-    /// or may not have delivered). The op must **not** be blindly retried; it is
-    /// resolved by sync reconciliation, Message-ID lookup, or explicit
-    /// confirmation.
+    /// The outcome is unknown: the server may have made the write, and no answer says so.
+    /// The op is **never** attempted again on its own. A send, and a draft save, is held until
+    /// its copy syncs back or the host says what became of it; any other change is let go, and
+    /// the next sync shows what the server holds.
     NeedsConfirmation {
         /// Human-facing context for the ambiguity.
         detail: String,
@@ -362,7 +361,6 @@ mod tests {
         let failed = PendingOutcome::Failed {
             class: FailureClass::RateLimited,
             retry_after: Some("PT30S".parse().unwrap()),
-            detail: String::new(),
         };
         let ambiguous = PendingOutcome::NeedsConfirmation {
             detail: "post-DATA timeout".into(),

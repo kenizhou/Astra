@@ -20,8 +20,8 @@ use engine_core::{
     mail::Mailbox,
     sync::SyncUpdate,
 };
-use engine_provider::Provider;
-use provider_imap::{Credentials, ImapAccount, ImapConfig, ImapProvider};
+use engine_provider::{Credential, Provider};
+use provider_imap::{ImapAccount, ImapConfig, ImapProvider};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 /// A live IMAP server this suite can run against.
@@ -73,7 +73,7 @@ pub const SERVERS: [Server; 3] = [STALWART, DOVECOT_REV1, DOVECOT_REV2];
 
 /// Accepts a harness's self-signed certificate. Test-only and deliberately insecure; it
 /// never touches a host trust store.
-fn no_verify_connector() -> TlsConnector {
+pub fn no_verify_connector() -> TlsConnector {
     engine_tls::TlsClientConfig::dangerous_accept_any().connector()
 }
 
@@ -108,6 +108,18 @@ async fn dial(
     mailbox: &str,
     test: &str,
 ) -> Option<LiveProvider> {
+    let mut account = connect_account(server, test).await?;
+    if let Some(handle) = shared {
+        account = account.with_shared_account(handle.clone());
+    }
+    Some(account.provider(MailboxId::try_from(mailbox).unwrap()))
+}
+
+/// The account of `server`, or `None` when its address variable is unset.
+pub async fn connect_account(
+    server: &Server,
+    test: &str,
+) -> Option<ImapAccount<TlsStream<tokio::net::TcpStream>>> {
     let Ok(addr) = std::env::var(server.addr_var) else {
         eprintln!(
             "skipping {test} on {}: {} unset",
@@ -115,19 +127,23 @@ async fn dial(
         );
         return None;
     };
+    Some(connect_account_at(server, &addr).await)
+}
+
+/// The account of `server`, reached at `addr`: its own address, or a proxy in front of it.
+pub async fn connect_account_at(
+    server: &Server,
+    addr: &str,
+) -> ImapAccount<TlsStream<tokio::net::TcpStream>> {
     let host = addr.rsplit_once(':').map_or("localhost", |(host, _)| host);
     let config = ImapConfig::new(
-        addr.as_str(),
+        addr,
         host,
-        Credentials::password(server.account, server.password),
+        Credential::password(server.account, server.password),
     );
-    let mut account = ImapAccount::connect(&config, no_verify_connector())
+    ImapAccount::connect(&config, no_verify_connector())
         .await
-        .unwrap_or_else(|err| panic!("connect to the {} harness: {err}", server.label));
-    if let Some(handle) = shared {
-        account = account.with_shared_account(handle.clone());
-    }
-    Some(account.provider(MailboxId::try_from(mailbox).unwrap()))
+        .unwrap_or_else(|err| panic!("connect to the {} harness: {err}", server.label))
 }
 
 /// One account's folders as the provider reports them.

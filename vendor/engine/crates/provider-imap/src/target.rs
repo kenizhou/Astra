@@ -13,7 +13,7 @@ use engine_core::ids::ProviderKey;
 use engine_provider::{ProviderError, ProviderResult};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::{mail::parse_message_key, parse::SelectData, transport::Connection};
+use crate::{error::ImapResult, mail::parse_message_key, parse::SelectData, transport::Connection};
 
 /// Parses `key`, rejects a control-char mailbox, `SELECT`s that mailbox, guards its
 /// `UIDVALIDITY`, and returns the borrowed mailbox name, the UID and what the `SELECT` read.
@@ -38,6 +38,48 @@ where
     let selected = connection.select(mailbox).await?;
     guard_validity(mailbox, selected.uid_validity, key_validity)?;
     Ok((mailbox, uid, selected))
+}
+
+/// [`select_target`] for a change to the message itself, which the mailbox must still hold.
+///
+/// A server ignores a UID it does not have, and answers a `UID STORE`, `UID MOVE` or `UID EXPUNGE`
+/// of one with `OK` (RFC 9051 §6.4.9). So the UID is asked for first: a change to a message that
+/// another client moved or removed would else be reported as made. One that leaves between the two
+/// commands is still missed.
+///
+/// # Errors
+///
+/// As [`select_target`], and [`ProviderError::conflict`] if the message is no longer there.
+pub(crate) async fn select_message<'k, S>(
+    connection: &mut Connection<S>,
+    key: &'k ProviderKey,
+) -> ProviderResult<(&'k str, u32, SelectData)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (mailbox, uid, selected) = select_target(connection, key).await?;
+    if !holds(connection, uid).await? {
+        return Err(ProviderError::conflict(format!(
+            "the message is no longer in {mailbox}: re-sync before retrying"
+        )));
+    }
+    Ok((mailbox, uid, selected))
+}
+
+/// Whether the open mailbox holds `uid`. A search is one line however large the message. In a
+/// mailbox above the server's message limit it may be cut off without a word
+/// ([`crate::transport_search`]), so there one that does not name the UID is followed by a `FETCH`
+/// of it.
+async fn holds<S>(connection: &mut Connection<S>, uid: u32) -> ImapResult<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let found = connection.uid_search_any(&format!("UID {uid}")).await?;
+    if found.contains(&uid) || !connection.exceeds_message_limit() {
+        return Ok(found.contains(&uid));
+    }
+    let rows = connection.uid_fetch(&uid.to_string(), "UID").await?;
+    Ok(rows.iter().any(|row| row.uid == uid))
 }
 
 /// [`select_target`] for a read: the mailbox is opened read-only (`EXAMINE`), so the peek takes
@@ -67,9 +109,8 @@ where
 /// The mailbox, `UIDVALIDITY` and UID a key names, refused when it is unparseable or its
 /// mailbox name could inject a command.
 fn parse_target(key: &ProviderKey) -> ProviderResult<(&str, u32, u32)> {
-    let (mailbox, key_validity, uid) = parse_message_key(key.as_str()).ok_or_else(|| {
-        ProviderError::invalid_state(format!("unparseable IMAP message key: {}", key.as_str()))
-    })?;
+    let (mailbox, key_validity, uid) = parse_message_key(key.as_str())
+        .ok_or_else(|| ProviderError::invalid_state("unparseable IMAP message key"))?;
     reject_control_chars(mailbox)?;
     Ok((mailbox, key_validity, uid))
 }
@@ -90,7 +131,7 @@ fn guard_validity(mailbox: &str, open: u32, key_validity: u32) -> ProviderResult
 /// escapes only `"`/`\`). Shared with the move-destination check in [`crate::mutate`].
 pub(crate) fn reject_control_chars(name: &str) -> ProviderResult<()> {
     if name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-        return Err(ProviderError::invalid_state(
+        return Err(ProviderError::refused_name(
             "mailbox name contains a control character",
         ));
     }

@@ -24,18 +24,23 @@ use serde_json::json;
 use crate::{
     error::JmapError,
     executor::Executor,
-    request::{Request, capability},
+    request::{CallId, Request, capability},
     session_accounts::SessionAccount,
 };
 
 /// The domains a store is asked about: which the server must serve and the account claim,
 /// and the `get` that answers for each.
-const ASKED: [(SearchDomain, &str, &str); 2] = [
+const ASKED: [(SearchDomain, &str, &str); 3] = [
     (SearchDomain::Mail, capability::MAIL, "Mailbox/get"),
     (
         SearchDomain::Calendar,
         capability::CALENDARS,
         "Calendar/get",
+    ),
+    (
+        SearchDomain::Contacts,
+        capability::CONTACTS,
+        "AddressBook/get",
     ),
 ];
 
@@ -81,7 +86,7 @@ pub(crate) async fn list(executor: &dyn Executor) -> Result<Vec<SharedAccount>, 
     let per_request = session.limits().max_calls_in_request.max(1);
     for batch in questions.chunks(per_request) {
         let mut request = Request::new(using.clone());
-        let calls: Vec<String> = batch
+        let calls: Vec<CallId> = batch
             .iter()
             .map(|(account, _, method)| {
                 request.invoke(*method, json!({ "accountId": account.id, "ids": [] }))

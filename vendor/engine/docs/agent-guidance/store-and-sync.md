@@ -8,7 +8,7 @@ before working in `engine-store`, `store-sqlite`, or `engine-sync`.
 
 ## Scope
 
-Covered here: what a sync scope is, how writers are serialized, what commits
+Covered here: what a sync scope is, how writers are serialised, what commits
 atomically, and how the outbox claims and resolves work.
 
 Out of scope (owned elsewhere): object identity and membership
@@ -81,23 +81,109 @@ unanalysed, and the failure mode is a correct answer arrived at by sorting every
 
 `message` holds one row per stored mail object carrying exactly what a list row, a sort,
 a conversation group and a date filter need — `(account, scope_key, provider_key)`,
-`thread_id`, `message_id`, `date_utc`, the `flags` bitfield, `has_attachment`, and the
+`thread_id`, `message_id`, `date_utc`, the `flags` bitfield, `has_attachment`, the sender's
+`importance` (its RFC 2156 token), and the
 row's visible text (`from_name`, `from_addr`, `subject`, `preview`). `object.payload`
 stays the canonical normalized record and is off the list path entirely: opening a
 message reads it, showing a message in a list does not.
 
 `StoreRead::list_mail(accounts, selector, limit)` is that read, and the only one a
-mailbox list is built from. Three selectors, one projection:
+mailbox list is built from. Five selectors, one projection:
 
 - `Newest` — one ordered statement over every account named. **A unified inbox is a
   predicate, not a loop with a merge above it**: the ordering across accounts is the
   backend's, so two accounts cannot be interleaved differently by two callers.
+- `FiledIn(&[(AccountId, MailboxId)], after)` — the newest rows filed in any named mailbox, each
+  matched within **its own account** (a mailbox id is the account's own), a message in several of
+  them once: **a folder's list, and a unified inbox**. Its order is `MailPlace`'s, date, account,
+  key, all descending, so a tie between two scopes of one account breaks on the key where `Newest`
+  breaks it on the scope. A row therefore names its own place, and `after` starts the read below
+  one, whether or not that message is still stored. A message held in two scopes (a move that
+  only one folder's sync has seen) is listed once; the copy kept may name its old folder until the
+  next sync. The SQLite read walks the partial index
+  `membership_mailbox_date (value, scope_key, date_utc, provider_key) WHERE kind = 'mailbox'`
+  newest-first, key-only and covering, one seek per mailbox and account scope; the walks are merged,
+  de-duplicated on `(date, account, key)` and cut at `limit`, and only then are the survivors
+  projected. No sort, and it costs the rows returned, not the folder, the account or how far down
+  `after` is.
+  The index needs the message's date on the junction row, `membership.date_utc` (v24), a copy of
+  `message.date_utc` that **triggers** keep (a membership insert, a message insert, and a change of
+  its date), so no write path has to remember it. `Engine::mailbox_window` and
+  `Engine::mailbox_page` are the facade.
+- `Mailbox { mailbox, since, until }` — one mailbox over a span of time.
 - `Threads(&[ThreadId])` and `Keys(&[ProviderKey])` — targeted seeks, one cached
   statement per value, against `message_account_thread` / `message_account_key`.
 
 Order is `date_utc DESC` with undated mail last, ties broken on the row's own identity
 so the window a `LIMIT` cuts is the same on every read of an unchanged store — a host
 reconciling by row id must not see movement a data change did not cause.
+
+**A row's date is the message's arrival, and the store sees to it that there is one.** The server
+gives it (`received_at`). Where it gave none, or none that can be read, the message arrived when
+this device first stored it. The `Date` header never stands in: it is the sender's word, and one
+years ahead would lead every list and pass for the newest mail a host has seen.
+
+- **The store stamps it, in the upsert**, from its own `Clock`, so every provider and every host
+  gets one rule: `project_message` leaves `date_utc` empty, and the row takes the server's
+  arrival, else the date it already has, else the stamp. A delta, a re-snapshot, a restart or a
+  state change therefore leaves it where it is, and an arrival the server does give later
+  replaces it.
+- **The stamp is when the pass began reading the server** (`ApplyBatch::observed_from`), not when
+  the page was committed. Mail the server takes in while a pass runs is read by the next one, and a
+  host that remembers the newest arrival it has seen must not find that mail older than the stamp.
+  All the messages one pass dates get the same instant, and among them the list falls back on the
+  provider key as text, which is not the order they were filed in (an IMAP key ends in an unpadded
+  UID, so 10 sorts before 9).
+- **The clocks have to agree.** A device clock that runs ahead dates the message ahead of the
+  server's mail by as much; one that runs behind puts it below mail that came before it, and a host
+  that announces what is newer than the newest it has seen says nothing of it.
+- **A widening's mail is older than what was held.** The server listed it before the depth the store
+  covered, so a message a widening stores for the first time is dated the last second before that
+  depth (`Widening::latest_arrival`, `DerivedWrite::arrived_by`), for the mailbox held furthest back
+  among those it is filed in. As new mail, a band on a server whose arrivals nobody can read would
+  lead the list whole. The bound is the orchestrator's, for a band (IMAP, JMAP) and for the default
+  reopen (Graph, Gmail) alike; a reopen lists the held mail again, which keeps its date. A reopen
+  that was interrupted goes on in the next pass's **first** stream, from its own cursor, so that
+  stream is dated and reported as the widening's too. Mail that arrives while a reopen runs, and
+  whose arrival cannot be read, gets the bound as well: nothing tells it from the older mail.
+- **A date in the future comes back when the message is written again.** What a pass read had arrived
+  when it began, so a held date after that, with no arrival from the server, comes back to it in the
+  same upsert. It is a `Date` header an older build let stand in, or a stamp from a clock that ran
+  ahead. A delta does not write an unchanged message again, so until then the row keeps the date and
+  leads the list, and a host that remembers the newest arrival it has seen must not take one far
+  ahead of its clock for that. Opening a store does not repair it: a clock far behind at that moment
+  would put every such message at one wrong instant for good. An arrival the **server** puts in the
+  future stands.
+- **Whose date it is, the payload says.** `MailContent` keeps `received_at` as the server gave it,
+  so it is `null` there. A `Message` read back carries the row's date
+  (`StoredState::arrived`), and a `SyncCommit` reports the same one (`StoreRead::mail_arrivals`,
+  asked of the commit's own scope), so an opened message, its list row and a row spliced from a
+  commit agree. The commit is durable before that read, so it is reported without those dates where
+  the read fails. `Message::metadata` is for a message a provider returned: on one read back from a
+  store it would hand this device's date to the target as the arrival.
+- **It is this device's.** Two devices date one message by their own first sight of it, and a store
+  that is wiped, or a scope that is forgotten, dates it anew. So does a move that gives the message
+  a new key or files it under another folder's scope: to the store that is another message.
+- A row an older build stored can hold a `Date` header's instant in the past, which stays until the
+  server gives an arrival: when the message was first stored is not recorded. One with no date gets
+  one when the message is next written whole, and sorts last until then.
+
+A list **sorted or narrowed by the person reading it** is the one other list read:
+`StoreRead::list_mail_ordered(scope, filter, order, limit)` and its count,
+`StoreRead::count_mail(scope, filter)` (`list_order.rs`). The scope is a set of accounts or of
+`(account, mailbox)` pairs, as for `Newest` and `FiledIn`; the filter is one of unread, flagged,
+has an attachment, or addressed (`To`/`Cc`) to given addresses; the order is a key (date, sender,
+subject, size, importance, flagged) and a direction. No ordering index can answer it, so the
+**folder** is the cost, never the account: SQLite finds the folder's members through
+`membership_lookup` (one seek per mailbox and account scope, `UNION`ed so a message in two of them
+is one row), probes `message` by primary key, and sorts. A row with no value for the key comes
+last in either direction, then the order is `list_mail`'s, so it stays total. The sort keys and
+the unread and flagged rules are `engine-store`'s functions (`sender_sort_key`,
+`subject_sort_key`, `importance_rank`, `MailFlags`), registered as SQL functions on every
+connection, so the SQLite and in-memory stores rank by one definition. A sender or subject is
+folded (NFKD, combining marks dropped, lowercased), and a subject loses RFC 5256's `Re:`, `Fw:`,
+`Fwd:` prefixes. With no filter and newest first, `Engine::mail_list_ordered` is the newest-first
+read at its own cost.
 
 `flags` carries the four RFC 8621 system keywords a row's appearance depends on
 (`$seen`, `$flagged`, `$draft`, `$answered`), because a sort or a filter must not pay a
@@ -139,6 +225,11 @@ is an enum, not a single id:
 
 Consequences that the orchestrator must not paper over:
 
+- **A scope's stored key is its JSON, and those bytes are pinned.** SQLite finds a cursor by
+  them, so a renamed variant, a reordered or a new field makes every scope of that shape one the
+  store has never seen, and its account is fetched again. `store-sqlite`'s `stored_scopes.rs`
+  holds every shape an adapter constructs to recorded bytes; a change that must move a key is a
+  migration that rewrites it, as v26 does for DAV hrefs.
 - **Lease cardinality differs by provider.** A JMAP account syncs under a few
   coarse leases (one per type); an IMAP and a Graph account under many fine leases
   (one per mailbox/folder). Do not assume a fixed fan-out per account.
@@ -149,12 +240,14 @@ Consequences that the orchestrator must not paper over:
   (`http-throttling.md`). Conflating them breaks in both directions: an IMAP folder holds its
   own socket, so its ceiling is per connection, while every Graph folder shares the mailbox's.
 - **A calendar provider serves every calendar of its account, and the engine owns the
-  fan-out.** `Provider::event_scope(account, calendar)` names the scope a calendar's events
+  fan-out.** `CalendarSync::event_scope(account, calendar)` names the scope a calendar's events
   sync under: one per calendar where the event delta is per collection (CalDAV, Graph,
   Google), one shared by every calendar where it is account-wide (JMAP). `sync_calendar`
   syncs the calendar list, groups the listed calendars by scope, and syncs each scope once,
   concurrently and bounded (`MAX_CONCURRENT_EVENT_SCOPES`, a store bound like the folder
-  one). Each scope reports its own outcome, so one refused calendar never fails the others.
+  one). Between the two, once the list is stored, the caller's observer hears
+  `calendar_list_synced` with the stored list, so a host can draw the calendars before their
+  events arrive. Each scope reports its own outcome, so one refused calendar never fails the others.
   An event scope no listed calendar answers any more is forgotten whole, as a vanished
   folder's is; an empty list judges nothing. A calendar that appears later seeds the window
   the account's other scopes already hold, never the narrower horizon a pass was handed.
@@ -232,7 +325,8 @@ are one mechanism here, not alternatives.
   every op left `InFlight` is recovered as `interrupted_outcome` says, live lease or not,
   and its token is bumped. Every other outbox path recovers an attempt too, but only once its
   lease has lapsed, so this call saves the next process waiting out a dead process's lease.
-  What a recovery records is "The outbox" → "A send survives its process".
+  It also settles the waiting ops a newer one replaced ("An older op never undoes a newer one").
+  What a recovery records is "The outbox" → "A write survives its process".
 
 ## The atomic apply
 
@@ -318,6 +412,17 @@ pub struct ApplyBatch<'a, T> {                  // T is the scope's SyncObject
   there by a state change (JMAP and Gmail send by moving the draft). A draft saved to the
   server carries the same `Message-ID`, so a copy anywhere else proves nothing; a send still
   `InFlight` records its own outcome.
+- **A copy the store already holds settles a send too.** The server can file the copy, and a
+  push store it, while the send is still in flight; the send is parked a moment later, and no
+  delta brings an unchanged copy again. So `sent_copies::settle_by_stored_copies` looks the
+  waiting sends up among the 500 newest messages in Sent, when a send is parked (it then
+  succeeds) and at the end of every mail pass, a targeted `refresh_folders` included. The walk
+  reads the mailbox index from the newest message and stops, so its cost does not grow with the
+  folder. While no send waits, a pass costs one read of the outstanding ops' rows
+  (`StoreRead::list_unconfirmed_sends`, which reads no other op's payload) and nothing of the
+  folder. **A copy older than those 500 is not found**: `message` has no index by `Message-ID`, so
+  looking further would read the whole folder. The send then waits for the host's answer, as one
+  whose server files no copy does.
 - **A change is whole, partial, or a removal.** `SyncUpdate::Delta` carries all three:
   `changed` (whole objects), `patched` (partials), `removed`. A partial names the fields that
   moved and nothing else, so the store writes those columns and leaves the rest — including the
@@ -411,9 +516,10 @@ The responsive mail path (`engine-sync::sync_mail`, driven from `Engine::sync_ma
 **chunk by chunk** under one lease, so a host renders recent mail and live progress
 before a pass finishes. The provider primitive is `Provider::stream_email`
 (`providers.md`): a pull `EmailStream` of `EmailChunk`s. Each chunk carries a
-`PassMode` (constant across the pass), its `changed` upserts, explicit `removed` keys,
-a `present` id set (reconcile only), an optional `total`, and an `advance_to` cursor
-disposition. The two modes differ in **resumability**:
+`PassMode` (constant across the pass, except where a reconcile cannot list its scope whole
+and ends on an additive chunk, which removes nothing: `graph.md`), its `changed` upserts,
+explicit `removed` keys, a `present` id set (reconcile only), an optional `total`, and an
+`advance_to` cursor disposition. The two modes differ in **resumability**:
 
 - **Additive** — a first cold backfill, and every steady-state delta. Nothing local
   needs tombstoning (a first sync stored nothing; a delta reports its own removals),
@@ -422,7 +528,7 @@ disposition. The two modes differ in **resumability**:
   resumes from the last committed checkpoint instead of re-downloading from the start:
   the IMAP cold backfill checkpoints its lowest-committed UID per fetch group
   (`imap-smtp.md`), so a killed backfill of a large mailbox continues below the
-  watermark. (A JMAP/Graph backfill is fast HTTP paging that is not cheaply resumable
+  watermark. (A JMAP/Graph pass over `stream_email` is fast HTTP paging that is not cheaply resumable
   mid-pass, so its intermediate chunks are *held* — visible but no checkpoint — and a
   final marker chunk carries the cursor; a crash there re-runs the pass.)
 - **Reconcile** — a re-snapshot: an IMAP `UIDVALIDITY` reset, a JMAP
@@ -436,27 +542,62 @@ disposition. The two modes differ in **resumability**:
   the rare path. A crash mid-reconcile leaves the prior cursor intact, so the next sync
   re-runs it idempotently.
 
+**A pass over a feed.** Where the adapter offers a feed that proves its ends (`providers.md`,
+`Provider::mail_feed`), `engine-sync::feed_drain` reads it step by step through `PagedPass` and
+commits by the same helpers, windows and stamps. What differs is what ends a pass:
+
+- **Only `PagedStep::Finished` concludes anything.** A complete snapshot applies the accumulated
+  present set (the reconcile's last commit, above); an exhausted delta ends the pass, which lets the
+  store settle a change whose answer was lost. After `CutShort`, `Listed`, `Progress`, a bare end or
+  an error nothing is removed or settled: the store keeps the last checkpoint, and the next pass
+  goes on from it.
+- **A checkpoint is stored as it comes**, so a JMAP delta that breaks off resumes from its last page.
+- **A message the feed names as unreadable fails the pass**, `Permanent`, before its item or any
+  later checkpoint is stored, which is what `stream_email` does. The store has no place to say that
+  a message is missing, so a cursor stored past it would lose it for good.
+- **The feed is handed its own cursor.** The depth stamp comes off before the `Checkpoint` is made
+  and goes on every cursor stored.
+
 **Two decoupled knobs (`StreamTuning { window, fetch_batch, chunk_size }`).** A single
 page size used to conflate network batching with commit granularity. `fetch_batch`
 bounds each provider round trip (an IMAP `UID FETCH` window, a JMAP `Email/get` page, a
-Graph `$top`); `chunk_size` bounds how many messages accumulate before a chunk is
-committed and reported. A large `fetch_batch` with a small `chunk_size` gives *both*
+Graph delta page's `odata.maxpagesize`); `chunk_size` bounds how many messages accumulate
+before a chunk is committed and reported. A large `fetch_batch` with a small `chunk_size` gives *both*
 few round trips *and* row-as-it-arrives commits (`StreamTuning::responsive` is the
 interactive default, `bulk` the throughput one). `window` is the per-sync **depth**
 (`SyncWindow { since }`, `engine-core`) — a provider-neutral date floor, passed per sync so
-a host changes depth without reconnecting providers. It bounds the pass twice, and the two
-are different jobs:
+a host changes depth without reconnecting providers. It is carried as `MailboxWindows`: the
+account's `SyncWindow`, plus any mailbox held further back (below). It bounds the pass twice,
+and the two are different jobs:
 
 - **What is fetched.** Each adapter maps the floor to its protocol's date filter on the
   snapshot/backfill: IMAP `UID SEARCH SINCE`, JMAP an `Email/query` `after`, Graph a
   `receivedDateTime ge` `$filter`, Gmail `q: after:`. **No delta can carry one** — a
   `deltaLink`, a `startHistoryId` and `Email/changes` all take a cursor, not a query.
-- **Where a pass resumes.** The orchestrator stores each email cursor with the floor it was
-  fetched under (`engine_sync::window_cursor`), and a pass asking for an earlier floor starts
-  the folder over, since the cursor knows nothing of the mail between the two. A later floor
-  resumes: a host computes the floor from today, so it moves on every day.
-- **What a `PassMode::Additive` delta stores.** The orchestrator drops any incoming message
-  the window does not admit (`SyncWindow::admits`) before the apply. A delta's "new arrival"
+- **Where a pass resumes, and how it widens.** Each email cursor is stored with the depth it
+  **covers** and, while a widening runs, the depth it widens **to** (`StampedCursor`, in
+  `engine-core`, so a store can read the record): a folder-bound scope's folder window, an
+  account-wide scope's account window and every mailbox held further back (below). The decision
+  is `engine_sync::window_cursor`'s. A depth the covered one covers resumes with a delta: a host
+  computes the floor from today, so it moves on every day and never widens anything. A depth
+  reaching further back **widens**: the pass runs its delta, then `Provider::widen_email` with
+  `Widening::new(covered, asked)` under the same lease, and records the asked depth as covered
+  only in a commit of its own once the band stream has ended, so a pass killed mid-band claims
+  nothing it did not fetch. The record also says whether the band has begun, and **the
+  orchestrator, not the adapter, decides whether the next pass continues it**
+  (`Widening::resuming`): only when the band had begun toward a depth covering the one asked, so
+  a pass under a narrower window in between, which may have dropped band mail, makes the next
+  widening start afresh. A band adapter (IMAP, JMAP)
+  fetches only `Widening::bands()` as additive chunks that tombstone nothing and checkpoint the
+  adapter's position in the band beside the kept delta cursor; the default **reopens**, a fresh
+  pass over the wider window, which is what the clear used to cost and is still correct for
+  every adapter. A host therefore never clears cursors to widen. `clear_mail_cursors` stops a
+  pass already running at its next commit, and forces a fresh snapshot
+  (`docs/design/windows-and-widening.md`).
+- **What a `PassMode::Additive` delta stores.** Any incoming message the window does not
+  admit (`MailboxWindows::admits`) is dropped before the apply. The rule lives on the chunk,
+  `EmailChunk::into_update` in `engine-provider`, so `engine-sync`'s streaming loop and a host
+  that applies `stream_email` to its own store share one implementation. A delta's "new arrival"
   is new to *us*, not recent: IMAP has no in-place edit, so filing a three-year-old message
   into a folder mints a UID above the cursor; Graph, Gmail and JMAP report a move the same
   way. Unfiltered, mail the user asked this device not to keep walks back in through every
@@ -473,14 +614,61 @@ out-of-window here and be dropped *while its key stays in `present`* — absent 
 and never tombstoned either. Depth on the snapshot path is the adapter's job, and
 `prune_account_mail_outside_window` is the backstop when a host wants it enforced locally.
 
-`admits` compares **dates**, inclusively, against `received_at` falling back to `sent_at` —
-the same value `MailRow::date_utc` carries — and admits **undated** mail, which is not provably
-outside the window.
+`admits` compares **dates**, inclusively, against `received_at`, which is what a provider's own
+date filter compares, and admits a message without one. `sent_at` does not stand in for it: a
+`Date` header may be years older than the arrival, and the cursor passes what is dropped here for
+good. A message new to this device arrives now, which every window holds; one it already has keeps
+its place, and the prune below keeps it too.
+
+**No host does date arithmetic of its own.** `SyncWindow::months_back(n, today)` is the one rule
+for "N months back" (whole calendar months, the day clamped to the month it lands in: 31 March
+less one month is 28 February), `today` being the host's day, since the engine reads no clock
+there; "all mail" is `SyncWindow::full()`. A calendar horizon around a day is
+`Horizon::days(from, until)` over `CalendarDate::checked_add_days` and `checked_months_before`.
+
+**A mailbox held further back (`MailboxWindows`).** A host that wants one mailbox's longer
+history (a Sent folder) deepens it, `MailboxWindows::new(account).deepen(mailbox, window)`,
+rather than widening every mailbox. An override only deepens: a mailbox's window is the wider
+of the account's and its own. One rule decides, everywhere depth is decided: **a message is
+inside when the window of any mailbox it is filed in admits it** (`MailboxWindows::admits`).
+
+- **What is fetched.** `Provider::stream_email` takes the `MailboxWindows`, and a snapshot
+  or backfill fetches what any mailbox's window admits and no more. A folder-bound scope
+  (IMAP, Graph) fetches under its own folder's window (`window_for`). An account-wide scope
+  fetches the account's window and, beside it, each deepened mailbox's own
+  (`MailboxWindows::deepened`): JMAP joins `{after}` and `{inMailbox, after}` with an `OR`
+  in its one `Email/query`; Gmail lists the account and then each deepened label alone
+  (`labelIds`, `q: after: before:` over the API; `X-GM-LABELS` with `SINCE`/`BEFORE` in each
+  folder over IMAP, Spam and Trash being folders of their own). Deepening Sent never fetches
+  the account's older mail as a whole. A mailbox the server does not have is not fetched
+  further back: Gmail lists an unknown `labelIds` as empty, and the IMAP path has no name to
+  search it by.
+- **What an additive chunk stores.** Judged per message, by its own mailboxes. This is what
+  keeps a deeper pass's mail: a fresh IMAP backfill commits its older groups as *additive*
+  chunks before its completing reconcile, so judging them by the account window would drop the
+  deeper mail while its key stayed in `present`: fetched, never stored, never tombstoned.
+- **What a prune keeps.** `prune_account_mail_outside_window` takes the same `MailboxWindows`,
+  so a depth-reduction prune never deletes what a deeper pass fetched.
+- **Recipient coverage** records the **account** window: it claims how far back every
+  mailbox's recipients were observed, which a deeper Sent does not make true. A wider account
+  window is recorded only once every folder of the pass reached it (`FolderSync::reached_window`):
+  until a widening's bands have all ended, the record keeps the window it had.
+- **The deeper pass starts on its own.** Every cursor records the depth it covers
+  (`window_cursor`, above), so the next pass after a mailbox is deepened widens the one scope
+  that fetches it, by that mailbox's band alone where the adapter widens by band
+  (`Widening::band_for(folder)` for a folder-bound scope, `Widening::bands()` for an account-wide
+  one), with every other folder resuming: deepening is widening. An adapter on the default reopen
+  fetches its scope's whole new window again instead. A host does not clear the mail cursors to
+  deepen a mailbox; a pass already running finishes under the windows it began with, and the
+  next one widens. Holding a mailbox less far
+  back, or no longer at all, resumes; what the narrower window no longer wants stays until a
+  prune.
 
 **Change events (`SyncObserver` / `SyncCommit`).** After every committed chunk the
 orchestrator calls the caller's `SyncObserver::committed` with a `SyncCommit { scope,
-fetched, total, upserted, removed }` — the running progress *and* the exact rows that
-just landed (borrowed, zero-copy on the engine side). A host splices its view from
+fetched, total, upserted, removed, tombstoned, widening }` — the running progress *and* the exact
+rows that just landed (borrowed, zero-copy on the engine side). `widening` marks a commit of a
+widening's band, whose `fetched`/`total` count the band alone, so a host can label it older mail. A host splices its view from
 `upserted`/`removed` **without re-querying** the mailbox. (Reconcile tombstones are
 computed by present-set diff inside the store, so they are not enumerated in `removed`;
 the pass's `SyncApplied::tombstoned` count signals a host may re-read to reconcile.)
@@ -537,15 +725,23 @@ already-expanded year, while every *unchanged* event kept theirs. A weekly meeti
 from next month's grid because somebody renamed it, and no host signal said to re-expand.
 
 So the store owns the window. `sync_scope` records the `ExpansionWindow` — the horizon its
-occurrence rows span and the zone they were resolved through (schema v6) —
-`Store::set_expansion_window` writes it under the scope lease, and
-`StoreRead::expansion_window` reads it back:
+occurrence rows span, the zone they were resolved through (schema v6), and the tzdata release
+they were expanded under (v25) — `Store::set_expansion_window` writes it under the scope lease,
+and `StoreRead::expansion_window` reads it back:
 
 - **`expand_calendar_horizon` is the only call that moves it**, and it has just re-expanded
   *every* event in the scope to match, so recording it there is honest by construction.
 - **A sync re-expands a changed event over the stored window**, never over its own `horizon`
   argument — which now only *seeds* the window on the very first sync of a scope, so a host
   that has not called `expand_horizon` yet still materializes something.
+- **The release is what makes a tzdata bump heal.** `expand_calendar_horizon` skips a scope
+  whose window equals the one asked for, and it always asks for this build's release
+  (`engine_recurrence::tzdata_version`). A build on a new release therefore redoes every scope
+  once, though horizon and zone are unchanged, and a host's launch-time expansion of its
+  rolling horizon is that once. A first sync seeds this build's release even when it copies
+  the window of a calendar still on an older one, since it expands all of its own events. A
+  window from before v25 reads back with an empty release, so the first expansion after the
+  upgrade redoes it.
 - **A post-write reconcile takes the same window**, so `Engine`'s calendar writes need no
   `horizon`/`host_zone` at all: a write is not the place to state what the UI is showing.
   Reconciling a scope that has never been expanded is `SyncError::NoExpansionWindow` rather
@@ -561,10 +757,74 @@ re-expansion (or a full reset) materializes it. The same applies to a **host-zon
 change**: a floating event's stored `start_utc` is only correct for the zone it was
 expanded under.
 
-Still deferred: a `tzdata-version` index to find *only* stale scopes, and an
-occurrence-only clear so a pure horizon advance need not re-project unchanged text.
+Still deferred: an occurrence-only clear so a pure horizon advance (or a tzdata bump) need not
+re-project unchanged text, and re-expanding only the events whose zones a new release changed
+rather than the whole scope.
 Today `expand_calendar_horizon` re-expands every event in the scope on every call, so a
 host widens in coarse chunks against its own watermark rather than calling it per page.
+
+**A held scope is waited for, not reported busy.** A sync that finds its scope held gives up,
+because the holder brings the same changes. An expansion cannot: the holder expands only what
+it changed, over the window it found, so giving up leaves the widening undone and the host
+guessing when to ask again. So `expand_calendar_horizon` (and `reach_calendar`, below) poll the
+claim with a backoff capped at a second until the holder releases the lease or its lease
+lapses (`engine-sync/src/scope_wait.rs`). It is polled rather than woken because the holder
+can be another process on the same store. A caller that wants to stop waiting drops the future.
+An expansion widens every scope nobody holds before it waits on the held ones, so one long pass
+does not keep the account's other calendars narrow.
+
+## The fetch window is the store's too
+
+Some transports fetch a calendar only inside a date window (`Capabilities::windowed_events`):
+Graph's `calendarView/delta` takes a mandatory range and its `deltaLink` keeps it; Google's
+`events.list` bounds the snapshot its `syncToken` continues with `timeMin`/`timeMax`. CalDAV and
+JMAP fetch a calendar whole. On a windowed transport the store holds every event inside the
+window the scope's cursor was opened over and, outside it, only what happened to arrive — so
+`expand_calendar_horizon` over a wider horizon draws the repeating series there and none of the
+one-off events.
+
+So the engine, not the host's adapter construction, names the window: a windowed scope is
+fetched with the window as an argument of `CalendarSync::sync_events`, which opens any cursor it
+must open (none yet, or one the server expired) over it; a transport that fetches whole ignores
+it, and an adapter takes no window at construction. That window is recorded **with the
+cursor**, in the same commit (`ApplyBatch::fetch_window`, `StoreRead::fetch_window`, schema
+v23), so the two cannot disagree: a snapshot records the window it was opened over, and a delta
+records nothing and keeps it. The first sync opens over the expansion window (the host's horizon
+then); a scope opened before windows were recorded has a cursor and no window, and is treated
+as covering nothing beyond what the host shows.
+
+`engine_sync::reach_calendar` (`Engine::reach_calendar`) fetches a further range. It does not
+list the range beside the cursor, because the cursor would not keep those events current: a
+Graph `deltaLink` reports changes only inside the window it was opened over, and although a Google
+`syncToken` does report changes past a bounded list (both measured, in each adapter's
+`tests/live_calendar_window.rs`), neither ever lists an event that was already there and did not
+change. It **reopens** the scope's cursor over the union of the recorded
+window and the range, as a fresh snapshot, and records the union. One cursor then covers every
+event the store claims to hold, on every transport.
+
+- **Not fetched twice.** The recorded window only grows. A range inside it is answered without a
+  request, and a second caller asking for the same range waits for the first one's lease, then
+  finds it covered.
+- **Decided under the lease.** Every read a pass of an event scope decides on (the recorded
+  fetch window, the expansion window, the tag a reopen keeps) is made after its claim, in
+  `ScopeSyncer::prepare`, never before it. A read made before the claim goes stale while the
+  holder of the lease finishes: a reach planned on it reopens over a smaller union, deleting the
+  events the other reach fetched and shrinking the window, and events fetched after an
+  expansion are expanded over the old horizon, leaving the new days empty
+  (`engine-sync/src/tests/calendar_reach/race.rs`).
+- **The tag survives.** A reopen records the collection tag the scope already had: the calendar
+  it lists is at least as new as the state that tag names, so a later pass whose listing shows
+  the same tag still skips the calendar without a request.
+- **While it runs**, it holds the scope's lease; reads answer from the store as it was, and the
+  fetched events land in one commit per calendar. A sync of the calendar meanwhile reports it
+  held; an expansion waits.
+- **On failure**, nothing is recorded: the old cursor and window stand, the scope reports its
+  error (`CalendarReach::failures`), and asking again fetches the range again.
+- **Cost.** A reopen re-reads the whole union, and its snapshot tombstones any stored event
+  outside it (one a Google feed brought from past the bounds, say). Hosts reach in coarse steps.
+- **Independent of the expansion window.** Reaching fetches; expanding materializes what is
+  shown. A fetched event is expanded over the stored expansion window as any synced event is, so
+  a host paging past its horizon calls both, in either order.
 
 On-demand fetched bodies **are** searchable (resolving the "does opening old mail
 make it searchable?" question: yes), via a separate lease-free body index — **not**
@@ -660,8 +920,8 @@ not. The cursor clear leaves scope rows and objects in place — the re-snapshot
 and tombstones them — so nothing is orphaned, and the durable outbox is untouched.
 
 A fix to one adapter's **sync**, rather than to decoding, does not need this: the adapter
-versions its own cursor and reads an older one as no cursor, so only its scopes re-sync
-(IMAP: `CURSOR_VERSION`, `imap-smtp.md`).
+versions its own cursor and reads an older one as no cursor, or as one whose position holds and
+whose claims do not, so only its scopes re-sync (IMAP: `CURSOR_VERSION`, `imap-smtp.md`).
 
 Version **6** is a bump that is not about decoding bytes: a mailbox now carries the caller's
 rights (`Mailbox::access`, `modeling.md`), read from JMAP `myRights` and the IMAP `MYRIGHTS`
@@ -687,6 +947,20 @@ contacts) and leaves the other two with their objects, scopes and cursors, for a
 stops syncing that domain. Either way the purged domain's next sync is a full snapshot rather
 than a delta off a cursor over rows that are gone.
 
+- **Garbage collection of unlisted accounts.** `forget_accounts_except(keep)`
+  (`Engine::forget_unlisted_accounts`) purges, with the same per-account purge, every account the
+  store holds that the host does not list, and returns the ids it purged. The accounts it chooses
+  from come from `stored_accounts` (`Engine::stored_accounts`): the distinct accounts of
+  `sync_scope` and of every `ACCOUNT_TABLES` table, so an account whose scopes are gone but whose
+  caches or queued writes remain is still found. It is for rows under an account's *earlier* id
+  (a host that changes how it derives ids) and for accounts removed while the app was not
+  running. Each account is its own transaction, so a failure leaves a prefix purged and a second
+  call finishes. The facade **refuses an empty keep-set** (`ApiError::InvalidInput`): a host
+  that lost its account list would otherwise erase the store; the store method reads an empty
+  set as "purge nothing", so a direct caller cannot erase it by the same mistake. The purge
+  clears the people index wholesale, so when it purged anything the facade rebuilds it from the
+  kept accounts' contacts (`rebuild_people_index`), as `forget_account_domain` does for
+  contacts. Not lease-gated, like `forget_account`.
 - **Scopes are placed by `SyncScope::domain()`**, one exhaustive match over every variant,
   containers and discovery scopes included, and JMAP's `Thread` and `EmailSubmission` (which
   `object_kind` leaves out) as mail. It answers `None` only for a JMAP data type the build does
@@ -711,22 +985,32 @@ than a delta off a cursor over rows that are gone.
 ## Local depth narrowing without a provider
 
 The per-sync `window` (`SyncWindow { since }`, above) lets a host **widen or narrow** sync
-depth on the next sync without reconnecting. Narrowing is enforced for a reachable account by
-clearing the mail cursors and re-syncing: the snapshot under the narrower window carries only
+depth on the next sync without reconnecting. Widening needs nothing more: the next pass widens
+each scope by band (above). Narrowing is enforced for a reachable account by clearing the mail
+cursors and re-syncing (until the prune lowers the recorded depth itself, slice 3 of
+`docs/design/windows-and-widening.md`; a cursor left stamped deeper than the store holds after a
+prune would widen back to nothing): the snapshot under the narrower window carries only
 in-window ids, so its reconciliation **tombstones the out-of-window rows**. That path needs the
 provider. When the account cannot reach it, the app can store the new depth but cannot force
-that re-snapshot — so the engine owns a local cleanup that reproduces the *same* end state
-offline: `SqliteStore::prune_account_mail_outside_window` (`Engine::prune_account_mail_outside_window`),
+that re-snapshot, so the engine owns a local cleanup that reaches that state offline:
+`SqliteStore::prune_account_mail_outside_window` (`Engine::prune_account_mail_outside_window`),
 returning a `PruneReport { messages_removed }` (`engine-store`).
 
-- It filters `message.date_utc` — the message's `received_at` falling back to `sent_at`,
-  which is exactly the field a provider window maps to (IMAP `SINCE`, JMAP `after` on
-  `receivedAt`, Graph `receivedDateTime ge`) — so it tombstones precisely the mail a
-  narrower-window snapshot would. Comparison is on the UTC **date** prefix against the window's
-  **inclusive** floor date, so mail *on* the floor is kept and only strictly-earlier mail drops.
-- **Undated mail is kept.** A message with no `date_utc` is not provably out of window, and a
-  prune must never over-delete; a `NULL` date is left in place (an unbounded window is likewise
-  a no-op — nothing is outside it).
+- It filters the arrival the server gave, which is what a provider's window compares (IMAP
+  `SINCE`, JMAP `after` on `receivedAt`, Graph `receivedDateTime ge`), so the prune removes what a
+  narrower-window snapshot would. On IMAP that snapshot leaves held mail of the day before the
+  floor in place too, because it searches a day further (`imap-smtp.md`). Comparison is on the UTC
+  **date** prefix against the window's **inclusive** floor date, so mail *on* the floor is kept and
+  only strictly-earlier mail drops.
+- **A message the server gave no arrival for is kept, however long ago this device stored it.** Its
+  row's date is the device's, and no window is about that: a sync admits the message under every
+  window, and an IMAP listing decided from each message's own date holds it in every one. Removed
+  here, it would be stored anew by the next pass that lists it and arrive again, at the top of the
+  list and as new mail. It leaves when the server stops listing it. The payload, which holds only
+  what the server gave, tells it from a dated one.
+- A **deepened mailbox keeps its older mail**: pass the same `MailboxWindows` the account
+  syncs under, and a message filed in a deepened mailbox stays while that mailbox's window
+  admits it (above).
 - It reuses the scope **tombstone** (object + all derived search/thread/occurrence rows), so
   the removed mail leaves nothing orphaned and search/reads reflect it immediately — the same
   cleanup a snapshot reconciliation performs. It runs only over the account's **mail** scopes
@@ -811,26 +1095,103 @@ delete_calendar_event, put_calendar_document}`. `edit_mail` applies a `MailEdit`
 `send_mail_edit` (claim, call the provider, record), and a host that shows the edit before
 the server answers calls the two separately. A failure the outbox will retry is not an error:
 the op parks and the answer is `MailEditSent::Queued`. Only one that settles the op is
-returned, as a plain classified `Failed` (no `NeedsConfirmation`: a mail edit is not
-post-`DATA`-ambiguous like an SMTP send, and a stale-target `Conflict` self-corrects after a
-re-sync). The calendar drivers do the same, and serialize on the
+returned. The calendar drivers do the same, and serialize on the
 event's **`UID`** (`event:{uid}`) — the cross-system identity, which exists *before* a
 create has a provider id and survives a transport that assigns its own (JMAP), so writes to
 one event never race on either provider.
 
-- **A calendar or contact write whose outcome is unknown settles; it does not park.** The
-  adapter says so with `ProviderError::needs_confirmation` (`providers.md`), and the driver
-  records it `Failed` with its `InvalidState` class and returns it, so no later attempt
-  replays it: a replayed create on a transport that assigns the id would make the object
-  twice. It is not `NeedsConfirmation`, which is the state a send waits in for the user; the
-  caller has the answer in the error, and the next sync shows what the server holds.
+- **A write whose outcome is unknown is never repeated.** The adapter says so with
+  `ProviderError::needs_confirmation` (`providers.md`), every driver and the drain record
+  `PendingOutcome::NeedsConfirmation`, and `engine_store::record_outcome` decides what that
+  makes of the op, once for both stores. Reading the server first and repeating what looks
+  missing is not a cure: a change another client took back since looks the same.
+
+  | The op | What it becomes | How it ends |
+  |---|---|---|
+  | a send, a draft save (`is_held_when_unknown`) | held in `NeedsConfirmation`, listed, with its payload: it may be the only copy of what the user wrote | the host's answer; a send also by its copy in Sent; a draft save also by a later save of the draft, or withdrawn |
+  | any other change | **let go**: `Cancelled` with the detail kept (`was_let_go`), not listed, its payload dropped | at once; the next sync shows what the server holds, and the user may make the change again |
+
+  Neither blocks its resource. An op that waited on a change let go is withdrawn with it. The
+  caller gets the provider's error (`ApiError::may_have_applied`), and a drain reports
+  `DrainOutcome::AwaitingConfirmation`. The attempt of a process that ended is the same case
+  once it had handed its write over ("A write survives its process"). The keys the engine mints from what it writes (a draft save, a draft removal) are
+  queued anew once their last op was let go, withdrawn or refused, so asking again is a new op.
+- **Ops on one resource run in the order they were queued.** An older op that waits (offline,
+  throttled, due at the next drain) holds the newer ones of its `resource_key` back, or a retry
+  would undo the user's later choice. A claim refuses the newer one with `ClaimRejection::Behind`,
+  and its driver does not wait: it answers `SyncError::Queued` (`MailEditSent::Queued` for a mail
+  edit, `ApiError::is_queued` for a host), and the next drain makes both. An op holds its place
+  only while a drain will still send it (`engine_store::will_run`), or nothing would ever free the
+  resource:
+
+  | The older op | Holds newer ones back |
+  |---|---|
+  | `Pending`, whether or not its backoff has elapsed | yes, until it settles (a send is tried until it goes or is withdrawn, any other mail write at most `MAX_ATTEMPTS` times) |
+  | `Pending` on a dependency that is in flight, or itself will run | yes |
+  | `Pending` on a dependency that was refused, withdrawn, is held, or is not in the account's outbox | no |
+  | held for confirmation | no |
+  | a calendar or contact write, or a row with no recorded kind | no: no drain sends it |
+
+  What holds the others back is the oldest waiting row of the same `resource_key` in
+  `list_pending_ops`: its `next_attempt_at` says when a drain takes it again, `failure_class` why it
+  waits. ⚠️ A server's `Retry-After` is obeyed however long it is, so one throttled folder change
+  holds the account's other folder changes for that time; asking sooner would be refused as well,
+  as the limit is the account's. A host may still try at once (`retry_pending_op_now`), or withdraw
+  the op that waits (`cancel_pending_op`).
+
+  **Where both wait, the two requests can say otherwise** (`outbox/precedence.rs`, which the drain
+  and the drivers both ask). The newer one takes the older one's turn with `LeaseRequest::in_turn_of`:
+
+  | The older op | The newer one | What is made |
+  |---|---|---|
+  | a move or a report | keywords or categories (over a report, not the keywords it sets itself) | the newer first: on IMAP a move ends the key the newer one names |
+  | a move, a report or a permanent delete | a move or a report | the newer alone, or an older move leaves the message where it was put first. Both are made, in turn, where the newer one moves it out of where the older one puts it, or each names another source. On IMAP the second of those is a `Conflict`, because the first ended its key, and the message stays where the first put it (#518) |
+  | a permanent delete | `SetMailboxes` that adds one | the newer alone |
+  | a label's name | its colour | the newer first: a rename can give the label a new id |
+  | any other change of a label | another of that label | the newer alone; a name after a colour is made after it |
+  | a folder's rename or move | another, or its removal | the newer in the older one's place, with the field the older one changes and the newer does not. The older is withdrawn once the server took the newer; a newer one that is refused leaves the older to be made |
+  | a folder's removal | another change of it | the newer alone, save that a permanent removal takes the place of a move to Trash as above |
+
+  A draft's waiting saves are given up in the same way when it is saved again or sent. A drain lists
+  what it withdrew in `DrainReport::withdrawn`. The message rows withdraw before the newer change
+  is made, not after: a process that ends in between would otherwise make the older move over it.
+  So where the server refuses the newer one, neither is made, and the same goes for a label; only a
+  folder's older change is still made then. A move that withdraws a report leaves the provider untold
+  of the verdict. None of this covers a second move asked for once the first is on its way, or made
+  and not yet synced (#519).
+- **An older op never undoes a newer one.** A newer op can still have gone out over one that waits:
+  the older one could not run then and can now (a held send it depends on was delivered), or an
+  earlier engine, which kept no order, left the file so. `engine_store::left_to_do` decides what is left of a waiting op once a newer one
+  of its resource succeeded or was let go; a newer op that was refused replaces nothing:
+
+  | The waiting op | A newer one that replaces it | What is left |
+  |---|---|---|
+  | keywords, mailboxes or categories | an edit of the same axis | the values the newer one does not name; nothing once it names them all |
+  | a move, delete or report | another of those | nothing |
+  | a draft save | a save or the submission of that draft | nothing |
+  | a draft removal | a removal of that draft | nothing |
+
+  An op with nothing left is withdrawn (`Cancelled`, with no detail) in the transaction that
+  records the newer one's outcome, because the store shows a waiting op's change and would show it
+  over the newer. A claim and `recover_interrupted_ops` do the same for a file an earlier engine
+  left it waiting in, and a read shows it so.
 - **Recording the outcome never changes what the caller is told.** Where `mark_pending_op`
-  fails after the provider answered, a calendar or contact write's failure is still returned
+  fails after the provider answered, a write's failure is still returned
   as the provider's error, so its class (a conflict, a throttle's instant, an expired
   credential) and an unknown outcome both survive. An applied write, and a send that was
   delivered or may have been, is `SyncError::Unrecorded`, never `SyncError::Store`. The op is
   left to recovery.
   `ApiError::may_have_applied` is the host's one question over both (`engine-api.md`).
+- **A send can leave one follow-up.** On an adapter that keeps the keywords of a draft's
+  `sent_copy_metadata` after the send (`Capabilities::sent_copy_keywords_deferred`: Graph, whose `sendMail` files the
+  copy itself a moment later), an attempt queues a `MailEdit::SetKeywords` on the copy's placeholder
+  key (`SubmissionReceipt::placeholder_key`) before it hands the message over, idempotent by
+  `sent-copy-keywords:<Message-ID>` and **dependent on the send's op**. So the send's answer never
+  waits for the copy, and the keywords are applied once the send has settled as delivered, whether
+  its answer said so, its copy did, or the host. Withdrawing the send withdraws the edit. The
+  adapter answers the edit **retryable** while the copy is not there yet, so it rides the store's
+  backoff like any other write. A store failure recording it is not the send's: the op is settled
+  and the message has gone, so it only leaves the keywords off the copy.
 
 - **The payload is the intent, not the rendered bytes.** A calendar patch stores the
   `EventEdit` — which occurrence, and what changed — never the document it produced. That is
@@ -838,10 +1199,6 @@ one event never race on either provider.
   base. Re-sending bytes built from the copy the server has moved past would silently revert
   somebody else's edit with a write the server happily accepts. (The drainer that will do
   that recovery is issue #60; today a `Conflict` is recorded and surfaced to the caller.)
-  A submission's payload is the `Draft` the same way: it carries the serde-defaulted
-  `sign`/`encrypt` flags rather than wrapped bytes, so a retry re-assembles and re-wraps
-  against the account's **current** MIME wrapper (`providers.md`), and a payload serialized
-  before the flags existed decodes as a plain send.
 
 - **A write does not update the store; a *reconcile* does** (issue #65). The drivers are
   deliberately pure: they record the op, call the provider, record the outcome. They never
@@ -856,26 +1213,42 @@ one event never race on either provider.
   It can never fail the write: a write that landed but did not reconcile is still a write,
   reported as `Reconciled::{Busy, Failed}` rather than as an error.
 
-- **One exception: a queued keyword change is shown before the server has it.** A mark-read
-  or a flag is a change the user watches for, and an outbox may hold it for minutes (offline,
-  rate limited, backing off). So a `MailEdit::SetKeywords` op carries a
-  `write::KeywordEdit`, and the store applies it to the message **in the transaction that
-  queues the op**. The server stays the authority, kept beside the message:
-  - the store records the keyword set the server last reported for a message with a change
-    still unsettled (`server_keywords`), and shows it with every unsettled change applied, in
-    the order queued;
-  - a sync's write is the server's word, so it replaces that set and the changes go back on
-    top: a sync never undoes a change still waiting;
+- **One exception: a queued state change is shown before the server has it.** A mark-read,
+  a flag or a label is a change the user watches for, and an outbox may hold it for minutes
+  (offline, rate limited, backing off). So a `MailEdit::SetKeywords`, `SetMailboxes` or
+  `SetCategories` op carries a `write::StateEdit` naming the **axis** it changes (keywords,
+  the mailboxes the message is filed in, categories), and the store applies it to the message
+  **in the transaction that queues the op**. The server stays the authority, kept beside the
+  message, axis by axis:
+  - the store records what the server last reported on that axis for a message with a change
+    to it still unsettled (`server_state`, keyed by account, message and axis), and shows it
+    with every unsettled change applied, in the order queued; for keywords that is the
+    membership rows and the `flags` bitfield;
+  - a sync's write is the server's word on the axes it carries
+    (`DerivedWrite::state_written`): it replaces that set and the changes go back on top, so
+    a sync never undoes a change still waiting. An axis the sync said nothing about (an IMAP
+    state change has no categories, most have no mailboxes) keeps what it showed;
   - an accepted change joins the server's set, and one refused for good or withdrawn simply
     stops being applied, so a refusal takes back only its own change and keeps whatever the
     server reported meanwhile;
   - a change accepted after a pass began reading (`ApplyBatch::observed_from`, the pass's
     claim instant) is applied over that pass too, because it may have read the message
-    before the change landed.
+    before the change landed;
+  - a change that was let go (its outcome unknown, above) stays shown, neither flickering back nor
+    outliving the server's word: the first pass that began after it was let go and **ran to its
+    end** (`ApplyBatch::ends_pass`) shows what the server holds, whether it writes the message or
+    has nothing to report for it. A checkpoint is no end: a growing scope saves one with every
+    chunk, and the message may come with a later one. Only a message that still shows what the
+    store put there is put back, since an older engine opening the file in between stores what a
+    sync read and leaves the `server_state` row behind. A
+    change accepted later is applied after it, so it never covers a later choice;
+  - a change that would leave a message in no mailbox is not shown: a message is always filed
+    somewhere, and where it lands (a Gmail message whose last label goes is in the archive) is
+    the next sync's to say.
 
   A move or a delete is not shown early: hiding a row is the host's to do and undo, and the
   next sync brings the server's word. The rule is the same in both stores, held by the
-  contract suite (`outbox_cases/keyword_edits.rs`).
+  contract suite (`outbox_cases/keyword_edits.rs`, `outbox_cases/label_edits.rs`, `outbox_cases/let_go.rs`).
 
 - **An op says which write it is.** `PendingOp::kind` is a `PendingOpKind`, one variant per
   driver, stored in its own column. The payload is an *untagged* serialization of the
@@ -915,15 +1288,20 @@ one event never race on either provider.
   answers `ClaimRejection::Backoff` rather than `Settled`, because the caller must not
   conclude the op is finished. The rule is one function, `engine_store::record_outcome`,
   which both stores and their queue reads call.
+- **A parked send says that nothing was sent, and one that does not is held.** `record_outcome`
+  parks a send only after a failure that certainly delivered nothing, and writes that in the row's
+  `detail`. Schema 28 builds also parked a send after a server error, which can follow a delivery,
+  and kept no more than the failure's class, so their rows do not tell the two apart. A send with
+  an attempt behind it, a retryable class and no `detail` (`engine_store::is_unproven_send`) is
+  therefore shown as `NeedsConfirmation`, and both claims and the host's verbs move it there before
+  they decide: no drain sends it, and its copy in Sent or the host's answer resolves it. An older
+  build reads `detail` as text and clears it at its own next failure, so a row it touches loses the
+  mark.
 
 - **The queue is readable, and withdrawable.** `StoreRead::list_pending_ops(account)` returns
   every row that has not settled, and every send that settled `Failed`
-  (`engine_store::stays_listed`), in enqueue order, with its kind, payload, attempts, backoff,
-  last failure class, and the provider's own detail for that failure — a refused op's row says
-  *why* in the provider's words (a MIME wrapper's refusal crosses the same way, so a crypto
-  gate's reason is what the failed row shows), and a parked retry keeps it too, so a host can
-  say why something is still queued, not only that it is. This is what makes the outbox a
-  queue rather than a set of ids a
+  (`engine_store::stays_listed`), in enqueue order, with its kind, payload, attempts, backoff
+  and last failure class. This is what makes the outbox a queue rather than a set of ids a
   caller had to remember: `pending_op_state` answers about one op the caller already holds
   the id of, which a host that has restarted does not. A failed send stays because it is a
   message that has not gone: it leaves the queue only when the host sends it again
@@ -931,15 +1309,15 @@ one event never race on either provider.
   `Store::cancel_pending_op` settles a queued op as `Cancelled` (a state of its own: a user
   deleting a queued message is not a failure) and bumps its fence, refusing rather than
   erroring when the op is under a live lease or awaiting confirmation, neither of which can be
-  called back.
+  called back. Every op that depends on the withdrawn one goes with it: it could never be claimed,
+  and would stay listed for ever.
 
 - **The drainer is what comes back for a queued op.** `engine_sync::drain_outbox` reads the
   account's queue, keeps the ops it dispatches, and takes each under a **targeted** claim,
   because the batch claim would lease kinds it cannot run and hold them for a whole lease:
   the failure #202 removed from the inline path. It dispatches mail only so far
-  (`MailSubmit`, `MailEdit`, `MailReport`, `MailDraftPut`, `MailDraftDelete`, `MailboxEdit`),
-  whose
-  provider calls are complete in the
+  (`engine_store::is_drained`: `MailSubmit`, `MailEdit`, `MailReport`, `MailDraftPut`,
+  `MailDraftDelete`, `MailboxEdit`, `MailLabelEdit`), whose provider calls are complete in the
   payload; a calendar patch or delete takes the `base` event *beside* the request, so
   draining one means re-reading it and re-applying the stored intent, which is the conflict
   recovery and is its own work. Everything else stays queued and untouched, counted as
@@ -956,11 +1334,17 @@ one event never race on either provider.
   is not the one that went in (`providers.md`). A host that drops the report stores a
   second draft beside the first.
 
+- **A draft save carries its keywords in its payload** (`DraftPut::keywords`, defaulted so an
+  older payload still reads), so a save queued offline stores them when it drains, and the
+  op's name hashes them with the text: a save that changes only a keyword is a write of its
+  own. Only the inline save reports what was kept (`PutDraftOutcome::kept`); a drained one
+  is read from the next sync, as a Sent copy's keywords are.
 - **A queued draft save supersedes the one before it.** A draft is saved *repeatedly*, so
   five saves with no network must not become five rounds of store-and-remove against a
   folder the user is watching. `put_draft_mail` withdraws an unsettled save already queued
   for the same draft before enqueuing, which needs no new primitive: `cancel_pending_op` is
-  the same one a host uses. Two ops it leaves alone, each for a reason:
+  the same one a host uses. `submit_mail` does so once the send is queued. A save that was on its
+  way at that moment and failed since is withdrawn as well, when it turns up in front. Two ops it leaves alone, each for a reason:
   - **One a worker holds**, because its provider call may be in flight and withdrawing it
     would claim to have stopped something that has gone. The resource key serialises the
     new save behind it anyway.
@@ -975,21 +1359,57 @@ one event never race on either provider.
 - **A folder change is judged when it runs, not when it was queued.**
   `engine_sync::edit_mailbox` stores a `MailboxChange`: the host's intent, plus `seen`, the
   place (name and parent) the user saw the folder in. It never stores the `MailboxEdit` the
-  intent comes to. Before anything is sent, inline or from the drainer, the op reads the
+  intent comes to. Its `Create` carries no role: the outbox makes ordinary folders, and a role
+  on create (`MailboxEdit::create_with_role`, `providers.md`) is for a host that drives the
+  provider directly. Before anything is sent, inline or from the drainer, the op reads the
   folder list from the server and plans against it (`outbox/mailbox_plan.rs`):
   - a folder that is gone, or no longer at `seen`, is a `Conflict`, settled and never
     sent. On JMAP, Graph and Gmail a folder id survives a rename, so without this a
     queued rename would silently overwrite one made in another client while this device
     was offline;
   - a create that finds its folder already made, and a delete that finds nothing, are
-    **done** without a request: the op is retried, and a retry meets what the first
-    attempt did;
+    **done** without a request: another client was first, or an attempt nobody saw the
+    end of;
   - the name a trashed folder takes inside Trash (`Bills`, `Bills 2` …) is chosen from
     the list as it stands then.
   Every change to one account's tree serialises on one resource (`mailbox-tree`), because
-  an IMAP rename moves the key of every folder beneath it. The names no transport accepts
-  (empty, surrounded by whitespace, a control character, `/`) are refused before enqueue
-  (`validate_mailbox_name`, which a host can call while the user types).
+  an IMAP rename moves the key of every folder beneath it. A name outside the engine's
+  portable policy (empty, surrounded by whitespace, a control character, `/`) is refused
+  before enqueue (`validate_mailbox_name`, in `engine_core::mail` and re-exported here and by
+  `engine-api`, which a host can call while the user types), as `InvalidState` with the typed
+  `MailboxNameError` as the error's source. It is a policy, not a transport limit, so the
+  adapters do not apply it: each refuses only what its own transport cannot carry
+  (`providers.md`).
+- **An account's labels are a cache the store keeps, changed through the outbox.**
+  `Store::replace_account_labels` replaces the account's list whole (`account_label`, one row
+  per label in the order the account listed them, the colour as JSON); `StoreRead::account_labels`
+  reads it back, and `labels_in_use` reads the label keywords (`LabelId::is_label_keyword`) and
+  categories the stored messages carry, from the membership index per scope. Label-kind
+  mailboxes (Gmail) are not read from messages: a message's mailbox memberships do not say
+  which are labels, so those come from the list. The write takes no lease (a refresh is a
+  cache; the latest wins) and forgetting an account or its mail drops it with the other
+  account-keyed mail tables.
+  - `engine_sync::edit_label` stores a `LabelChange` as a `PendingOpKind::MailLabelEdit`. It refuses,
+    before queueing, an account with no `mail_labels()` and a change `LabelChange::check` rejects
+    for the account's `LabelSupport`; the drainer runs the same check again. A change to one
+    account's labels serialises on one resource, `labels`: a rename makes a new label, and a
+    create racing a rename onto the same name must wait for it. A create or rename onto a name
+    another label has, ignoring case (the stored list, and for categories the ones messages
+    carry), is refused as a `Conflict` before queueing on an account that lists its labels; the
+    label being renamed is not another label.
+  - A success brings the store up to date: `list_labels` again (only where
+    `LabelSupport::listed`), and for a renamed or deleted keyword or category
+    `Store::rewrite_account_label` (`LabelRewrite`) renames or strips it on the account's stored
+    messages: membership rows (a category matched ignoring case, a message that holds both
+    names keeps one) and the `server_state` baselines; `flags` is untouched, since a label
+    keyword is never a system one. A Gmail label (a mailbox) is left to the sync. A store
+    failure there does not undo the change: `LabelEditOutcome::labels_refreshed` is `false` and
+    the next pass fixes it. A store failure recording the outcome is `SyncError::Unrecorded`
+    (the account has the change). A pass that read the list before an edit and writes it after
+    puts the old list back until the next pass; no lock, it heals.
+  - `sync_mail` refreshes the list once per pass, after the folder list, from the first
+    provider. A failure does not stop the pass: it is `MailSyncReport::labels` (counted by `is_ok`
+    and `first_error`), the stored list stays and the next pass asks again. `refresh_folders` does no account-level work and so does not.
 - **A folder the list no longer holds takes its mail with it.** Where message sync is per
   folder (IMAP, Graph) a folder's mail is its own scope, and on IMAP a rename is a new path,
   so the old path's scope would otherwise keep a full copy of the mail that every search
@@ -1015,9 +1435,9 @@ one event never race on either provider.
   since SQLite rewrites a whole record on any `UPDATE` (schema v20).
 - **Claim returns only runnable ops.** `claim_pending_ops` excludes any op whose
   `depends_on` are not all in a terminal-success state, and any op whose
-  `resource_key` collides with an already-leased op. This both honors offline
+  `resource_key` collides with an already-leased op or with an older one that still waits. This both honours offline
   `create → edit` dependency chains (the edit waits until the create's provider
-  id is known) and serializes writes to the same provider resource.
+  id is known) and serialises writes to the same provider resource.
 - **There are two claims, and an inline driver takes the targeted one.**
   `claim_pending_ops` asks *what may run now* and is the drainer's primitive: ordered
   by id, capped at a batch size, leasing whatever it gets. `claim_pending_op` asks
@@ -1029,16 +1449,17 @@ one event never race on either provider.
   behind. That is unrecoverable while the drainer is still future work, which is
   exactly why the targeted claim is not an optimisation.
 - **A refusal names its condition.** `claim_pending_op` returns
-  `PendingOpClaim::Refused(ClaimRejection::{Unknown, Settled, DependencyUnmet, Busy})`
+  `PendingOpClaim::Refused(ClaimRejection::{Unknown, Settled, DependencyUnmet, Busy, Behind, Backoff})`
   rather than an empty result, because the caller acts on the difference: `Busy` is a
   wait and nothing else is. Both stores answer with the batch claim's own predicate —
   runnable means `Pending` **and due**, and in both stores a row with no kind is runnable in
   neither. An `InFlight` op is never runnable as it stands: one whose lease died is recovered
-  first ("A send survives its process").
-- **Serializing on a resource means waiting, not refusing.** The store defers an op
+  first ("A write survives its process").
+- **Serialising on a resource means waiting, not refusing.** The store defers an op
   whose `resource_key` a live lease holds; the inline drivers wait that out
   (`engine_sync::outbox::RESOURCE_WAIT`, an upper bound on one provider round trip)
-  instead of failing. A host marks a message read when it opens and archives it a
+  instead of failing. One that an older waiting op holds back is not waited for: that can take
+  hours. A host marks a message read when it opens and archives it a
   moment later, so the second write routinely arrives inside the first's round trip;
   a refusal there loses the archive, and with no drainer it loses it permanently.
 - **Resolution is fenced.** Each claimed op is leased individually with its own
@@ -1048,16 +1469,17 @@ one event never race on either provider.
   worker clobber an op that was already re-claimed.
 - The outbox lease is **account-scoped**, independent of sync scopes.
 
-### A send survives its process
+### A write survives its process
 
 A message the user pressed Send on is never lost and never delivered twice, whatever ends,
-stalls or suspends the process at any point of the attempt. Four rules make it so.
+stalls or suspends the process at any point of the attempt. Any other write is made again if it
+never left, and never made twice. Four rules make it so.
 
 - **The hand-over is recorded before the point of no return.** Immediately before the first
-  byte that could deliver the message, the attempt records through the outbox, under its
-  lease, that it is handing the message over (`Store::record_hand_over`, reached only
-  through `engine_provider::HandOver`; where that byte is on each transport is
-  `providers.md`). A provider writes the byte only once the record succeeded; a record that
+  byte that could deliver the message, or make the first change of any other write, the attempt
+  records through the outbox, under its lease, that it is handing the write over
+  (`Store::record_hand_over`, reached only through `engine_provider::HandOver`; where that byte
+  is on each transport, and how a write that is no send reaches the record, is `providers.md`). A provider writes the byte only once the record succeeded; a record that
   fails (a store error, a lease another worker took) ends the attempt as `Retryable` with
   nothing sent. The record is the token of the attempt that made it, and it is synced to disk
   before the provider goes on, as is every enqueue and every withdrawal: SQLite runs WAL with
@@ -1069,12 +1491,17 @@ stalls or suspends the process at any point of the attempt. Four rules make it s
   host's verbs (`cancel_pending_op`, `retry_pending_op_now`, `confirm_pending_op`) and
   `recover_interrupted_ops`; the queue read and `pending_op_state` show it as the recovery
   will leave it. Recovery records `engine_store::interrupted_outcome` and bumps the token:
-  - a send **with no record** never reached the point of no return, so it is a retryable
+  - a write **with no record** never reached the point of no return, so it is a retryable
     failure due at once: "Send now" sends it, and so does the next drain;
   - a send **with the record** may be in front of its recipients, so it awaits confirmation
     (`NeedsConfirmation`), which no claim takes;
-  - any other write never records one, and is the retryable failure a timeout is, with its
-    backoff.
+  - any other write **with the record** may have been made: its outcome is unknown, so it is let
+    go, or held if it is a draft save, and never repeated. `recover_interrupted_ops` returns a
+    count, not which ops these were.
+
+  SQLite keeps the record in `handed_over`: the token of the attempt that made it, or `0` for a
+  claimed write that is no send and has not. `NULL` in such a row in flight means an engine that
+  recorded only sends claimed it, so it may have been made.
 - **A live attempt keeps its lease for as long as it runs.** A large upload on a slow line or
   a server that takes ten minutes to accept a message (`deadlines.md`) outlasts any fixed
   lease, so the worker renews it every third of its TTL (`engine_sync::outbox::holding`,
@@ -1085,15 +1512,15 @@ stalls or suspends the process at any point of the attempt. Four rules make it s
 - **Only the attempt that handed over, or the host, settles a send it may have delivered.**
   `mark_pending_op` hears one stale lease: that of the attempt whose record a recovery
   parked the send under, because it alone can know what happened (a process suspended mid-send
-  that resumes). Otherwise a `NeedsConfirmation` send resolves by its copy syncing into a Sent
-  mailbox (`engine_sync`'s `sent_copies`), or by `Store::confirm_pending_op`:
+  that resumes). Otherwise a `NeedsConfirmation` send resolves by its copy in a Sent mailbox
+  (`engine_sync`'s `sent_copies`), or by `Store::confirm_pending_op`:
   `Confirmation::Delivered` settles it, `NotDelivered` makes it due at once under a new
   token, so a late answer from the old attempt cannot settle the new one.
 
 What the server says after the hand-over decides the rest: a refusal it states (an SMTP
-`4xx`/`5xx` to the end of the message, an HTTP status other than a gateway's `502`/`504`, a
-JMAP `SetError`) is classified as such and clears the record, so the next attempt starts
-clean; an answer that never comes or cannot be read is `NeedsConfirmation` (`deadlines.md`).
+`4xx`/`5xx` to the end of the message, an HTTP `4xx`, a JMAP `SetError`) is classified as such
+and clears the record, so the next attempt starts clean; an answer that never comes, cannot be
+read or is a server error that states no refusal is `NeedsConfirmation` (`providers.md`).
 
 `recover_interrupted_ops` assumes the previous process has ended, as `abandon_sync_leases`
 does. A store shared with a process that has not (an app and its background task) loses
@@ -1149,6 +1576,7 @@ pub trait Store: Send + Sync {
         op: PendingOp,
     ) -> Result<PendingOpId>; // idempotent by (account, op key); PendingOp carries no account
     async fn list_pending_ops(&self, account: AccountId) -> Result<Vec<PendingOpRow>>;
+    // and `list_unconfirmed_sends`, its sends awaiting confirmation
     async fn cancel_pending_op(
         &self,
         account: AccountId,
@@ -1192,9 +1620,18 @@ trait is **encryption-agnostic** — at-rest encryption is a `store-sqlite`
 construction detail (plain SQLite over OS file encryption by default, SQLCipher
 opt-in), so the same contract holds either way. A small `StoreRead` companion
 (lease-free object/key inspection, plus `account_scopes` to enumerate an account's
-claimed scopes, `scope_objects` to batch-read a scope's objects, and `list_mail` to read
-a mailbox list — a window, a conversation, or named messages — without reading the mail
-around it) backs the contract suite and the read path.
+claimed scopes, `scope_objects` to batch-read a scope's objects, `object_payloads` to read the
+named ones of a scope in one statement per 500 keys (what `Engine::messages_by_keys` asks of each
+mail scope, so resolving a set of keys is a query per scope, not one per key and scope), and `list_mail` to read
+a mailbox list — a window, a conversation, named messages, one mailbox over a span of time, or the newest mail filed in chosen mailboxes —
+without reading the mail around it, beside `oldest_in_mailbox`, how far back the store holds a
+mailbox, and `mailbox_counts`, each mailbox's total and unread count: one grouped read of the
+`message` rows joined to their mailbox memberships, grouped by the `flags` bits so the unread rule
+stays `MailFlags::is_unread`; a message in two mailboxes counts in both and an empty mailbox has
+no entry), and `mailbox_counts_of`, the same count for one mailbox (a seek of
+`membership_mailbox_date` per scope of the account and a primary-key probe per hit for the `flags`,
+so it costs the mailbox, not the account; zero counts for an empty mailbox) backs the contract
+suite and the read path.
 
 Supporting types (abbreviated):
 
@@ -1260,10 +1697,10 @@ Lock these as failing tests before implementing the store:
 - `abandon_sync_leases` frees held leases without clearing cursors, and fences out
   the abandoned worker by bumping the token.
 - `recover_interrupted_ops` takes an interrupted send that recorded its hand-over to
-  `NeedsConfirmation`, where no claim reaches it however long ago its lease lapsed, one that
-  did not back to `Pending`, due at once, and an interrupted edit back to `Pending` with the
-  attempt counted; it fences the dead workers (all but the right of the attempt that handed
-  over to report), leaves an op nobody held untouched, and changes nothing on a second call.
+  `NeedsConfirmation`, where no claim reaches it however long ago its lease lapsed, and lets an
+  edit that did go; a write that did not goes back to `Pending`, due at once, with its payload. It
+  fences the dead workers (all but the right of the attempt that handed a send over to report),
+  leaves an op nobody held untouched, and changes nothing on a second call.
 - The hand-over record is written under the current lease only; a dead send with no record
   is retried and one with a record awaits confirmation on every path (both claims, the
   host's verbs, the queue read); a definitive refusal clears the record; a confirmation ends
@@ -1292,11 +1729,49 @@ nothing on an ordinary launch and prints `7 → 9` exactly when that is the answ
 question. A store found *ahead* of the build is refused at open rather than reported, since
 reading it could misinterpret a shape this build does not know.
 
+### Several openers of one file
+
+Threads, or an app and its background task, may open one path at once: a new file, or one an
+older build left. Whatever opening does once per file is therefore decided under the lock it
+writes with, never on what was read before it:
+
+- **A schema step** takes the write lock (`BEGIN IMMEDIATE`), reads `user_version` again and is
+  left out if another opener applied it. An opener that applied no step reports no
+  `migrated_from`. A store already current is opened without the write lock, so an open does not
+  wait for a sync that is committing.
+- **The normalizer version** is compared again under the lock, so a second opener does not clear
+  the cursors a first one's sync has written since. The schema version is read there too: an
+  older build does not record its normalizer version in a store a newer one has upgraded.
+- **The switch to WAL** is tried again on `SQLITE_BUSY` (`pool::enter_wal`): the busy timeout
+  does not cover it on a file not yet in WAL.
+
+A whole upgrade may take longer than the five-second busy timeout, and an opener waiting for it
+may never get the lock between two steps: SQLite polls for a lock and keeps no queue. An opener
+whose wait runs out therefore reads `user_version` again, which needs no lock in WAL. If it
+moved, the opener waits anew, and if the store is current it goes on without the lock. Only five
+seconds without a committed step, one long data step say, fail the open, with
+`StoreError::Backend` ("database is locked"), whose class is retryable. Each step commits whole
+or not at all, so the store is then at some version, and the next open goes on from there.
+
+The refusal of a store newer than the build is a `StoreError::Backend` too and so has the same
+class, but it does not pass with a retry: only a build that knows the schema opens the store.
+
 ### A migration that moves data pins its SQL to its own version
 
-No step needs this today — `Migration` is DDL only — but the rule is why. A step's data move runs
+Most steps are DDL only; v10, v18 and v26 also move data (`Migration::filled`). A data move runs
 against the schema **as of that step**, and the live write path moves on, so a backfill must write
 its own SQL rather than borrow `derived_ops`. Sharing the live upsert means a later migration
 silently breaks an earlier one's backfill: adding columns in one step broke the backfill written
 two steps earlier, against a store that had none of them. The migration tests catch it because
 they build each step against the schema as of the step before.
+
+### A step that rewrites keys covers every table that holds one
+
+Schema v26 (`dav_rekey`) gives every CalDAV and CardDAV href its canonical spelling in the
+keys, payloads and queued writes of the DAV accounts. A table that holds a DAV id is listed in
+`dav_rekey::keyed` or rewritten by hand there; one that holds none is named in the introspection
+test with a reason, so a table or key-like column added later fails that test until someone
+decides. A queued write is read as the type its `PendingOpKind` names, with no wildcard arm. The
+step never writes a cursor (an epoch-less cursor is a snapshot) and clears `collection_tag`, so
+the first listing after the upgrade syncs every DAV collection. See
+`docs/design/canonical-dav-hrefs.md`, "Store migration".

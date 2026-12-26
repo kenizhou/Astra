@@ -42,8 +42,11 @@ fn config_builder_overrides_defaults() {
     )
     .with_session_path("/jmap/session")
     .with_session_urls(SessionUrlPolicy::TrustAdvertised);
-    assert_eq!(config.session_path, "/jmap/session");
-    assert_eq!(config.session_urls, SessionUrlPolicy::TrustAdvertised);
+    assert_eq!(config.endpoint.session_path, "/jmap/session");
+    assert_eq!(
+        config.endpoint.session_urls,
+        SessionUrlPolicy::TrustAdvertised
+    );
 }
 
 /// Hostile-input guard (the `fuzz/` cargo-fuzz target's in-gate counterpart):
@@ -74,7 +77,7 @@ fn parsers_never_panic_on_hostile_json() {
         let _ = mail::message_from_json(case);
         let _ = calendar::calendar_from_json(case);
         let _ = calendar::event_from_json(case);
-        let _ = request::Response::parse(case);
+        let _ = response::Response::parse(case);
         let _ = sync_ops::Changes::parse(case);
     }
 }
@@ -160,9 +163,9 @@ async fn connect_and_execute_against_a_mock_server() {
     assert!(format!("{client:?}").contains("JmapClient"));
 
     let mut req = request::Request::new([request::capability::CORE]);
-    req.invoke("Mailbox/get", serde_json::json!({ "accountId": "c" }));
-    let resp = client.execute(&req, Exchange::Ordinary).await.unwrap();
-    assert!(resp.result("0").is_ok());
+    let get = req.invoke("Mailbox/get", serde_json::json!({ "accountId": "c" }));
+    let resp = client.execute(&req).await.unwrap();
+    assert!(resp.result(&get).is_ok());
 }
 
 #[tokio::test]
@@ -213,7 +216,7 @@ async fn http_error_status_surfaces_as_a_classified_error() {
 #[tokio::test]
 async fn jmap_provider_connects_and_syncs_through_the_real_client() {
     use engine_provider::Provider;
-    let mailboxes = r#"{"methodResponses":[["Mailbox/query",{"queryState":"q1","position":0,"total":0,"ids":[]},"0"],["Mailbox/get",{"state":"s1","list":[]},"1"]]}"#;
+    let mailboxes = r#"{"methodResponses":[["Mailbox/get",{"state":"s1","list":[]},"state"],["Mailbox/query",{"queryState":"q1","position":0,"total":0,"ids":[]},"0"],["Mailbox/get",{"state":"s1","list":[]},"1"]]}"#;
     let base = mock_server(vec![http_ok(SESSION_DOC), http_ok(mailboxes)]);
     let provider = JmapProvider::connect(
         JmapConfig::new(
@@ -385,6 +388,9 @@ async fn upload_without_a_blob_id_is_a_protocol_error() {
 
 #[path = "lib_connect_steps_tests.rs"]
 mod connect_steps;
+
+#[path = "client_tests.rs"]
+mod client;
 
 #[path = "lib_submit_tests.rs"]
 mod submit;

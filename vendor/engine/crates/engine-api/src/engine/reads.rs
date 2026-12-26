@@ -1,20 +1,16 @@
-//! The read and search surface on `Engine`: per-account search, the mailbox/message
-//! and calendar/event lists, and the windowed and thread-oriented message reads.
+//! The read and search surface on `Engine`: per-account search, the mailbox and message lists, and
+//! the windowed and thread-oriented message reads. The calendar lists are in `calendar_reads`.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use engine_core::{
-    calendar::{Calendar, Event},
     ids::{AccountId, ProviderKey, ThreadId},
     mail::{Mailbox, Message, StoredContent, StoredState, ThreadRef},
     membership::Memberships,
     sync::{ObjectKind, SearchDomain, SyncScope},
-    time::Horizon,
 };
 use engine_search::{CalendarQuery, MailQuery, SearchResults};
-use engine_store::{
-    MailListRow, MailSelector, MessageBodyStore, OccurrenceRow, SchemaStatus, StoreRead,
-};
+use engine_store::{MailListRow, MailSelector, MessageBodyStore, SchemaStatus, StoreRead};
 use serde_json::Value;
 
 use super::decode_error;
@@ -162,8 +158,7 @@ impl Engine {
         }
         let mut messages = Vec::with_capacity(content.len());
         for content in content {
-            // `remove`, not `get`: a second payload for a key already composed is the same
-            // message read out of the other scope holding it (see above).
+            // `remove`, not `get`: a later payload for the key is that message in another scope.
             let Some(row) = rows.remove(content.id.key()) else {
                 continue;
             };
@@ -177,11 +172,13 @@ impl Engine {
                 StoredState {
                     mailboxes,
                     keywords: row.keywords.into_iter().collect(),
+                    categories: row.categories.into_iter().collect(),
                     // The row's thread id can only be the engine's own — a provider-assigned one
                     // rides the payload, and `from_parts` prefers it.
                     thread: row.mail.thread_id.map(ThreadRef::derived),
                     revisions: row.mail.revisions,
                     last_modified: row.mail.last_modified,
+                    arrived: row.mail.date_utc,
                 },
             );
             // The payload carries the provider's guess; the row carries the answer a read of the
@@ -206,7 +203,8 @@ impl Engine {
     /// answer per account merged by the host. Messages with no known date sort last, entering the
     /// window only if dated ones do not fill it. Pair with [`Engine::mail_on_threads`] to pull a
     /// shown conversation's older members and [`Engine::mail_by_keys`] to resolve a specific
-    /// message the window omits.
+    /// message the window omits. **Not a folder's list** (a quiet folder can be absent from it):
+    /// read one folder, or a unified inbox, with [`Engine::mailbox_window`].
     ///
     /// # Errors
     ///
@@ -311,17 +309,16 @@ impl Engine {
             if wanted.is_empty() {
                 break;
             }
-            // One key is resolved once and then dropped from `wanted`, so a later scope is
-            // never probed for it. A key can genuinely be in two scopes — a Graph move keeps
-            // the immutable id, so the source and destination folders both hold it until the
-            // source's delta reports the removal — but the payload is the message's immutable
-            // half and is the same bytes in either, and `compose` picks the live row.
-            for key in wanted.iter().cloned().collect::<Vec<_>>() {
-                if let Some(payload) = self.store.object_payload(&scope, &key).await? {
-                    content
-                        .push(serde_json::from_value(payload).map_err(|err| decode_error(&err))?);
-                    wanted.remove(&key);
-                }
+            // One batched read per scope (not a probe per key and scope). A key is resolved once
+            // and then dropped from `wanted`, so a later scope is never asked for it. A key can
+            // genuinely be in two scopes — a Graph move keeps the immutable id, so the source
+            // and destination folders both hold it until the source's delta reports the removal
+            // — but the payload is the message's immutable half and is the same bytes in
+            // either, and `compose` picks the live row.
+            let asked: Vec<ProviderKey> = wanted.iter().cloned().collect();
+            for (key, payload) in self.store.object_payloads(&scope, &asked).await? {
+                content.push(serde_json::from_value(payload).map_err(|err| decode_error(&err))?);
+                wanted.remove(&key);
             }
         }
         self.compose(account, content).await
@@ -338,113 +335,6 @@ impl Engine {
             .into_iter()
             .filter(|scope| scope.object_kind() == Some(ObjectKind::Message))
             .collect())
-    }
-
-    /// Lists one account's calendars (collections) — the synced calendar containers
-    /// across the account's calendar scopes — for the host's calendar sidebar.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApiError::Store`] on a backend failure.
-    pub async fn calendars(&self, account: &AccountId) -> Result<Vec<Calendar>, ApiError> {
-        let mut calendars = Vec::new();
-        for payload in self.objects_of(account, ObjectKind::Calendar).await? {
-            calendars.push(serde_json::from_value(payload).map_err(|err| decode_error(&err))?);
-        }
-        Ok(calendars)
-    }
-
-    /// One account's materialized occurrences overlapping `window`, ascending by
-    /// `(start, end, event)` across every calendar the account syncs.
-    ///
-    /// **This is the read a calendar grid pages over, and [`Engine::events`] is not.**
-    /// Recurrence materializes into occurrence rows, not the master event
-    /// (`store-and-sync.md`), so a host that lays out `events()` renders a weekly
-    /// meeting exactly once — at the series start. Each row points back at its master
-    /// via [`OccurrenceRow::event`]; join it against `events()` for the title, calendar
-    /// membership, and participants.
-    ///
-    /// Only what a [`sync_calendar`](Engine::sync_calendar) already expanded is here.
-    /// Reading past the horizon it materialized returns *nothing*, and re-syncing does
-    /// not backfill it (a delta with no changes derives no occurrences) — advance it
-    /// with [`Engine::expand_horizon`] first, or the grid will confidently render an
-    /// empty week.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApiError::Store`] on a backend failure.
-    pub async fn occurrences_in(
-        &self,
-        account: &AccountId,
-        window: Horizon,
-    ) -> Result<Vec<OccurrenceRow>, ApiError> {
-        let mut occurrences = Vec::new();
-        for scope in self.scopes_of(account, ObjectKind::Event).await? {
-            occurrences.extend(self.store.scope_occurrences(&scope, window).await?);
-        }
-        // Each scope is sorted; the merge across an account's calendars is not.
-        occurrences.sort_by(|a, b| {
-            (a.start, a.end, &a.event, a.recurrence_id).cmp(&(
-                b.start,
-                b.end,
-                &b.event,
-                b.recurrence_id,
-            ))
-        });
-        Ok(occurrences)
-    }
-
-    /// Lists one account's events — the synced calendar event objects (the projected
-    /// envelope; recurrence materializes into occurrences in the store) across the
-    /// account's calendar scopes. For the agenda/event list; pair with
-    /// [`Engine::search_calendar`] for filtered or ranked views, or with
-    /// [`Engine::occurrences_in`] to lay a recurring series out on a grid.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApiError::Store`] on a backend failure.
-    pub async fn events(&self, account: &AccountId) -> Result<Vec<Event>, ApiError> {
-        let mut events = Vec::new();
-        for payload in self.objects_of(account, ObjectKind::Event).await? {
-            events.push(serde_json::from_value(payload).map_err(|err| decode_error(&err))?);
-        }
-        Ok(events)
-    }
-
-    /// The events named by provider `keys` within an account — a targeted resolve for the
-    /// event-detail read and the grid's occurrence→master join, **without deserializing the
-    /// whole calendar**. The calendar counterpart of [`Engine::messages_by_keys`], and the
-    /// read to reach for whenever a caller wants a *known* handful of events rather than the
-    /// account's entire event history: on a real diary [`Engine::events`] decodes every one
-    /// of thousands of event payloads, where this decodes only the `keys` asked for.
-    ///
-    /// A provider key is unique within an account and lives in one calendar scope, so each
-    /// resolved key is dropped from the wanted set and never probed in a later scope. Keys
-    /// not found (moved, tombstoned) are simply absent; order is unspecified. Empty `keys`
-    /// returns nothing without touching the store.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApiError::Store`] on a backend failure.
-    pub async fn events_by_keys(
-        &self,
-        account: &AccountId,
-        keys: &[ProviderKey],
-    ) -> Result<Vec<Event>, ApiError> {
-        let mut wanted: HashSet<ProviderKey> = keys.iter().cloned().collect();
-        let mut events = Vec::new();
-        for scope in self.scopes_of(account, ObjectKind::Event).await? {
-            if wanted.is_empty() {
-                break;
-            }
-            for key in wanted.iter().cloned().collect::<Vec<_>>() {
-                if let Some(payload) = self.store.object_payload(&scope, &key).await? {
-                    events.push(serde_json::from_value(payload).map_err(|err| decode_error(&err))?);
-                    wanted.remove(&key);
-                }
-            }
-        }
-        Ok(events)
     }
 
     /// The normalized payload of every object of `kind` across the account's scopes,
@@ -473,7 +363,7 @@ impl Engine {
     /// [`SyncScope::object_kind`] — so the facade never hard-codes or branches on which
     /// scopes a provider uses (a calendar is one `DavCollection` per CalDAV collection,
     /// but a single JMAP `CalendarEvent` type).
-    async fn scopes_of(
+    pub(super) async fn scopes_of(
         &self,
         account: &AccountId,
         kind: ObjectKind,

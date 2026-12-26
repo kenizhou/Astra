@@ -23,8 +23,8 @@ use engine_core::{
     time::{CalendarDateTime, LocalDateTime},
 };
 use engine_provider::{
-    CalendarListing, CalendarWrites, Capabilities, ConnectionInfo, Draft, EmailChunk, EmailStream,
-    MailEdit, MessageReport, Provider, ProviderError, ProviderResult, ReportControls,
+    CalendarListing, CalendarSync, CalendarWrites, Capabilities, ConnectionInfo, Draft, EmailChunk,
+    EmailStream, MailEdit, MessageReport, Provider, ProviderError, ProviderResult, ReportControls,
     ReportEvidence, ReportVerdict, ReportVerdicts, ScopeSync, SubmissionReceipt,
 };
 use tokio::sync::oneshot;
@@ -33,6 +33,8 @@ use tokio::sync::oneshot;
 mod fixtures;
 use fixtures::*;
 
+#[path = "sync/arrival.rs"]
+mod arrival;
 #[path = "sync/drafts.rs"]
 mod drafts;
 #[path = "sync/expansion.rs"]
@@ -41,6 +43,18 @@ mod expansion;
 mod folder_scopes;
 #[path = "sync/interrupted.rs"]
 mod interrupted;
+#[path = "sync/labels.rs"]
+mod labels;
+#[path = "sync/mail_list_ordered.rs"]
+mod mail_list_ordered;
+#[path = "sync/mailbox_counts.rs"]
+mod mailbox_counts;
+#[path = "sync/mailbox_window.rs"]
+mod mailbox_window;
+#[path = "sync/mailbox_windows.rs"]
+mod mailbox_windows;
+#[path = "sync/reach.rs"]
+mod reach;
 #[path = "sync/reads.rs"]
 mod reads;
 #[path = "sync/store_lifecycle.rs"]
@@ -68,6 +82,11 @@ struct FakeProvider {
     removed_on_resync: Vec<ProviderKey>,
     added_on_resync: Vec<Message>,
     state_on_resync: Vec<MailStateChange>,
+    /// Whether a snapshot holds only what the window admits, as a server's own filter would;
+    /// otherwise it holds every message, so a test can see the engine take it as it is.
+    windowed: bool,
+    /// The labels the account lists, where it keeps a list (`sync/labels.rs`).
+    listed_labels: Option<std::sync::Mutex<Vec<engine_core::mail::Label>>>,
 }
 
 impl FakeProvider {
@@ -88,6 +107,8 @@ impl FakeProvider {
             removed_on_resync: Vec::new(),
             added_on_resync: Vec::new(),
             state_on_resync: Vec::new(),
+            windowed: false,
+            listed_labels: None,
         }
     }
 
@@ -138,6 +159,10 @@ impl Provider for FakeProvider {
         ConnectionInfo::new(self.caps)
     }
 
+    fn mail_labels(&self) -> Option<&dyn engine_provider::MailLabels> {
+        self.listed_labels.as_ref().map(|_| self as _)
+    }
+
     fn mailbox_scope(&self, account: &AccountId) -> SyncScope {
         SyncScope::JmapType {
             account: account.clone(),
@@ -177,7 +202,7 @@ impl Provider for FakeProvider {
         &'a self,
         _account: &'a AccountId,
         cursor: Option<&'a SyncState>,
-        _window: SyncWindow,
+        window: engine_core::sync::MailboxWindows,
         _fetch_batch: usize,
         _chunk_size: usize,
     ) -> EmailStream<'a> {
@@ -193,18 +218,22 @@ impl Provider for FakeProvider {
             )
             .with_patched(self.state_on_resync.clone())
         } else {
-            let present: Vec<ProviderKey> =
-                self.messages.iter().map(|m| m.id.key().clone()).collect();
-            EmailChunk::reconcile_last(
-                self.messages.clone(),
-                present,
-                Some(self.messages.len()),
-                SyncState::new("email-1"),
-            )
+            let messages: Vec<Message> = self
+                .messages
+                .iter()
+                .filter(|m| !self.windowed || window.admits(m.mailboxes.iter(), m.received_at))
+                .cloned()
+                .collect();
+            let present: Vec<ProviderKey> = messages.iter().map(|m| m.id.key().clone()).collect();
+            let total = messages.len();
+            EmailChunk::reconcile_last(messages, present, Some(total), SyncState::new("email-1"))
         };
         Box::pin(futures_util::stream::iter(vec![Ok(chunk)]))
     }
+}
 
+#[async_trait::async_trait]
+impl CalendarSync for FakeProvider {
     async fn sync_calendars(
         &self,
         _account: &AccountId,
@@ -233,6 +262,7 @@ impl Provider for FakeProvider {
         _account: &AccountId,
         _calendar: &CalendarId,
         cursor: Option<&SyncState>,
+        _window: engine_core::time::Horizon,
     ) -> ProviderResult<ScopeSync<Event>> {
         if cursor.is_some() {
             return Ok(ScopeSync::new(
@@ -296,7 +326,7 @@ impl Provider for GateProvider {
         &'a self,
         account: &'a AccountId,
         cursor: Option<&'a SyncState>,
-        window: SyncWindow,
+        window: engine_core::sync::MailboxWindows,
         fetch_batch: usize,
         chunk_size: usize,
     ) -> EmailStream<'a> {
@@ -304,6 +334,8 @@ impl Provider for GateProvider {
             .stream_email(account, cursor, window, fetch_batch, chunk_size)
     }
 }
+
+impl CalendarSync for GateProvider {}
 
 impl engine_provider::MailboxWrites for GateProvider {}
 impl CalendarWrites for GateProvider {}
@@ -361,7 +393,7 @@ impl Provider for ReconcilingProvider {
         &'a self,
         _account: &'a AccountId,
         cursor: Option<&'a SyncState>,
-        _window: SyncWindow,
+        _window: engine_core::sync::MailboxWindows,
         _fetch_batch: usize,
         _chunk_size: usize,
     ) -> EmailStream<'a> {
@@ -382,6 +414,8 @@ impl Provider for ReconcilingProvider {
         Box::pin(futures_util::stream::iter(vec![Ok(chunk)]))
     }
 }
+
+impl CalendarSync for ReconcilingProvider {}
 
 impl engine_provider::MailboxWrites for ReconcilingProvider {}
 impl CalendarWrites for ReconcilingProvider {}

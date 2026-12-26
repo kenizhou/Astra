@@ -1,6 +1,6 @@
 //! A queued keyword change is shown from the moment it is queued, survives what a sync reports
 //! while it waits, joins the server's word once accepted, and goes back only when it is refused
-//! for good or withdrawn ([`KeywordEdit`]).
+//! for good or withdrawn ([`StateEdit`]).
 
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -13,7 +13,7 @@ use engine_core::{
     sync::{SyncState, SyncUpdate},
     time::UtcDateTime,
     version::RevisionTokens,
-    write::{KeywordEdit, PendingOpId, PendingOutcome},
+    write::{PendingOpId, PendingOutcome, StateEdit},
 };
 
 use super::super::{TestObject, acct, email_scope, lease_request, pending_op, pk};
@@ -25,24 +25,24 @@ use crate::{
     store::Store,
 };
 
-const SEEN: SystemKeyword = SystemKeyword::Seen;
-const FLAGGED: SystemKeyword = SystemKeyword::Flagged;
+pub(super) const SEEN: SystemKeyword = SystemKeyword::Seen;
+pub(super) const FLAGGED: SystemKeyword = SystemKeyword::Flagged;
 
 fn set(keywords: &[SystemKeyword]) -> BTreeSet<Keyword> {
     keywords.iter().map(|&k| Keyword::system(k)).collect()
 }
 
-fn flag(key: &ProviderKey, on: bool) -> KeywordEdit {
+pub(super) fn flag(key: &ProviderKey, on: bool) -> StateEdit {
     let (add, remove) = if on {
         (set(&[FLAGGED]), BTreeSet::new())
     } else {
         (BTreeSet::new(), set(&[FLAGGED]))
     };
-    KeywordEdit::new(key.clone(), add, remove)
+    StateEdit::keywords(key.clone(), &add, &remove)
 }
 
 /// Stores message `key` with `keywords`, as a first sync would.
-async fn stored<S: Store>(
+pub(super) async fn stored<S: Store>(
     store: &S,
     account: &AccountId,
     key: &ProviderKey,
@@ -61,6 +61,7 @@ async fn stored<S: Store>(
         date_utc: Some("2026-01-03T00:00:00Z".parse::<UtcDateTime>().unwrap()),
         flags: MailFlags::from_keywords(&set(keywords)),
         has_attachment: false,
+        importance: engine_core::mail::Importance::Normal,
         size_octets: None,
         from_name: None,
         from_addr: None,
@@ -90,7 +91,7 @@ async fn stored<S: Store>(
 
 /// A sync reporting that `key` now holds exactly `keywords`, read by a pass that began at
 /// `observed_from`.
-async fn server_reports<S: Store>(
+pub(super) async fn server_reports<S: Store>(
     store: &S,
     account: &AccountId,
     key: &ProviderKey,
@@ -118,19 +119,36 @@ async fn server_reports<S: Store>(
     store.release_sync_scope(claim.lease).await.unwrap();
 }
 
-async fn queue<S: Store>(
+/// A finished pass that began at `observed_from` and had nothing to report.
+pub(super) async fn passes_over<S: Store>(
+    store: &S,
+    account: &AccountId,
+    observed_from: UtcDateTime,
+) {
+    let scope = email_scope(account);
+    let claim = store
+        .claim_sync_scope(account.clone(), &scope, lease_request("sync", 300))
+        .await
+        .unwrap();
+    let (derived, cursor) = (DerivedWrite::empty(), SyncState::new("s2"));
+    let empty: SyncUpdate<TestObject> = SyncUpdate::delta(vec![], vec![]);
+    let batch = ApplyBatch::new(&empty, &derived, &[], &cursor).observed_from(observed_from);
+    store.apply_sync_update(&claim.lease, batch).await.unwrap();
+    store.release_sync_scope(claim.lease).await.unwrap();
+}
+
+pub(super) async fn queue<S: Store>(
     store: &S,
     account: &AccountId,
     idempotency: &str,
-    edit: KeywordEdit,
+    edit: StateEdit,
 ) -> PendingOpId {
-    let op =
-        pending_op(idempotency, &format!("mail:{}", edit.key.as_str())).with_keyword_edit(edit);
+    let op = pending_op(idempotency, &format!("mail:{}", edit.key.as_str())).with_state_edit(edit);
     store.enqueue_pending_op(account.clone(), op).await.unwrap()
 }
 
 /// Claims op `op` and records `outcome` for it, as a driver would.
-async fn settle<S: Store>(
+pub(super) async fn settle<S: Store>(
     store: &S,
     account: &AccountId,
     op: PendingOpId,
@@ -146,22 +164,21 @@ async fn settle<S: Store>(
     store.mark_pending_op(&leased.lease, outcome).await.unwrap();
 }
 
-fn refused(class: FailureClass) -> PendingOutcome {
+pub(super) fn refused(class: FailureClass) -> PendingOutcome {
     PendingOutcome::Failed {
         class,
         retry_after: None,
-        detail: String::new(),
     }
 }
 
-fn accepted(key: &ProviderKey) -> PendingOutcome {
+pub(super) fn accepted(key: &ProviderKey) -> PendingOutcome {
     PendingOutcome::Succeeded {
         provider_key: key.clone(),
     }
 }
 
 /// The system keywords the store shows for `account`'s one message.
-async fn shown<S: StoreRead>(store: &S, account: &AccountId) -> (bool, bool) {
+pub(super) async fn shown<S: StoreRead>(store: &S, account: &AccountId) -> (bool, bool) {
     let rows = store
         .list_mail(
             core::slice::from_ref(account),
@@ -336,7 +353,7 @@ pub(in crate::contract) async fn queued_changes_compose_and_one_can_drop_out<
         store,
         &account,
         "read",
-        KeywordEdit::new(key.clone(), set(&[SEEN]), BTreeSet::new()),
+        StateEdit::keywords(key.clone(), &set(&[SEEN]), &BTreeSet::new()),
     )
     .await;
     assert_eq!(shown(store, &account).await, (true, false));

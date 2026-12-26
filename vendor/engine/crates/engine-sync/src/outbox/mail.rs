@@ -9,15 +9,15 @@ use core::time::Duration;
 
 use engine_core::{
     ids::{AccountId, ProviderKey},
-    write::{
-        IdempotencyKey, KeywordEdit, PendingOp, PendingOpId, PendingOpKind, PendingOutcome,
-        ResourceKey,
-    },
+    write::{IdempotencyKey, PendingOp, PendingOpId, PendingOpKind, ResourceKey, StateEdit},
 };
 use engine_provider::{MailEdit, MessageReport, Provider};
 use engine_store::{ClaimRejection, PendingOpState, Store, StoreRead, WorkerId};
 
-use super::{claim_waiting, enqueue_and_claim, holding, record_failure};
+use super::{
+    changing, holding, record_failure, turns::claim_in_turn, unclaimable, write_applied,
+    write_failed,
+};
 use crate::SyncError;
 
 /// The result of a successful mail edit through the outbox.
@@ -39,9 +39,9 @@ pub enum MailEditSent {
     /// The server applied the edit.
     Applied(MailEditOutcome),
     /// Not this time, and still queued: the server refused for now (offline, rate limited, a
-    /// timeout), another write to the same message held it, or an earlier failure's backoff has
-    /// not elapsed. [`drain_outbox`](super::drain_outbox) sends it later; a keyword change stays
-    /// shown meanwhile.
+    /// timeout), another write to the same message held it or waits before it, or an earlier
+    /// failure's backoff has not elapsed. [`drain_outbox`](super::drain_outbox) sends it later; a
+    /// change of keywords or labels stays shown meanwhile.
     Queued {
         /// The durable op that will be sent.
         op: PendingOpId,
@@ -55,39 +55,65 @@ pub enum MailEditSent {
 /// `idempotency` must be **unique per edit intent**: the store dedups by `(account, key)` across
 /// every op state, so a key derived only from the target would wrongly collapse two distinct
 /// edits of one message (mark-read then mark-unread) into one op. The op's `resource_key` is the
-/// target message, so edits to one message run one at a time. A keyword change carries its
-/// [`KeywordEdit`], which the store shows from the moment the op is queued.
+/// target message, so edits to one message run one at a time. A change of keywords, label
+/// mailboxes or categories carries its [`StateEdit`], which the store shows from the moment the
+/// op is queued.
 ///
 /// # Errors
 ///
-/// Returns [`SyncError::Outbox`] if the edit cannot be encoded.
+/// Returns [`SyncError::Outbox`] if the edit cannot be encoded, or if a change of mailboxes or
+/// categories both adds and removes one value: providers settle that each their own way, so it
+/// is refused before it is queued.
 pub fn mail_edit_op(idempotency: &str, edit: &MailEdit) -> Result<PendingOp, SyncError> {
+    let overlaps = match edit {
+        MailEdit::SetMailboxes { add, remove, .. } => !add.is_disjoint(remove),
+        MailEdit::SetCategories { add, remove, .. } => add
+            .iter()
+            .any(|added| remove.iter().any(|gone| gone.same_name(added.as_str()))),
+        _ => false,
+    };
+    if overlaps {
+        return Err(SyncError::Outbox(
+            "a label change both adds and removes one label".to_owned(),
+        ));
+    }
     let payload = serde_json::to_value(edit)
         .map_err(|e| SyncError::Outbox(format!("encode mail edit: {e}")))?;
     let idempotency_key =
         IdempotencyKey::new(idempotency).map_err(|e| SyncError::Outbox(e.to_string()))?;
-    let resource = ResourceKey::new(format!("mail:{}", edit.target().as_str()))
-        .map_err(|e| SyncError::Outbox(e.to_string()))?;
+    let resource = resource_of(edit.target())?;
     let op = PendingOp::new(idempotency_key, PendingOpKind::MailEdit, resource, payload);
     Ok(match edit {
         MailEdit::SetKeywords {
             target,
             add,
             remove,
-        } => op.with_keyword_edit(KeywordEdit::new(
-            target.clone(),
-            add.clone(),
-            remove.clone(),
-        )),
+        } => op.with_state_edit(StateEdit::keywords(target.clone(), add, remove)),
+        MailEdit::SetMailboxes {
+            target,
+            add,
+            remove,
+        } => op.with_state_edit(StateEdit::mailboxes(target.clone(), add, remove)),
+        MailEdit::SetCategories {
+            target,
+            add,
+            remove,
+        } => op.with_state_edit(StateEdit::categories(target.clone(), add, remove)),
         MailEdit::MoveTo { .. } | MailEdit::Delete { .. } => op,
     })
+}
+
+/// The resource every write to the message `target` shares.
+fn resource_of(target: &ProviderKey) -> Result<ResourceKey, SyncError> {
+    ResourceKey::new(format!("mail:{}", target.as_str()))
+        .map_err(|e| SyncError::Outbox(e.to_string()))
 }
 
 /// Queues `edit` durably and returns its op, without reaching the server.
 ///
 /// The first half of [`edit_mail`], for a caller that shows the edit before it is sent: a
-/// keyword change is in the store, and in every read of it, when this returns. Needs no
-/// connection, so an edit made offline is queued the same way and goes out with the next
+/// change of keywords or labels is in the store, and in every read of it, when this returns. Needs
+/// no connection, so an edit made offline is queued the same way and goes out with the next
 /// [`drain_outbox`](super::drain_outbox). See [`mail_edit_op`] for `idempotency`.
 ///
 /// # Errors
@@ -108,14 +134,22 @@ pub async fn queue_mail_edit<S: Store>(
 ///
 /// The second half of [`edit_mail`]. A write to the same message already in flight is waited out
 /// (up to the driver's resource bound), because opening a message and archiving it puts the second
-/// write inside the first's round trip.
+/// write inside the first's round trip. One that waits itself, for a retry or for the next drain,
+/// goes first, and the answer is [`MailEditSent::Queued`] at once.
+///
+/// Three do not wait for an older one: a change of keywords or categories is sent before a move or
+/// a report that waits, and a move takes the place of a move, a report or a deletion that waits,
+/// which is withdrawn ([`WithdrawnOp`](super::WithdrawnOp) has every case).
 ///
 /// A failure the outbox will retry is not an error: the op parks and the answer is
 /// [`MailEditSent::Queued`]. Only a failure that settles the op (one no retry can fix, or the
-/// last of its attempts) is returned, after the store has taken back what it showed. There is no
-/// `NeedsConfirmation` case: `UID STORE`/`MOVE`/`EXPUNGE` are not post-`DATA`-ambiguous (the
-/// next sync reconciles the true state), and a stale-target `Conflict` is self-correcting after a
-/// re-sync (`imap-smtp.md`).
+/// last of its attempts) is returned, after the store has taken back what it showed; a
+/// stale-target `Conflict` is self-correcting after a re-sync (`imap-smtp.md`).
+///
+/// An edit the server may have made, with no answer to say so, is returned as an error that
+/// [requires confirmation](engine_provider::ProviderError::requires_confirmation). It is never sent
+/// again, since another client may have changed the message since. What the store shows of it
+/// stays until the next sync, which shows what the server holds.
 ///
 /// # Errors
 ///
@@ -134,9 +168,15 @@ where
     P: Provider,
     S: Store + StoreRead,
 {
-    let leased = match claim_waiting(store, account, worker, ttl, op).await? {
+    let resource = resource_of(edit.target())?;
+    let leased = match claim_in_turn(store, account, worker, ttl, op, &resource).await? {
         Ok(leased) => leased,
-        Err(ClaimRejection::Busy | ClaimRejection::Backoff | ClaimRejection::DependencyUnmet) => {
+        Err(
+            ClaimRejection::Busy
+            | ClaimRejection::Behind
+            | ClaimRejection::Backoff
+            | ClaimRejection::DependencyUnmet,
+        ) => {
             return Ok(MailEditSent::Queued {
                 op,
                 retry_after: None,
@@ -149,23 +189,30 @@ where
         }
     };
 
-    match holding(store, &leased.lease, ttl, provider.edit_mail(account, edit)).await {
+    let edit = still_to_make(edit, leased.op.state_edit.as_ref());
+    match holding(
+        store,
+        &leased.lease,
+        ttl,
+        changing(
+            store,
+            &leased.lease,
+            provider.connection_info().capabilities,
+            provider.edit_mail(account, &edit),
+        ),
+    )
+    .await
+    {
         Ok(receipt) => {
-            store
-                .mark_pending_op(
-                    &leased.lease,
-                    PendingOutcome::Succeeded {
-                        provider_key: receipt.message_key.clone(),
-                    },
-                )
-                .await?;
+            write_applied(store, &leased, receipt.message_key.clone()).await?;
             Ok(MailEditSent::Applied(MailEditOutcome {
                 op: leased.id,
                 message_key: receipt.message_key,
             }))
         }
         Err(err) => {
-            record_failure(store, &leased, &err).await?;
+            // As every driver: the provider's failure is the answer, recorded or not.
+            let _ = record_failure(store, &leased, &err).await;
             // Parked or settled is the store's call (an attempt bound settles a retryable class
             // too), so ask it rather than reading the class here.
             if store.pending_op_state(op).await? == Some(PendingOpState::Pending) {
@@ -229,13 +276,13 @@ pub struct ReportOutcome {
 /// The op's `resource_key` is the target message key, shared with [`edit_mail`], so a
 /// report and an edit of the same message serialize against each other rather than racing.
 ///
-/// There is no `NeedsConfirmation` case: a report sends no mail, every transport's report
-/// is idempotent (re-reporting is accepted), and a stale-target `Conflict` is
-/// self-correcting after a re-sync.
+/// A report the server may have taken, with no answer to say so, is returned as such and never
+/// sent again, as an edit's is ([`send_mail_edit`]): the message may have been moved back since.
 ///
 /// # Errors
 ///
 /// Returns [`SyncError::Provider`] if the report fails (after recording it),
+/// [`SyncError::Queued`] if it waits behind an earlier write to the message, for the next drain,
 /// [`SyncError::Store`] on a store failure, or [`SyncError::Outbox`] if the request
 /// cannot be encoded or the just-enqueued op is not claimable.
 pub async fn report_message<P, S>(
@@ -249,46 +296,65 @@ pub async fn report_message<P, S>(
 ) -> Result<ReportOutcome, SyncError>
 where
     P: Provider,
-    S: Store,
+    S: Store + StoreRead,
 {
     let payload = serde_json::to_value(report)
         .map_err(|e| SyncError::Outbox(format!("encode message report: {e}")))?;
     let idempotency_key =
         IdempotencyKey::new(idempotency).map_err(|e| SyncError::Outbox(e.to_string()))?;
-    let resource = ResourceKey::new(format!("mail:{}", report.target.as_str()))
-        .map_err(|e| SyncError::Outbox(e.to_string()))?;
-    let leased = enqueue_and_claim(
+    let resource = resource_of(&report.target)?;
+    let kind = PendingOpKind::MailReport;
+    let op = PendingOp::new(idempotency_key, kind, resource.clone(), payload);
+    let op = store.enqueue_pending_op(account.clone(), op).await?;
+    let leased = claim_in_turn(store, account, worker, ttl, op, &resource)
+        .await?
+        .map_err(|reason| unclaimable(op, kind, reason))?;
+
+    match holding(
         store,
-        account,
-        worker,
+        &leased.lease,
         ttl,
-        PendingOp::new(
-            idempotency_key,
-            PendingOpKind::MailReport,
-            resource,
-            payload,
+        changing(
+            store,
+            &leased.lease,
+            provider.connection_info().capabilities,
+            provider.report_message(account, report),
         ),
     )
-    .await?;
-
-    match provider.report_message(account, report).await {
+    .await
+    {
         Ok(receipt) => {
-            store
-                .mark_pending_op(
-                    &leased.lease,
-                    PendingOutcome::Succeeded {
-                        provider_key: receipt.message_key.clone(),
-                    },
-                )
-                .await?;
+            write_applied(store, &leased, receipt.message_key.clone()).await?;
             Ok(ReportOutcome {
                 op: leased.id,
                 message_key: receipt.message_key,
             })
         }
-        Err(err) => {
-            record_failure(store, &leased, &err).await?;
-            Err(SyncError::Provider(err))
-        }
+        Err(err) => Err(write_failed(store, &leased, err).await),
     }
+}
+
+/// `edit` as far as it is still to be made: `left` is the change its op carried when it was
+/// claimed, which the store narrows by what later edits replaced.
+pub(super) fn still_to_make(edit: &MailEdit, left: Option<&StateEdit>) -> MailEdit {
+    let mut edit = edit.clone();
+    let Some(left) = left else {
+        return edit;
+    };
+    match &mut edit {
+        MailEdit::SetKeywords { add, remove, .. } => {
+            add.retain(|value| left.add.contains(value.as_str()));
+            remove.retain(|value| left.remove.contains(value.as_str()));
+        }
+        MailEdit::SetMailboxes { add, remove, .. } => {
+            add.retain(|value| left.add.contains(value.as_str()));
+            remove.retain(|value| left.remove.contains(value.as_str()));
+        }
+        MailEdit::SetCategories { add, remove, .. } => {
+            add.retain(|value| left.add.contains(value.as_str()));
+            remove.retain(|value| left.remove.contains(value.as_str()));
+        }
+        MailEdit::MoveTo { .. } | MailEdit::Delete { .. } => {}
+    }
+    edit
 }

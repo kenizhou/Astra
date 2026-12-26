@@ -48,18 +48,19 @@
 //! - `mutate` — applying a [`MailEdit`](engine_provider::MailEdit) (`UID STORE`/`MOVE`/`EXPUNGE`)
 //!   to the bound mailbox.
 //! - `filing` — SMTP submission + `APPEND` filing of sent copies and drafts.
-//! - `config` — [`ImapConfig`]: the dial settings (address, TLS server name, [`Credentials`], SMTP
-//!   submission, sync depth, connect observer).
-//! - `credentials` / `sasl` — [`Credentials`] (a password, or an OAuth 2.0 access token) and the
-//!   two SASL mechanisms that carry a token: `OAUTHBEARER` (RFC 7628) and `XOAUTH2`. Which one is
-//!   negotiated from the server's advertised `AUTH=` set, so a host never has to know which
-//!   provider it is talking to.
+//! - `config` — [`ImapConfig`]: the dial settings (address, TLS server name, the
+//!   [`CredentialSource`] asked on every dial, SMTP submission, sync depth, connect observer).
+//! - `credentials` / `sasl` — how a [`Credential`](engine_provider::Credential) (a password, or an
+//!   OAuth 2.0 access token) is asked for and presented, and the two SASL mechanisms that carry a
+//!   token: `OAUTHBEARER` (RFC 7628) and `XOAUTH2`. Which one is negotiated from the server's
+//!   advertised `AUTH=` set, so a host never has to know which provider it is talking to.
 //! - `probe` — [`probe_imap_auth`] / [`probe_smtp_auth`]: what a server accepts, read off its
 //!   pre-authentication `CAPABILITY`/`EHLO` **before** a credential exists. The question account
 //!   setup asks first; no credential is sent, and nothing is attempted that a provider would record
 //!   as a failed sign-in.
 //! - `pool` / `account` — the account's bounded, reusable connections, and [`ImapAccount`], the one
 //!   handle per account that every folder's provider and watcher is made from.
+//! - `feed`: [`ImapFeed`], the bound folder's mail as a feed whose passes end explicitly.
 //! - `provider` — [`ImapProvider`], the [`Provider`](engine_provider::Provider) impl.
 //! - `idle` / `watch` — push via `IDLE` (RFC 2177): [`ImapWatcher`] holds a dedicated standing
 //!   connection and turns the `IDLE`/`DONE` keep-alive loop into a
@@ -71,6 +72,7 @@
 
 mod account;
 mod acl;
+mod band;
 mod base64;
 mod bodystructure;
 mod capability;
@@ -80,7 +82,10 @@ mod cursor;
 mod deadline;
 mod dial;
 mod drafts;
+mod endpoint;
 mod error;
+mod error_cause;
+mod feed;
 mod fetch;
 mod fetch_batch;
 mod fetch_stream;
@@ -88,31 +93,50 @@ pub(crate) mod filing;
 mod folders;
 mod gmail;
 mod gmail_read;
+mod header_section;
 mod idle;
+#[cfg(feature = "import")]
+mod import;
+mod keyword_labels;
 mod listing;
 mod mail;
+mod mail_search;
+mod mail_search_read;
 mod mailbox_write;
+mod managesieve;
+mod message_limit;
 mod metadata_fetch;
 mod mutate;
 mod parse;
 mod parse_body;
 mod parse_gmail;
 mod parse_qresync;
+mod parse_search;
+mod parse_sort;
+mod permanent;
 mod place;
 mod pool;
 mod pool_lease;
 mod probe;
 mod provider;
+mod provider_stream;
 mod qresync;
+mod registry;
 mod report;
 mod resync;
 mod sasl;
+mod search_criteria;
+mod secret_line;
 mod smtp;
 mod smtp_auth;
 mod smtp_sender;
 mod smtp_stream;
 mod store;
+mod store_message;
 mod stream;
+mod stream_completion;
+mod stream_groups;
+mod stream_scan;
 mod sync;
 mod target;
 mod tls_info;
@@ -121,35 +145,73 @@ mod transport;
 mod transport_append;
 mod transport_auth;
 mod transport_command;
+mod transport_dates;
+mod transport_pipeline;
 mod transport_read;
 mod transport_search;
 mod transport_select;
 mod transport_session;
 mod transport_starttls;
 mod transport_store;
+mod transport_uid_search;
+mod transport_write;
 mod unseen;
 mod utf7;
 mod watch;
-mod wrap;
+mod whole;
+mod withheld;
 
+#[cfg(test)]
+mod detail_tests;
 #[cfg(test)]
 mod integration;
 #[cfg(test)]
+mod integration_interrupted;
+#[cfg(test)]
+mod integration_resumed;
+#[cfg(test)]
+mod integration_upgraded;
+#[cfg(test)]
+mod mail_write_outcome_tests;
+#[cfg(test)]
 mod mock;
 #[cfg(test)]
+mod mock_folder;
+#[cfg(test)]
+mod mock_recount;
+#[cfg(test)]
+mod partial_answer_tests;
+#[cfg(test)]
 mod process_kill_tests;
+#[cfg(test)]
+mod stored_cursor_tests;
+#[cfg(any(test, feature = "test-server"))]
+pub mod test_server;
 #[cfg(test)]
 mod uidonly_tests;
 #[cfg(test)]
 mod unchanged_tests;
+#[cfg(test)]
+mod waiting_writes_tests;
 
 pub use account::ImapAccount;
 pub use config::{ImapConfig, ImapSecurity};
-pub use credentials::{CredentialSource, Credentials};
-pub use error::ImapError;
+/// The trait an account's credentials are asked through, on every dial and every submission.
+/// It is the engine's own [`engine_provider::CredentialSource`], named here too so a host that
+/// wrote `provider_imap::CredentialSource` keeps compiling.
+pub use engine_provider::CredentialSource;
+
+/// What an IMAP or SMTP account signs in with. Now the engine's provider-neutral
+/// [`Credential`](engine_provider::Credential), whose `Bearer` variant replaces `OAuth2`.
+#[deprecated(note = "use `engine_provider::Credential`")]
+pub type Credentials = engine_provider::Credential;
+pub use endpoint::{ImapBinding, ImapEndpoint, ImapLimits};
+pub use error::{ImapError, ServerReply};
+pub use feed::ImapFeed;
 pub use gmail::{
     GmailFolder, GmailFolderState, GmailMail, GmailMessage, GmailQuery, GmailSources, GmailState,
 };
+pub use mail_search::{FoundMail, MailSearch};
 pub use probe::{AuthOffer, probe_imap_auth, probe_smtp_auth};
 pub use provider::ImapProvider;
 pub use watch::{DEFAULT_IDLE_KEEPALIVE, ImapWatcher};

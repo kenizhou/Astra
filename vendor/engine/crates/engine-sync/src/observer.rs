@@ -8,6 +8,7 @@
 //! engine side); a host clones only what it keeps.
 
 use engine_core::{
+    calendar::Calendar,
     ids::{AccountId, MailboxId, ProviderKey},
     mail::Message,
     sync::SyncScope,
@@ -28,7 +29,9 @@ pub struct SyncCommit<'a> {
     pub fetched: usize,
     /// The provider's total for the pass, if known (the `X` in "Y of X").
     pub total: Option<usize>,
-    /// Messages created or updated in **this** commit — ready to render, no re-read.
+    /// Messages created or updated in **this** commit — ready to render, no re-read. One the
+    /// server gave no arrival for carries the one the store dates it by, or none where the store
+    /// could not be asked.
     pub upserted: &'a [Message],
     /// Keys explicitly removed in **this** commit (a delta's destroyed ids, a
     /// QRESYNC `VANISHED` set) — ready to splice out.
@@ -44,6 +47,10 @@ pub struct SyncCommit<'a> {
     /// dropped rows it cannot name individually, so it should re-read the scope; `0`
     /// on every incremental (delta/`VANISHED`) commit, whose removals are in `removed`.
     pub tombstoned: usize,
+    /// Whether this commit belongs to a **widening**: mail older than the scope held, fetched
+    /// because the window now reaches further back. A host can label such progress as older
+    /// mail; [`total`](Self::total) is then the size of what the widening adds.
+    pub widening: bool,
 }
 
 impl SyncCommit<'_> {
@@ -99,6 +106,14 @@ pub trait SyncObserver: Send + Sync {
     /// The account's pass has ended. Always paired with a start, including on the paths that
     /// stop early, so a host can clear its indicator without a timeout.
     fn account_sync_finished(&self, _account: &AccountId) {}
+
+    /// One account's calendar list has synced and is stored, and its events are about to be
+    /// fetched. `calendars` is the list as the store now holds it, the default calendar first,
+    /// so a host can draw the account's calendars now rather than when every event is in.
+    ///
+    /// Reported once per [`sync_calendar`](crate::sync_calendar), and only when the list was
+    /// fetched and stored: a list that fails ends the call with its error instead.
+    fn calendar_list_synced(&self, _account: &AccountId, _calendars: &[Calendar]) {}
 }
 
 impl<F: Fn(&SyncCommit<'_>) + Send + Sync> SyncObserver for F {
@@ -161,6 +176,7 @@ mod tests {
             upserted: &upserted,
             removed: &removed,
             tombstoned: 0,
+            widening: false,
         });
         assert_eq!(*seen.lock().unwrap(), vec![(2, 2, 1)]);
     }
@@ -178,6 +194,7 @@ mod tests {
             upserted: &[],
             removed: &[],
             tombstoned: 0,
+            widening: false,
         };
         assert!(commit.is_empty());
         IgnoreCommits.committed(&commit);

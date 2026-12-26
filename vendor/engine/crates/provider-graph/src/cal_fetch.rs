@@ -26,7 +26,7 @@ use engine_core::{
     calendar::{Calendar, Event},
     ids::{CalendarId, ProviderKey},
     sync::SyncState,
-    time::CalendarDate,
+    time::{CalendarDate, Horizon, resolve_zone_name},
 };
 use engine_provider::{PageToken, SyncKind, SyncPage};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -35,8 +35,9 @@ use serde_json::Value;
 use crate::{
     cal_normalize::{calendar_from_json, event_from_json},
     cal_override::{self, PendingOverride},
+    cal_utc,
     error::GraphError,
-    json::{opt_str, req_str, wrap_id},
+    json::{bool_field, opt_str, req_str, wrap_id},
     transport::GraphClient,
 };
 
@@ -45,16 +46,17 @@ use crate::{
 /// the cap keeps the burst polite (the same trade `provider-google` makes per message).
 const MAX_CONCURRENT_MASTER_READS: usize = 8;
 
-/// Cursor placeholder for an intermediate page (the drain ignores it until the final
-/// page carries the `@odata.deltaLink`).
+/// The cursor of a snapshot page without an `@odata.deltaLink`. The pass takes the last page's, so
+/// this is stored when Graph ends a snapshot without a link, and [`delta_link`](crate::delta_link)
+/// reads it as no cursor: the next pass is a snapshot again.
 const PENDING_CURSOR: &str = "graph-cal-pending";
 
 /// The date window a calendar sync covers: `calendarView` requires an explicit range,
-/// and the returned `deltaLink` encodes it, so it is applied only to the initial
-/// request. A host sizes it from its recurrence-expansion horizon (`providers.md`:
-/// calendar coverage "may be inherently time-windowed").
+/// and the returned `deltaLink` encodes it, so it is applied only to the request that opens a
+/// cursor. The engine names it per fetch
+/// ([`CalendarSync::sync_events`](engine_provider::CalendarSync::sync_events)).
 #[derive(Debug, Clone, Copy)]
-pub struct CalendarWindow {
+pub(crate) struct CalendarWindow {
     /// The inclusive lower bound (00:00:00 UTC of this date).
     pub start: CalendarDate,
     /// The exclusive upper bound (00:00:00 UTC of this date).
@@ -64,8 +66,36 @@ pub struct CalendarWindow {
 impl CalendarWindow {
     /// A window spanning `[start, end)` — the date range `calendarView` covers.
     #[must_use]
-    pub fn new(start: CalendarDate, end: CalendarDate) -> Self {
+    pub(crate) fn new(start: CalendarDate, end: CalendarDate) -> Self {
         Self { start, end }
+    }
+
+    /// Whether `calendarView/delta` opens a cursor over this window: one that ends at most
+    /// [`MAX_WINDOW_YEARS`] calendar years after it starts. Graph answers a wider one with
+    /// `500 ErrorInternalServerError`, the class of a passing fault, so it is refused before
+    /// it is sent. From 29 February the last day is 28 February a hundred years on, which has
+    /// no 29th.
+    #[must_use]
+    pub(crate) fn opens(self) -> bool {
+        let latest = (
+            self.start.year() + MAX_WINDOW_YEARS,
+            self.start.month(),
+            self.start.day(),
+        );
+        (self.end.year(), self.end.month(), self.end.day()) <= latest
+    }
+}
+
+/// The most calendar years one `calendarView/delta` window spans (`graph.md`, "Calendar").
+pub(crate) const MAX_WINDOW_YEARS: i32 = 100;
+
+impl From<Horizon> for CalendarWindow {
+    /// The whole UTC days covering `horizon` ([`Horizon::covering_dates`]): the window the
+    /// engine names in
+    /// [`CalendarSync::sync_events`](engine_provider::CalendarSync::sync_events).
+    fn from(horizon: Horizon) -> Self {
+        let (start, end) = horizon.covering_dates();
+        Self::new(start, end)
     }
 }
 
@@ -181,6 +211,9 @@ pub(crate) async fn events_page(
     })
 }
 
+/// Graph's name for UTC in `originalStartTimeZone`.
+pub(crate) const GRAPH_UTC: &str = "tzone://Microsoft/Utc";
+
 /// Re-reads each series master in its own zone, up to [`MAX_CONCURRENT_MASTER_READS`] at a
 /// time, returning each with the occurrences it says were removed.
 async fn read_masters(
@@ -213,10 +246,26 @@ async fn read_master(
 ) -> Result<(Event, Vec<PendingOverride>), GraphError> {
     let key = entry_key(&entry)?;
     // A series with no authoring zone of its own has nothing to disagree with the display
-    // zone, so the header the rest of the pass uses stands.
-    let zone = opt_str(&entry, "originalStartTimeZone")
-        .unwrap_or(display_zone)
-        .to_owned();
+    // zone, so the header the rest of the pass uses stands. One authored in a zone with no name
+    // a reader can place (a legacy `tzone://Microsoft/Custom`) cannot be asked for: Graph
+    // refuses `Prefer` naming it (`400 TimeZoneNotSupportedException`, measured), which would
+    // fail the whole pass. It is read in UTC, which Graph answers exactly, and is the series in
+    // UTC when its first occurrence is on the same date there ([`cal_utc`]), with the zone it
+    // was authored in as `source_zone`. Otherwise its pattern and occurrence ids, in a zone
+    // nothing here can read, would be drawn on the wrong days, so it keeps that zone's name: the
+    // expander refuses it (`UnsupportedZone`) and the sync report lists it as unexpandable.
+    // Graph's own name for UTC is a placeable zone: the header takes it (measured).
+    let own = opt_str(&entry, "originalStartTimeZone")
+        .map(|zone| if zone == GRAPH_UTC { "UTC" } else { zone });
+    let unplaceable = own
+        .filter(|zone| !resolve_zone_name(zone).is_ok_and(|zone| zone.is_iana()))
+        .map(str::to_owned);
+    let zone = match (&unplaceable, own) {
+        (Some(_), _) => "UTC",
+        (None, Some(zone)) => zone,
+        (None, None) => display_zone,
+    }
+    .to_owned();
     let doc = client
         .get_with_prefer(
             &client.url(&format!(
@@ -227,15 +276,28 @@ async fn read_master(
         )
         .await?;
 
+    // An all-day series has no zone to read in: its own dates stand, and a UTC midnight would
+    // be the day before east of UTC.
+    let all_day = bool_field(&entry, "isAllDay");
+    let in_utc = unplaceable.is_some() && !all_day && cal_utc::same_date_in_utc(&entry, &doc);
     for endpoint in ["start", "end"] {
+        if all_day && unplaceable.is_some() {
+            break;
+        }
         if let Some(value) = doc.get(endpoint) {
             entry[endpoint] = value.clone();
+            if let (Some(own), false) = (&unplaceable, in_utc) {
+                entry[endpoint]["timeZone"] = own.as_str().into();
+            }
         }
     }
-    Ok((
-        event_from_json(&entry, calendar)?,
-        cal_override::cancellations(&key, &doc)?,
-    ))
+    let mut event = event_from_json(&entry, calendar)?;
+    if let (Some(own), true) = (&unplaceable, in_utc) {
+        event.source_zone = Some(
+            resolve_zone_name(own).map_err(|e| GraphError::protocol(format!("bad zone: {e}")))?,
+        );
+    }
+    Ok((event, cal_override::cancellations(&key, &doc)?))
 }
 
 /// The `Prefer` header value asking Graph for wall clocks in `zone`.

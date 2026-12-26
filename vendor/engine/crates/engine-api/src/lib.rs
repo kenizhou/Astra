@@ -36,8 +36,10 @@
 //! - The wall clock lives here, not in `engine-store`, so the store keeps a single injected time
 //!   seam and never reads the system clock itself (`north-star.md`).
 //!
-//! The types that appear in the facade's own signatures are re-exported, so a host
-//! can depend on `engine-api` alone and still name everything it needs to call it.
+//! The types that appear in the facade's own signatures are re-exported, so a sync host
+//! can depend on `engine-api` and its adapters alone and still name everything it needs to
+//! call it. The store-less `Account` contract (`engine_provider::Account`) appears in none of
+//! them and is not re-exported: a host that keeps no store depends on `engine-provider`.
 
 mod body;
 mod clock;
@@ -45,8 +47,9 @@ mod engine;
 mod scheduling;
 
 pub use engine::{
-    CalendarDelete, CalendarWrite, ContactDelete, ContactReconciled, ContactWrite, Engine,
-    MailboxWrite, PeoplePage, PeopleQuery, RecipientSuggestions, Reconciled, queued_draft,
+    AddressBookPeople, CalendarDelete, CalendarWrite, ContactDelete, ContactReconciled,
+    ContactWrite, Engine, MailboxSpan, MailboxWrite, PeopleFilter, PeopleList, PeoplePage,
+    PeopleQuery, RecipientSuggestions, Reconciled, queued_draft,
 };
 // Re-exports of the types this facade's signatures mention, so hosts depend on
 // `engine-api` alone (the providers themselves still come from the adapter crates).
@@ -58,6 +61,9 @@ pub use engine_core::calendar::{
     Recurrence, RecurrenceBound, RecurrenceOverride, RecurrenceRule, RecurrenceSkip, UriScheme,
     Weekday,
 };
+// When somebody is busy: the periods a `Provider::free_busy` answer is made of, and the one
+// rule that shapes them.
+pub use engine_core::calendar::{BusyKind, BusyPeriod, UtcRange, UtcRangeError, normalise_periods};
 // The payload of a `RecurrenceOverride::Patch` — what one occurrence changed about itself.
 // The variant is re-exported above, so without this a host can match on it and then not name
 // what it is holding.
@@ -84,6 +90,9 @@ pub use engine_core::{
         ContactPatch, ContactResource, ContactSourceClass, FieldPatch,
     },
     coverage::SearchCoverage,
+    // The one canonical spelling of a CalDAV or CardDAV href, which a host that persists DAV ids
+    // re-keys them to (`DavHref::respell`, `RekeyIds`) and builds a request's id from.
+    dav_href::{DavHref, DavHrefError, HrefContext, RekeyIds},
     // Every id that appears on a type this facade returns. `Event` carries an `EventId`, a `Uid`
     // and `Memberships<CalendarId>`; without these a host holding an `Event` cannot name the
     // fields it can already read, and would have to depend on `engine-core` directly — the
@@ -92,10 +101,16 @@ pub use engine_core::{
         AccountId, AddressBookId, CalendarId, ContactId, EventId, MailboxId, MessageIdHeader,
         OrganizationId, PersonId, ProviderKey, SharedAccountId, ThreadId, Uid,
     },
+    // `LabelId` names a label on whichever axis its provider keeps it (`MailEdit::set_labels`
+    // takes them, `MailListRow::labels` returns them), so a host builds and reads labels without
+    // depending on `engine-core`.
     mail::{
-        AttachmentPartId, EmailAddress, InlinePart, Keyword, Mailbox, MailboxAccess, MailboxRole,
-        Message, MessageAttachment, MessageAttachmentContent, MessageBody, SystemKeyword,
-        ThreadProvenance, ThreadRef,
+        AttachmentPartId, Category, CategoryError, EmailAddress, Envelope, Importance, InlinePart,
+        Keyword, Label, LabelAxis, LabelColour, LabelColours, LabelId, LabelIdError,
+        LabelMailboxes, LabelRename, LabelSupport, Mailbox, MailboxAccess, MailboxKind,
+        MailboxRole, Message, MessageAttachment, MessageAttachmentContent, MessageBody,
+        MessageMetadata, Rgb, RgbError, SystemKeyword, ThreadProvenance, ThreadRef,
+        keyword_for_label,
     },
     // The set-of-containers type an `Event`'s `calendars` and a `Message`'s mailbox memberships
     // are expressed in.
@@ -107,11 +122,14 @@ pub use engine_core::{
     people::{CanonicalEmail, PeopleSnapshot, Person, PersonSource, PersonSourceId, SourcedValue},
     // The event's verbatim iCalendar, preserved beside the lossy projection. An RSVP is
     // applied *to the raw* by targeted patch, so a host that inspects or round-trips a
-    // scheduling payload needs to be able to name it.
-    raw::RawIcal,
+    // scheduling payload needs to be able to name it. `RawMime` is what
+    // `Engine::message_source` hands over.
+    raw::{RawIcal, RawMime},
     recipient::{RecipientCoverage, RecipientInteraction, RecipientSuggestion},
-    // `SearchDomain` names what `Engine::forget_account_domain` forgets.
-    sync::{SearchDomain, SyncScope, SyncWindow},
+    // `MailboxWindows` is what `StreamTuning::within` and the local prune take when a mailbox
+    // is held further back than its account; `SearchDomain` names what
+    // `Engine::forget_account_domain` forgets.
+    sync::{MailboxWindows, SearchDomain, SyncScope, SyncWindow},
     // `CalendarDateTime` is the type of `Event::start` and `Event::recurrence_id`, and `Duration`
     // the type of `Event::duration` — both public fields on a type this facade returns.
     time::{
@@ -123,6 +141,37 @@ pub use engine_core::{
 // `FailureClass` names a public field of `PendingOpRow`, so a host reading an outbox
 // row must be able to name its type without depending on `engine-core`.
 pub use engine_core::{error::FailureClass, mail::MailFlags, search_index::MailRow};
+// An account's mail rules and out-of-office reply, which a host's settings screen reaches
+// through `Provider::mail_rules` and `Provider::vacation` and edits directly: the model it
+// draws and builds, the plan that greys out what the account cannot hold, the receipts a write
+// answers, and how a rule names one of the account's folders (`RuleMailbox::for_folder`,
+// `RuleMailbox::folder_in`). Without these a host could reach the capability through
+// `Provider` and not name what it hands in or gets back. `ProviderError` is what each call
+// fails with: its class says whether asking again may help (a server that did not answer is
+// `Retryable`), and `is_item_unavailable` that the account cannot do what was asked as it
+// stands (a capability found missing, a script the server refused).
+pub use engine_core::{
+    raw::{RawRules, RawVacation},
+    rules::{
+        Action, AddressField, AddressPart, Condition, Expansion, FailedRule, FolderMap,
+        ForwardingRules, HeaderField, Kept, Loss, LossReason, MailRule, MailboxPath, Match,
+        MatchMode, MeField, NativeAction, NativeCondition, NativeKind, PlanMode, PlannedRule,
+        RawRule, ReplyEffect, RuleAddress, RuleBody, RuleFeature, RuleLimit, RuleMailbox, RuleName,
+        RuleOrigin, RuleOutcome, RulePart, RuleSet, RuleSyntax, RuleValueError, RuleVocabulary,
+        RuleWriteFailure, RulesActivation, RulesPlan, RulesReceipt, RulesStored, SizeBound,
+        Support, TextOp, TextTest, TypedRule, held_forwarding, is_phrase, plan_rules,
+    },
+    vacation::{
+        AutoReply, ReplyAudience, ReplyBodies, RulesEffect, VacationPart, VacationReceipt,
+        VacationResponse, VacationVocabulary, VacationWindow, WindowSupport,
+    },
+    version::{RuleSetVersion, VacationVersion},
+};
+/// Makes HTML inert, with no media left: for HTML a host keeps outside a message where
+/// pictures are not allowed, such as an out-of-office reply's [`AutoReply::html`]. A host
+/// calls `engine-html` directly for a message body; this one sanitiser is here beside the
+/// reply it cleans.
+pub use engine_html::sanitize_inert_without_media;
 /// How every HTTP provider answers a throttled reply, how many it may have in flight, and
 /// how a host hears about both.
 ///
@@ -142,39 +191,57 @@ pub use engine_http::{
 /// constructor: the host's application and its version, so a provider can tell whose traffic
 /// it is. The engine adds no product of its own.
 pub use engine_http::{InvalidUserAgent, UserAgent};
+/// Renders HTML as text, for HTML a host shows outside a message: an out-of-office reply held
+/// as HTML only ([`AutoReply::html`] with no [`AutoReply::text`]) is shown, and edited, as the
+/// text this gives. The same rendering a message's HTML part with no text version gets.
+pub use engine_mime::html_to_text;
+/// Reads a message a host holds on its own, such as a saved `.eml` file, with no account
+/// behind it: [`read_message`] gives its envelope, date, body, attachments and inline parts
+/// (`None` for bytes that are not a message), and [`extract_attachment`] decodes one of its
+/// attachments from the same bytes. The same reads a stored message gets, so a host renders
+/// both alike; the body is unsanitized, and a host sanitizes it as it does any message's.
+pub use engine_mime::{StandaloneMessage, extract_attachment, read_message};
 pub use engine_provider::{
-    AttachedConference, CalendarAddress, CalendarUserAddresses, CalendarWrites, Capabilities,
-    ConferenceEdit, ContactDestination, ContactPhoto, ContactsProvider, ContentIdHeader,
-    DeleteTarget, Draft, DraftAttachment, DraftAttachmentDisposition, DraftCalendar,
-    DraftRecurrence, EventDeletion, EventDraft, EventEdit, EventPatch, EventRsvp, EventWrite,
-    EventWriteReceipt, IdentityControls, InvitationError, Invitee, InviteePatch, InviteeRole,
-    JitsiMeetings, JitsiServerError, KeywordName, MailEdit, MailEditReceipt, MailboxEdit,
-    MailboxEditReceipt, MailboxWrites, MeetingDraft, MeetingKey, MeetingKeyError, MeetingRequest,
-    MeetingService, MessageReport, MimeWrapOutcome, MimeWrapper, NewConference, Occurrence,
-    OverrideSurvival, PatchTarget, Provider, RecurrenceEdit, ReplyDelivery, ReportControls,
-    ReportEvidence, ReportReceipt, ReportVerdict, ReportVerdicts, RsvpControls, RsvpResponse,
+    AttachedConference, BusyUnknown, CalendarAddress, CalendarSync, CalendarUserAddresses,
+    CalendarWrites, Capabilities, ConferenceEdit, ContactDestination, ContactPhoto,
+    ContactsProvider, ContentIdHeader, CreateRoleError, DeleteTarget, Draft, DraftAttachment,
+    DraftAttachmentDisposition, DraftCalendar, DraftReceipt, DraftRecurrence, EventDeletion,
+    EventDraft, EventEdit, EventPatch, EventRsvp, EventWrite, EventWriteReceipt, FreeBusy,
+    FreeBusyEntry, FreeBusyQuery, FreeBusyQueryError, FreeBusyReport, FreeBusyReportBuilder,
+    IdentityControls, InvitationError, Invitee, InviteePatch, InviteeRole, JitsiMeetings,
+    JitsiServerError, KeywordName, LabelChange, LabelReceipt, MailEdit, MailEditReceipt,
+    MailLabels, MailRules, MailboxEdit, MailboxEditReceipt, MailboxWrites, MeetingDraft,
+    MeetingKey, MeetingKeyError, MeetingRequest, MeetingService, MessageReport, NewConference,
+    Occurrence, OverrideSurvival, PatchTarget, PersonBusy, Provider, ProviderError, ProviderResult,
+    RecurrenceEdit, ReplyDelivery, ReportControls, ReportEvidence, ReportReceipt, ReportVerdict,
+    ReportVerdicts, Room, RoomCoverage, RoomList, Rooms, RsvpControls, RsvpResponse,
     SchedulingIdentity, SenderIdentity, SenderIdentityId, SentCopy, SharedAccount, SharedAccounts,
-    SourceStream, StoreDomains, SubmissionReceipt, TextEdit, WriteGuard, WritePrecondition,
+    SourceStream, StoreDomains, SubmissionReceipt, TextEdit, Vacation, VacationPrecondition,
+    WriteGuard, WritePrecondition,
 };
 pub use engine_recurrence::{
-    ExpandError, Horizon, available_zones, day_bounds_utc, is_supported_zone, resolve_instant,
-    resolve_instant_in, to_local,
+    ExpandError, Horizon, available_zones, day_bounds_utc, is_supported_zone, primary_zone,
+    resolve_instant, resolve_instant_in, series_end, to_local,
 };
-pub use engine_search::{ParseError, SearchHit, SearchResults};
+pub use engine_search::{
+    MailQuery, ParseError, ScopedTerm, SearchHit, SearchResults, TextField, TextQuery,
+};
 use engine_store::StoreError;
 pub use engine_store::{
-    Confirmation, ContactPhotoFile, MailListRow, OccurrenceRow, OpRejection, PendingOpRow,
-    PendingOpState, PruneReport, SchemaStatus, SourcesDropped, SweepReport, SyncApplied,
+    Confirmation, ContactPhotoFile, MailFilter, MailListRow, MailListScope, MailOrder, MailPlace,
+    MailSortKey, MailboxCounts, OccurrenceRow, OpRejection, PendingOpRow, PendingOpState,
+    PruneReport, Ranked, SchemaStatus, SortDirection, SourcesDropped, SweepReport, SyncApplied,
     TzdataVersion,
 };
 pub use engine_sync::{
-    AccountProgress, CalendarSyncReport, CalendarWriteOutcome, ContactReconcileReport,
-    ContactSourceReport, ContactSyncReport, ContactWriteOutcome, DraftPut, DrainOutcome,
-    DrainReport, DrainedOp, EventScopePass, EventScopeSync, EventSyncReport, FolderSync,
-    HorizonExpansion, IgnoreCommits, MailEditOutcome, MailEditSent, MailSyncReport, MailboxChange,
-    MailboxEditOutcome, MailboxNameError, MailboxPlace, PeopleRebuildReport, ProgressSnapshot,
-    PutDraftOutcome, ReportOutcome, StreamTuning, SubmitOutcome, SyncCommit, SyncError,
-    SyncObserver, SyncTiming, ThreadRebuildReport, UnexpandableEvent, validate_mailbox_name,
+    AccountProgress, CalendarReach, CalendarSyncReport, CalendarWriteOutcome,
+    ContactReconcileReport, ContactSourceReport, ContactSyncReport, ContactWriteOutcome, DraftPut,
+    DrainOutcome, DrainReport, DrainedOp, EventScopePass, EventScopeReach, EventScopeSync,
+    EventSyncReport, FolderSync, HorizonExpansion, IgnoreCommits, LabelEditOutcome,
+    MailEditOutcome, MailEditSent, MailSyncReport, MailboxChange, MailboxEditOutcome,
+    MailboxNameError, MailboxPlace, PeopleRebuildReport, ProgressSnapshot, PutDraftOutcome,
+    ReportOutcome, ScopeReach, StreamTuning, SubmitOutcome, SyncCommit, SyncError, SyncObserver,
+    SyncTiming, ThreadRebuildReport, UnexpandableEvent, WithdrawnOp, validate_mailbox_name,
 };
 pub use scheduling::InboundScheduling;
 
@@ -230,21 +297,17 @@ impl ApiError {
 
     /// Whether a write that failed **may have been applied** all the same.
     ///
-    /// `true` where the request may have reached the server and no answer of the server's
-    /// own came back: the reply was lost or never came, a gateway answered for a server that
-    /// gave none, or the answer could not be read. Also `true` where the server applied the
+    /// `true` where the request may have reached the server and no answer refuses it: the reply
+    /// was lost or never came, it could not be read, or it was a server error, which says that
+    /// something failed and not what was done by then. Also `true` where the server applied the
     /// write and only recording that locally failed. `false` means it was not applied: the
     /// server refused it, the request never reached the server, or the call failed before
     /// sending anything.
     ///
-    /// The same answer on every provider for a calendar or contact write and for a send, so a
-    /// host can say "not confirmed" rather than "not saved" without asking which provider it
-    /// was. Do not repeat the write to find out: a create would be made twice. The next sync
-    /// shows what the server holds.
-    ///
-    /// **Mail and folder edits are not covered.** Their adapters do not classify a lost
-    /// answer, so a failed mark-read, move, delete or folder change answers `false` whether or
-    /// not the server applied it; the next sync reconciles it.
+    /// The same answer for every write on every provider, so a host can say "not confirmed" rather
+    /// than "not saved" without asking which provider it was. Do not repeat the write to find out:
+    /// a create would be made twice, and an edit could undo what another client did since. The
+    /// next sync shows what the server holds.
     ///
     /// The provider half of this is
     /// [`ProviderError::requires_confirmation`](engine_provider::ProviderError::requires_confirmation),
@@ -256,6 +319,17 @@ impl ApiError {
             Self::Sync(SyncError::Unrecorded(_)) => true,
             _ => false,
         }
+    }
+
+    /// Whether this write is recorded and will be sent, behind an older one to the same thing that
+    /// still waits: offline, throttled, or on its way for longer than the call waits.
+    ///
+    /// Not a failure, so do not report one and do not ask again. The next
+    /// [`Engine::drain_outbox`] sends it, and [`Engine::outbox`] lists it until then. A mail edit
+    /// answers [`MailEditSent::Queued`] instead.
+    #[must_use]
+    pub fn is_queued(&self) -> bool {
+        matches!(self, Self::Sync(SyncError::Queued { .. }))
     }
 
     /// Whether the provider can never serve the one item this call asked for, however often it
@@ -313,109 +387,4 @@ impl ApiError {
 }
 
 #[cfg(test)]
-mod error_tests {
-    use engine_provider::ProviderError;
-
-    use super::*;
-
-    #[test]
-    fn a_throttled_call_tells_a_host_when_to_come_back() {
-        // The seam #218's follow-up exists for. A host cannot schedule around a quota
-        // window it has to parse out of an error string, and it should not have to sleep
-        // on one inside an engine call either.
-        let throttled = ApiError::Sync(SyncError::Provider(ProviderError::rate_limited(
-            "quota exceeded",
-            Some(engine_core::time::Duration::from_parts(0, 0, 0, 0, 47, 0).unwrap()),
-        )));
-        assert_eq!(
-            throttled
-                .retry_after()
-                .map(engine_core::time::Duration::seconds),
-            Some(47),
-        );
-    }
-
-    #[test]
-    fn nothing_else_names_an_instant() {
-        // `None` has to mean "no server said when", so every other failure answers it —
-        // including a throttle that named nothing, which is the JMAP case.
-        let silent = ApiError::Sync(SyncError::Provider(ProviderError::rate_limited(
-            "too many at once",
-            None,
-        )));
-        assert_eq!(silent.retry_after(), None);
-        let conflict = ApiError::Sync(SyncError::Provider(ProviderError::conflict("stale")));
-        assert_eq!(conflict.retry_after(), None);
-        assert_eq!(ApiError::Busy.retry_after(), None);
-        assert_eq!(ApiError::InvalidInput("bad".into()).retry_after(), None);
-    }
-
-    #[test]
-    fn conflict_classification_is_exposed_to_hosts() {
-        let conflict = ApiError::Sync(SyncError::Provider(ProviderError::conflict(
-            "UIDVALIDITY changed for X: re-sync before retrying",
-        )));
-        assert!(conflict.is_conflict());
-
-        let transient = ApiError::Sync(SyncError::Provider(ProviderError::retryable("blip")));
-        assert!(!transient.is_conflict(), "retryable is not a conflict");
-        assert!(!ApiError::Busy.is_conflict(), "Busy is not a conflict");
-    }
-
-    #[test]
-    fn a_write_that_may_have_been_applied_is_told_apart_from_one_that_was_not() {
-        let unconfirmed = ApiError::Sync(SyncError::Provider(ProviderError::needs_confirmation(
-            "the reply never came",
-        )));
-        assert!(unconfirmed.may_have_applied());
-        let unrecorded = ApiError::Sync(SyncError::Unrecorded(StoreError::StaleLease));
-        assert!(unrecorded.may_have_applied());
-        // Something written is not "nothing was attempted".
-        let shutdown = ApiError::Sync(SyncError::Unrecorded(StoreError::ShuttingDown));
-        assert!(!shutdown.is_shutting_down());
-
-        for not_applied in [
-            ApiError::Sync(SyncError::Provider(ProviderError::retryable(
-                "connect refused",
-            ))),
-            ApiError::Sync(SyncError::Provider(ProviderError::permanent("403"))),
-            ApiError::Sync(SyncError::Provider(ProviderError::conflict("412"))),
-            ApiError::Sync(SyncError::Store(StoreError::Backend("disk full".into()))),
-            ApiError::Sync(SyncError::Outbox("not claimable".into())),
-            ApiError::Busy,
-            ApiError::InvalidInput("bad".into()),
-        ] {
-            assert!(!not_applied.may_have_applied(), "{not_applied}");
-        }
-    }
-
-    #[test]
-    fn an_item_the_provider_can_never_serve_is_told_apart_from_other_permanent_failures() {
-        let unavailable = ApiError::Sync(SyncError::Provider(ProviderError::item_unavailable(
-            "cannot give this message back",
-        )));
-        assert!(unavailable.item_unavailable());
-        for other in [
-            ApiError::Sync(SyncError::Provider(ProviderError::permanent("403"))),
-            ApiError::Sync(SyncError::Provider(ProviderError::retryable("blip"))),
-            ApiError::Busy,
-        ] {
-            assert!(!other.item_unavailable(), "{other}");
-        }
-    }
-
-    #[test]
-    fn a_call_the_shutdown_cancelled_is_told_apart_from_a_failure() {
-        // Both shapes a store call cancelled at shutdown reaches a host in: a direct store
-        // read, and a sync whose apply never ran.
-        assert!(ApiError::Store(StoreError::ShuttingDown).is_shutting_down());
-        assert!(ApiError::Sync(SyncError::Store(StoreError::ShuttingDown)).is_shutting_down());
-
-        assert!(!ApiError::Store(StoreError::Backend("disk full".into())).is_shutting_down());
-        assert!(
-            !ApiError::Sync(SyncError::Provider(ProviderError::retryable("blip")))
-                .is_shutting_down()
-        );
-        assert!(!ApiError::Busy.is_shutting_down());
-    }
-}
+mod error_tests;

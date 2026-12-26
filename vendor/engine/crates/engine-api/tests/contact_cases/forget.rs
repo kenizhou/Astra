@@ -9,7 +9,10 @@ use super::*;
 async fn ada_sources(engine: &Engine) -> Vec<AccountId> {
     let people = engine
         .people_page(&PeopleQuery {
-            query: "ada".into(),
+            filter: PeopleFilter {
+                query: "ada".into(),
+                ..PeopleFilter::default()
+            },
             limit: 10,
             ..PeopleQuery::default()
         })
@@ -54,4 +57,25 @@ async fn forgetting_one_accounts_contacts_leaves_the_person_the_other_account_ho
     // Syncing the account's contacts again brings its card back.
     engine.sync_contacts(&provider, &first).await.unwrap();
     assert_eq!(ada_sources(&engine).await.len(), 2);
+}
+
+#[tokio::test]
+async fn forgetting_unlisted_accounts_leaves_the_person_a_kept_account_holds() {
+    let engine = Engine::open_in_memory().unwrap();
+    let provider = FakeContacts::default();
+    let kept = AccountId::try_from("account-1").unwrap();
+    let gone = AccountId::try_from("account-2").unwrap();
+    engine.sync_contacts(&provider, &kept).await.unwrap();
+    engine.sync_contacts(&provider, &gone).await.unwrap();
+    assert_eq!(ada_sources(&engine).await.len(), 2);
+
+    let purged = engine
+        .forget_unlisted_accounts(core::slice::from_ref(&kept))
+        .await
+        .unwrap();
+
+    // The purge clears the people index wholesale; the kept account's person is back at once,
+    // without a contact sync, and no longer lists the purged account's card.
+    assert_eq!(purged, core::slice::from_ref(&gone));
+    assert_eq!(ada_sources(&engine).await, core::slice::from_ref(&kept));
 }

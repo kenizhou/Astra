@@ -3,7 +3,7 @@
 //! driven offline by the shared `provider_test_support` harness.
 
 use engine_core::sync::{SyncUpdate, SyncWindow};
-use engine_provider::{EmailChunk, EmailStream};
+use engine_provider::{CalendarSync, EmailChunk, EmailStream};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
@@ -17,11 +17,6 @@ async fn drain(mut stream: EmailStream<'_>) -> Vec<EmailChunk> {
         chunks.push(item.unwrap());
     }
     chunks
-}
-
-/// The number of messages upserted across a drained pass's chunks.
-fn upserted(chunks: &[EmailChunk]) -> usize {
-    chunks.iter().map(|c| c.changed.len()).sum()
 }
 
 #[tokio::test]
@@ -98,117 +93,6 @@ async fn email_first_sync_is_a_complete_snapshot() {
     assert_eq!(present.len(), 9);
 }
 
-/// A synthetic `Email/query`+`Email/get` page response (one minimal email per id),
-/// so snapshot paging can be driven offline without a multi-page fixture.
-fn email_query_page(ids: &[&str], position: usize, total: usize) -> Value {
-    let list: Vec<Value> = ids
-        .iter()
-        .map(|id| json!({ "id": id, "mailboxIds": { "a": true } }))
-        .collect();
-    json!({
-        "methodResponses": [
-            ["Email/query", { "accountId": "c", "queryState": "q", "position": position, "ids": ids, "total": total }, "0"],
-            ["Email/get", { "accountId": "c", "state": "sX", "list": list, "notFound": [] }, "1"]
-        ]
-    })
-}
-
-/// A synthetic ids-only `Email/query` response: one page of the listing that closes a walk of
-/// more than one page.
-fn email_listing_page(ids: &[&str], position: usize, total: Option<usize>) -> Value {
-    let mut query =
-        json!({ "accountId": "c", "queryState": "q", "position": position, "ids": ids });
-    if let Some(total) = total {
-        query["total"] = json!(total);
-    }
-    json!({ "methodResponses": [["Email/query", query, "0"]] })
-}
-
-#[tokio::test]
-async fn email_snapshot_pages_chain_until_exhausted() {
-    // Three emails over two internal pages of two (fetch_batch = 2): the stream drains
-    // both and yields a reconciling pass whose present set covers all three.
-    let p = provider(vec![
-        email_query_page(&["e1", "e2"], 0, 3),
-        email_query_page(&["e3"], 2, 3),
-        email_listing_page(&["e1", "e2"], 0, Some(3)),
-        email_listing_page(&["e3"], 2, Some(3)),
-    ]);
-
-    let chunks = drain(p.stream_email(&account(), None, SyncWindow::full(), 2, 0)).await;
-    assert_eq!(upserted(&chunks), 3);
-    let present: usize = chunks.iter().map(|c| c.present.len()).sum();
-    assert_eq!(present, 3, "every snapshot id rides the reconcile chunks");
-    // The pass total shows from the first commit; the last chunk tombstones+advances.
-    assert_eq!(chunks[0].total, Some(3));
-    assert!(chunks.last().unwrap().is_reconcile_final());
-}
-
-#[tokio::test]
-async fn email_snapshot_without_total_pages_until_a_short_page() {
-    // A server that omits `total` (no `calculateTotal` support): paging must keep
-    // going while pages come back full and stop on the first short page.
-    let page = |ids: &[&str]| {
-        let list: Vec<Value> = ids
-            .iter()
-            .map(|id| json!({ "id": id, "mailboxIds": { "a": true } }))
-            .collect();
-        json!({
-            "methodResponses": [
-                ["Email/query", { "accountId": "c", "queryState": "q", "position": 0, "ids": ids }, "0"],
-                ["Email/get", { "accountId": "c", "state": "sX", "list": list, "notFound": [] }, "1"]
-            ]
-        })
-    };
-    let p = provider(vec![
-        page(&["e1", "e2"]),
-        page(&["e3"]),
-        email_listing_page(&["e1", "e2"], 0, None),
-        email_listing_page(&["e3"], 0, None),
-    ]);
-
-    let chunks = drain(p.stream_email(&account(), None, SyncWindow::full(), 2, 0)).await;
-    assert_eq!(chunks[0].total, None, "no total advertised");
-    assert_eq!(upserted(&chunks), 3, "both pages drained despite no total");
-}
-
-#[tokio::test]
-async fn email_delta_pages_follow_has_more_changes() {
-    // Page one reports more changes and resolves a created id; page two finishes
-    // and reports a destroy. The continuation resumes from page one's newState.
-    let page1 = json!({
-        "methodResponses": [
-            ["Email/changes", { "newState": "s2", "hasMoreChanges": true, "created": ["e1"], "updated": [], "destroyed": [] }, "0"],
-            ["Email/get", { "state": "s2", "list": [{ "id": "e1", "mailboxIds": { "a": true } }], "notFound": [] }, "1"],
-            ["Email/get", { "state": "s2", "list": [], "notFound": [] }, "2"]
-        ]
-    });
-    let page2 = json!({
-        "methodResponses": [
-            ["Email/changes", { "newState": "s3", "hasMoreChanges": false, "created": [], "updated": [], "destroyed": ["e0"] }, "0"],
-            ["Email/get", { "state": "s3", "list": [], "notFound": [] }, "1"],
-            ["Email/get", { "state": "s3", "list": [], "notFound": [] }, "2"]
-        ]
-    });
-    let p = provider(vec![page1, page2]);
-
-    let chunks = drain(p.stream_email(
-        &account(),
-        Some(&SyncState::new("s1")),
-        SyncWindow::full(),
-        1,
-        0,
-    ))
-    .await;
-    // An additive delta: one created upsert, one destroyed key, advancing to s3.
-    assert_eq!(upserted(&chunks), 1);
-    let removed: usize = chunks.iter().map(|c| c.removed.len()).sum();
-    assert_eq!(removed, 1);
-    let last = chunks.last().unwrap();
-    assert!(!last.is_reconcile_final(), "a delta never tombstones");
-    assert_eq!(last.advance_to.as_ref().unwrap().as_str(), "s3");
-}
-
 #[tokio::test]
 async fn email_delta_with_cursor_uses_changes_then_get() {
     let p = provider(vec![fixture("email_changes_response.json")]);
@@ -262,7 +146,7 @@ async fn calendar_first_sync_snapshots_collections_and_events() {
     assert_eq!(present.len(), 1);
 
     let events = provider(vec![fixture("event_snapshot_response.json")])
-        .sync_events(&account(), &any_calendar(), None)
+        .sync_events(&account(), &any_calendar(), None, whole())
         .await
         .unwrap();
     assert!(events.is_snapshot());
@@ -282,7 +166,7 @@ async fn calendar_first_sync_snapshots_collections_and_events() {
 async fn mailbox_delta_with_cursor_uses_changes_then_get() {
     let response = json!({
         "methodResponses": [
-            ["Mailbox/changes", { "newState": "s2", "created": ["x"], "updated": [], "destroyed": ["y"] }, "0"],
+            ["Mailbox/changes", { "newState": "s2", "hasMoreChanges": false, "created": ["x"], "updated": [], "destroyed": ["y"] }, "0"],
             ["Mailbox/get", { "state": "s2", "list": [{ "id": "x", "name": "New Folder", "role": null }] }, "1"],
             ["Mailbox/get", { "state": "s2", "list": [] }, "2"]
         ]
@@ -327,7 +211,7 @@ async fn permanent_fetch_errors_propagate() {
     assert!(p.sync_email(&account(), None).await.is_err());
     assert!(p.sync_calendars(&account(), None).await.is_err());
     assert!(
-        p.sync_events(&account(), &any_calendar(), None)
+        p.sync_events(&account(), &any_calendar(), None, whole())
             .await
             .is_err()
     );
@@ -363,7 +247,7 @@ async fn missing_account_ids_surface_as_errors() {
     assert!(bare.sync_email(&account(), None).await.is_err());
     assert!(bare.sync_calendars(&account(), None).await.is_err());
     assert!(
-        bare.sync_events(&account(), &any_calendar(), None)
+        bare.sync_events(&account(), &any_calendar(), None, whole())
             .await
             .is_err()
     );
@@ -425,3 +309,49 @@ fn a_batch_carries_many_sources_only_where_the_account_answers_blob_get() {
 fn any_calendar() -> engine_core::ids::CalendarId {
     engine_core::ids::CalendarId::try_from("any").unwrap()
 }
+
+#[tokio::test]
+async fn a_snapshot_asks_for_a_deepened_mailbox_back_to_its_own_floor() {
+    use engine_core::{ids::MailboxId, sync::MailboxWindows, time::CalendarDate};
+    let (p, exec) = recording(vec![fixture("email_snapshot_response.json")]);
+    let since = |year| SyncWindow::since(CalendarDate::new(year, 4, 1).unwrap());
+    let window =
+        MailboxWindows::new(since(2026)).deepen(MailboxId::try_from("sent").unwrap(), since(2020));
+
+    drain(p.stream_email(&account(), None, window, 0, 0)).await;
+
+    let requests = exec.requests.lock().unwrap();
+    let query = requests[0]["methodCalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call[0] == "Email/query")
+        .expect("a snapshot queries");
+    assert_eq!(
+        query[1]["filter"],
+        json!({
+            "operator": "OR",
+            "conditions": [
+                { "after": "2026-04-01T00:00:00Z" },
+                // Sent's older mail only: what is newer is the account's condition.
+                {
+                    "inMailbox": "sent",
+                    "after": "2020-04-01T00:00:00Z",
+                    "before": "2026-04-01T00:00:00Z",
+                },
+            ],
+        })
+    );
+}
+
+/// The window an event fetch names: JMAP reads the account whole and ignores it.
+fn whole() -> engine_core::time::Horizon {
+    engine_core::time::Horizon::new(
+        "2000-01-01T00:00:00Z".parse().unwrap(),
+        "2100-01-01T00:00:00Z".parse().unwrap(),
+    )
+    .unwrap()
+}
+
+#[path = "provider_paging_tests.rs"]
+mod paging;

@@ -28,7 +28,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             tag: 0,
             negotiated: Negotiated::default(),
             pending_tag: None,
+            mid_exchange: false,
             selected: None,
+            socket: None,
+            withheld: Vec::new(),
         }
     }
 

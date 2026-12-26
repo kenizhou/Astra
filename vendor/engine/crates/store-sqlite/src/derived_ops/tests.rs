@@ -11,7 +11,11 @@ use engine_store::{FtsField, OccurrenceRow, TzdataVersion, WorkerId};
 use rusqlite::Connection;
 
 use super::*;
-use crate::scope_ops::{OwnedUpdate, apply, claim, maintenance};
+use crate::{
+    scope_ops::{OwnedUpdate, apply, claim, maintenance},
+    state_edits::PassRead,
+    window_ops::CursorRecord,
+};
 
 fn instant(text: &str) -> UtcDateTime {
     text.parse().expect("valid instant")
@@ -104,8 +108,8 @@ fn tombstoning_an_object_cascades_to_its_derived_rows() {
         &[],
         &[],
         false,
-        Some(("c1", None)),
-        None,
+        Some(&CursorRecord::bare("c1")),
+        PassRead::default(),
         instant("2026-01-01T00:00:00Z"),
     )
     .unwrap();
@@ -127,8 +131,8 @@ fn tombstoning_an_object_cascades_to_its_derived_rows() {
         &[],
         &[],
         false,
-        Some(("c2", None)),
-        None,
+        Some(&CursorRecord::bare("c2")),
+        PassRead::default(),
         instant("2026-01-01T00:00:00Z"),
     )
     .unwrap();
@@ -156,8 +160,8 @@ fn replaying_occurrences_does_not_duplicate_rows() {
         &[],
         &[],
         false,
-        Some(("c1", None)),
-        None,
+        Some(&CursorRecord::bare("c1")),
+        PassRead::default(),
         instant("2026-01-01T00:00:00Z"),
     )
     .unwrap();
@@ -170,8 +174,8 @@ fn replaying_occurrences_does_not_duplicate_rows() {
         &[],
         &[],
         false,
-        Some(("c1", None)),
-        None,
+        Some(&CursorRecord::bare("c1")),
+        PassRead::default(),
         instant("2026-01-01T00:00:00Z"),
     )
     .unwrap();
@@ -195,8 +199,8 @@ fn removed_derived_keys_clear_rows_but_keep_the_object() {
         &[],
         &[],
         false,
-        Some(("c1", None)),
-        None,
+        Some(&CursorRecord::bare("c1")),
+        PassRead::default(),
         instant("2026-01-01T00:00:00Z"),
     )
     .unwrap();
@@ -204,7 +208,7 @@ fn removed_derived_keys_clear_rows_but_keep_the_object() {
 
     let mut clear = DerivedWrite::empty();
     clear.removed.push(pk("e1"));
-    maintenance(&mut conn, &key, token, &clear).unwrap();
+    maintenance(&mut conn, &key, token, &clear, first_stored()).unwrap();
     assert_eq!(count(&conn, "SELECT count(*) FROM object"), 1);
     assert_eq!(count(&conn, "SELECT count(*) FROM fts_doc"), 0);
 }
@@ -231,8 +235,8 @@ fn overridden_and_base_occurrences_coexist() {
         &[],
         &[],
         false,
-        Some(("c1", None)),
-        None,
+        Some(&CursorRecord::bare("c1")),
+        PassRead::default(),
         instant("2026-01-01T00:00:00Z"),
     )
     .unwrap();
@@ -264,8 +268,8 @@ fn re_expansion_updates_version_and_keeps_instants_byte_stable() {
         &[],
         &[],
         false,
-        Some(("c1", None)),
-        None,
+        Some(&CursorRecord::bare("c1")),
+        PassRead::default(),
         instant("2026-01-01T00:00:00Z"),
     )
     .unwrap();
@@ -279,7 +283,7 @@ fn re_expansion_updates_version_and_keeps_instants_byte_stable() {
         recurrence_id: None,
         tzdata_version: TzdataVersion::new("2025b"),
     });
-    maintenance(&mut conn, &key, token, &re_expand).unwrap();
+    maintenance(&mut conn, &key, token, &re_expand, first_stored()).unwrap();
 
     assert_eq!(count(&conn, "SELECT count(*) FROM event_occurrence"), 1);
     let (start, end, version): (String, String, String) = conn
@@ -304,6 +308,7 @@ fn sized_row(key: &str, size: Option<u64>) -> engine_core::search_index::MailRow
         date_utc: None,
         flags: engine_core::mail::MailFlags::default(),
         has_attachment: false,
+        importance: engine_core::mail::Importance::Normal,
         size_octets: size,
         from_name: None,
         from_addr: None,
@@ -312,6 +317,10 @@ fn sized_row(key: &str, size: Option<u64>) -> engine_core::search_index::MailRow
         revisions: engine_core::version::RevisionTokens::default(),
         last_modified: None,
     }
+}
+
+fn first_stored() -> UtcDateTime {
+    "2026-01-01T00:00:00Z".parse().unwrap()
 }
 
 fn stored_size(conn: &Connection) -> Option<i64> {
@@ -329,12 +338,28 @@ fn a_reported_size_is_stored_and_a_silent_re_fetch_does_not_erase_it() {
     crate::migrations::migrate(&mut conn).expect("schema");
 
     let tx = conn.transaction().expect("tx");
-    mail::upsert_message(&tx, "s1", "acct", &sized_row("m1", Some(4_194_304))).expect("insert");
+    mail::upsert_message(
+        &tx,
+        "s1",
+        "acct",
+        &sized_row("m1", Some(4_194_304)),
+        first_stored(),
+        first_stored(),
+    )
+    .expect("insert");
     tx.commit().expect("commit");
     assert_eq!(stored_size(&conn), Some(4_194_304));
 
     let tx = conn.transaction().expect("tx");
-    mail::upsert_message(&tx, "s1", "acct", &sized_row("m1", None)).expect("re-fetch");
+    mail::upsert_message(
+        &tx,
+        "s1",
+        "acct",
+        &sized_row("m1", None),
+        first_stored(),
+        first_stored(),
+    )
+    .expect("re-fetch");
     tx.commit().expect("commit");
     assert_eq!(
         stored_size(&conn),
@@ -343,7 +368,15 @@ fn a_reported_size_is_stored_and_a_silent_re_fetch_does_not_erase_it() {
     );
 
     let tx = conn.transaction().expect("tx");
-    mail::upsert_message(&tx, "s1", "acct", &sized_row("m1", Some(512))).expect("re-fetch");
+    mail::upsert_message(
+        &tx,
+        "s1",
+        "acct",
+        &sized_row("m1", Some(512)),
+        first_stored(),
+        first_stored(),
+    )
+    .expect("re-fetch");
     tx.commit().expect("commit");
     assert_eq!(stored_size(&conn), Some(512), "a new number still wins");
 }

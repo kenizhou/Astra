@@ -93,7 +93,12 @@ async fn the_submission_identity_is_the_one_for_the_drafts_from() {
     // An address no identity covers is refused before anything is created: sending it
     // under some other identity would break RFC 8621 §6's MUST on the client's side.
     let refused = identity_sent_for(context(), "stranger@example.test").await;
-    assert!(refused.unwrap_err().contains("may send as"));
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("may send as"));
+    assert!(
+        !refused.contains("stranger"),
+        "no address in the error: {refused}"
+    );
 }
 
 #[tokio::test]
@@ -237,9 +242,16 @@ async fn edit_mail_delete_destroys_via_set() {
     use engine_core::ids::ProviderKey;
     use engine_provider::MailEdit;
 
-    let p = provider(vec![json!({
+    let trash = json!([{ "id": "b", "name": "Trash", "role": "trash" }]);
+    let filed = json!([{ "id": "eaaaaab", "mailboxIds": { "b": true } }]);
+    let read = json!({ "methodResponses": [
+        ["Mailbox/get", { "state": "s1", "list": trash }, "0"],
+        ["Email/get", { "state": "s1", "list": filed }, "1"],
+    ] });
+    let destroyed = json!({
         "methodResponses": [["Email/set", { "destroyed": ["eaaaaab"] }, "0"]]
-    })]);
+    });
+    let p = provider(vec![read, destroyed]);
     let key = ProviderKey::new("eaaaaab").unwrap();
     let receipt = p
         .edit_mail(&account(), &MailEdit::delete(key.clone()))
@@ -303,7 +315,7 @@ async fn submit_email_sets_the_sent_copy_keywords_on_the_filed_copy() {
     .await
     .unwrap();
 
-    assert_eq!(receipt.sent_copy_keywords, [keyword].into());
+    assert_eq!(receipt.sent_copy_kept.keywords, [keyword].into());
     // A third request, after the send, addressed to the email the send created.
     let requests = exec.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
@@ -342,6 +354,6 @@ async fn a_send_without_sent_copy_keywords_makes_no_third_request() {
     .await
     .unwrap();
 
-    assert!(receipt.sent_copy_keywords.is_empty());
+    assert!(receipt.sent_copy_kept.keywords.is_empty());
     assert_eq!(exec.requests.lock().unwrap().len(), 2);
 }

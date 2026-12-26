@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// A stored row with only the fields a case is about set; the rest are the empty message.
-fn row(key: &str, date: Option<&str>, thread: Option<&ThreadId>) -> MailRow {
+pub(super) fn row(key: &str, date: Option<&str>, thread: Option<&ThreadId>) -> MailRow {
     MailRow {
         key: pk(key),
         thread_id: thread.cloned(),
@@ -26,6 +26,7 @@ fn row(key: &str, date: Option<&str>, thread: Option<&ThreadId>) -> MailRow {
         date_utc: date.map(|d| d.parse::<UtcDateTime>().unwrap()),
         flags: MailFlags::default(),
         has_attachment: false,
+        importance: engine_core::mail::Importance::Normal,
         size_octets: None,
         from_name: None,
         from_addr: None,
@@ -75,12 +76,12 @@ async fn seed<S: Store + StoreRead>(
 }
 
 /// The keys of a read, in the order it returned them.
-fn keys(rows: &[crate::read::MailListRow]) -> Vec<ProviderKey> {
+pub(super) fn keys(rows: &[crate::read::MailListRow]) -> Vec<ProviderKey> {
     rows.iter().map(|row| row.mail.key.clone()).collect()
 }
 
-/// `list_mail` orders newest first with undated messages last, caps at `limit`, carries each
-/// row's mailbox membership, and drops a message the moment it is tombstoned.
+/// `list_mail` orders newest first, caps at `limit`, carries each row's mailbox membership, and
+/// drops a message the moment it is tombstoned.
 pub(in crate::contract) async fn list_mail_orders_by_date_and_excludes_tombstones<
     S: Store + StoreRead,
 >(
@@ -96,7 +97,7 @@ pub(in crate::contract) async fn list_mail_orders_by_date_and_excludes_tombstone
         vec![
             row("m1", Some("2026-01-03T00:00:00Z"), None),
             row("m2", Some("2026-01-01T00:00:00Z"), None),
-            row("m3", None, None),
+            row("m3", Some("2025-01-01T00:00:00Z"), None),
         ],
     )
     .await;
@@ -109,7 +110,7 @@ pub(in crate::contract) async fn list_mail_orders_by_date_and_excludes_tombstone
     assert_eq!(
         keys(&rows),
         vec![pk("m1"), pk("m2"), pk("m3")],
-        "newest first, and an undated message sorts below every dated one"
+        "newest first"
     );
     assert_eq!(
         rows[0].mailboxes,

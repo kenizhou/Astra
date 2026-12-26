@@ -31,6 +31,7 @@ use crate::{
 
 mod contact_cases;
 mod outbox_cases;
+mod recipient_cases;
 mod scope_cases;
 
 /// A trivial storable object the suite applies and reads back. Real domain types
@@ -127,6 +128,11 @@ where
 }
 
 /// The scope half: claim, apply, reconcile, maintenance, release, and the reads over them.
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "a flat list of conformance cases, one call each; the count comes from the awaits, \
+              not from branching"
+)]
 async fn run_scope_cases<S, F>(make: &F)
 where
     S: Store + StoreRead,
@@ -160,6 +166,8 @@ where
     let (store, clock) = make();
     scope_cases::collection_tag_travels_with_the_cursor(&store, &clock).await;
     let (store, clock) = make();
+    scope_cases::fetch_window_travels_with_the_cursor(&store, &clock).await;
+    let (store, clock) = make();
     scope_cases::forget_scope_under_a_stale_lease_is_rejected(&store, &clock).await;
     let (store, clock) = make();
     scope_cases::structured_index_rows_replace_and_clear(&store, &clock).await;
@@ -178,7 +186,36 @@ where
     let (store, clock) = make();
     scope_cases::list_mail_by_keys_resolves_named_messages(&store, &clock).await;
     let (store, clock) = make();
+    scope_cases::a_mailbox_span_reads_one_mailbox_between_two_instants(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::mailbox_counts_total_and_unread_per_mailbox(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::mailbox_counts_of_agrees_with_the_account_wide_counts(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::the_newest_mail_filed_in_chosen_mailboxes_is_one_ordered_window(&store, &clock)
+        .await;
+    let (store, clock) = make();
+    scope_cases::filed_in_reads_the_scopes_of_an_account_as_one_list(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::pages_after_a_place_join_into_the_list_whatever_changes_above_it(&store, &clock)
+        .await;
+    let (store, clock) = make();
+    scope_cases::a_sorted_listing_ranks_the_whole_folder(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::a_filtered_listing_keeps_what_it_names_and_counts_it(&store, &clock).await;
+    let (store, clock) = make();
     scope_cases::a_resent_object_keeps_the_columns_no_provider_supplies(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::a_message_without_an_arrival_is_dated_once_by_the_device(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::a_message_without_an_arrival_is_dated_by_the_start_of_its_pass(&store, &clock)
+        .await;
+    let (store, clock) = make();
+    scope_cases::a_date_ahead_of_the_pass_that_reads_it_comes_back(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::a_latest_arrival_bounds_only_a_message_stored_anew(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::arrivals_are_read_from_the_scope_asked(&store, &clock).await;
     let (store, clock) = make();
     scope_cases::a_reply_joins_its_original_across_scopes(&store, &clock).await;
     scope_cases::a_smaller_owned_id_rekeys_every_member(&store, &clock).await;
@@ -193,6 +230,16 @@ where
     scope_cases::state_change_for_an_unknown_message_writes_nothing(&store, &clock).await;
     let (store, clock) = make();
     scope_cases::state_change_keeps_the_tokens_it_did_not_carry(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::categories_are_kept_until_a_change_carries_them(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::replacing_an_accounts_labels_replaces_the_whole_list(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::labels_in_use_come_from_the_messages_memberships(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::a_stored_value_that_is_no_label_is_skipped(&store, &clock).await;
+    let (store, clock) = make();
+    scope_cases::rewriting_a_label_changes_every_message_of_the_account(&store, &clock).await;
     let (store, clock) = make();
     scope_cases::scope_occurrences_reads_the_overlapping_window(&store, &clock).await;
     let (store, clock) = make();
@@ -242,6 +289,9 @@ where
     let (store, clock) = make();
     outbox_cases::the_host_verbs_refuse_what_they_cannot_act_on(&store, &clock).await;
 
+    let (store, _) = make();
+    outbox_cases::withdrawing_an_op_withdraws_what_waits_on_it(&store).await;
+
     let (store, clock) = make();
     outbox_cases::an_op_the_previous_process_left_in_flight_is_recovered(&store, &clock).await;
 
@@ -249,6 +299,11 @@ where
 }
 
 /// The hand-over record and what the recovery of a dead send turns on.
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "a flat list of conformance cases, one call each; the count comes from the awaits, \
+              not from branching"
+)]
 async fn run_hand_over_cases<S, F>(make: &F)
 where
     S: Store + StoreRead,
@@ -272,6 +327,10 @@ where
 
     let (store, clock) = make();
     outbox_cases::a_queued_keyword_change_shows_at_once_and_survives_a_sync(&store, &clock).await;
+    outbox_cases::a_change_with_an_unknown_outcome_is_let_go(&store, &clock).await;
+    outbox_cases::a_draft_save_with_an_unknown_outcome_is_held(&store, &clock).await;
+    outbox_cases::a_change_let_go_shows_until_the_server_says(&store, &clock).await;
+    outbox_cases::a_change_let_go_never_covers_a_later_one(&store, &clock).await;
     let (store, clock) = make();
     outbox_cases::only_a_change_that_will_not_happen_goes_back(&store, &clock).await;
     let (store, clock) = make();
@@ -281,8 +340,20 @@ where
         .await;
     let (store, clock) = make();
     outbox_cases::queued_changes_compose_and_one_can_drop_out(&store, &clock).await;
+    outbox_cases::a_queued_label_change_shows_on_its_own_axis(&store, &clock).await;
+    outbox_cases::a_queued_change_never_leaves_a_message_in_no_mailbox(&store, &clock).await;
     let (store, clock) = make();
     outbox_cases::a_change_to_a_message_not_yet_held_shows_when_it_arrives(&store, &clock).await;
+    outbox_cases::a_waiting_op_goes_before_a_newer_one(&store, &clock).await;
+    outbox_cases::an_op_can_take_the_turn_of_an_older_one(&store, &clock).await;
+    outbox_cases::the_waiting_ops_of_a_resource_are_listed(&store, &clock).await;
+    outbox_cases::the_later_of_two_waiting_choices_stands(&store, &clock).await;
+    outbox_cases::an_op_out_of_attempts_holds_nothing(&store, &clock).await;
+    outbox_cases::an_op_that_cannot_run_holds_nothing(&store, &clock).await;
+    outbox_cases::an_op_that_may_run_yet_holds_its_place(&store, &clock).await;
+    outbox_cases::an_older_change_never_runs_over_a_newer_one(&store, &clock).await;
+    outbox_cases::a_newer_change_takes_only_its_own_values(&store, &clock).await;
+    outbox_cases::a_newer_op_replaces_what_it_repeats(&store, &clock).await;
 }
 
 /// Runs contact-generation, people-CAS, and recipient-history contracts.
@@ -300,6 +371,8 @@ where
     contact_cases::a_person_with_no_name_is_stored(&store).await;
     let (store, _) = make();
     contact_cases::recipient_idempotency_and_suppression(&store).await;
+    let (store, _) = make();
+    recipient_cases::a_replay_fills_a_missing_sent_instant(&store).await;
     let (store, _) = make();
     contact_cases::contact_photo_cache_is_fingerprint_bound(&store).await;
     contact_cases::contact_photo_cache_separates_resources_on_one_card(&store).await;

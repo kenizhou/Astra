@@ -4,21 +4,24 @@
 //! three provider-neutral edits (`modeling.md`) map onto three *different* Graph shapes:
 //!
 //! - [`MailEdit::SetKeywords`] → `PATCH /messages/{id}` toggling `isRead` (`$seen`) and
-//!   `flag.flagStatus` (`$flagged`) — the only two writable keyword-like properties Graph exposes.
-//!   Any other keyword is **rejected**, never silently dropped: `$draft` is read-only, and Graph
-//!   categories are a different concept.
+//!   `flag.flagStatus` (`$flagged`), and `categories` for a keyword the host gave a name
+//!   (`crate::categories`), which is also how a sent copy's keywords are kept. Any other keyword is
+//!   **rejected**, never silently dropped: `$draft` is read-only, and Graph keeps no free-form
+//!   keyword.
+//! - [`MailEdit::SetCategories`] → the message's `categories` read and written back with those
+//!   names changed (`crate::categories_set`), under the read's `If-Match`.
+//! - [`MailEdit::SetMailboxes`] is refused: a Graph message is in one folder.
 //! - [`MailEdit::MoveTo`] → `POST /messages/{id}/move { destinationId }`. Immutable ids are stable
 //!   across a move (live-verified — the moved copy keeps its id), so the receipt key is the
 //!   unchanged target and the next sync of the destination folder reconciles the new membership,
 //!   exactly like JMAP.
 //! - [`MailEdit::Delete`] → `POST /messages/{id}/permanentDelete` — a hard delete, the neutral
-//!   irreversible-delete contract (a Trash move is `MoveTo(trash)`, not this). An already-gone
-//!   message (`404`) is idempotent success; the ambiguous re-delete Graph answers with `403
-//!   ErrorCannotDeleteObject` (the item is in Purges) propagates, left to the outbox's
-//!   `NeedsConfirmation` — the same shape as the calendar delete.
+//!   irreversible-delete contract (a Trash move is `MoveTo(trash)`, not this). A message that is
+//!   not there (`404 ErrorItemNotFound`) is deleted. `403 ErrorCannotDeleteObject` is a failure: a
+//!   message purged before answers it, and so may one that is still there and may not be deleted.
 //!
-//! Mail edits carry no ETag guard (the [`MailEdit`] shape has none), so — like IMAP
-//! `UID STORE` and JMAP `Email/set` — every write is unconditional (no `If-Match`).
+//! Mail edits carry no ETag guard (the [`MailEdit`] shape has none), so, like IMAP `UID STORE`
+//! and JMAP `Email/set`, every other write is unconditional (no `If-Match`).
 
 use std::collections::BTreeSet;
 
@@ -29,7 +32,7 @@ use engine_core::{
 use engine_provider::{MailEdit, MailEditReceipt, ProviderError, ProviderResult};
 use serde_json::{Map, Value, json};
 
-use crate::{error::GraphError, transport::GraphClient};
+use crate::{categories::Categories, error::GraphError, transport::GraphClient};
 
 /// Applies `edit` to its target message, returning a receipt carrying the (immutable,
 /// so unchanged) target key.
@@ -37,44 +40,73 @@ use crate::{error::GraphError, transport::GraphClient};
 /// # Errors
 ///
 /// A classified [`ProviderError`]: [`InvalidState`] for a keyword Graph cannot express;
-/// otherwise the underlying write's status classification (a `410`→resync, `429`→rate
-/// limit, `5xx`→retryable, other 4xx→permanent).
+/// otherwise the underlying write's status classification (a `429`→rate limit, other
+/// 4xx→permanent), or one that needs confirming where the edit may have been made
+/// ([`GraphError::into_write_error`]).
 ///
 /// [`InvalidState`]: engine_core::error::FailureClass::InvalidState
 pub(crate) async fn edit_mail(
     client: &GraphClient,
+    categories: &Categories,
     edit: &MailEdit,
 ) -> ProviderResult<MailEditReceipt> {
     let target = edit.target();
     match edit {
         MailEdit::SetKeywords { add, remove, .. } => {
-            set_keywords(client, target, add, remove).await
+            set_keywords(client, categories, target, add, remove).await
         }
+        MailEdit::SetCategories { add, remove, .. } => {
+            crate::categories_set::set_categories(client, target, add, remove).await
+        }
+        MailEdit::SetMailboxes { .. } => Err(ProviderError::invalid_state(
+            "a Graph message is in one folder; its labels are categories",
+        )),
         MailEdit::MoveTo { destination, .. } => move_to(client, target, destination).await,
         MailEdit::Delete { .. } => delete(client, target).await,
     }
 }
 
-/// `PATCH /messages/{id}` toggling `isRead`/`flag` from the neutral keyword sets. An empty
-/// patch (both sides empty) is a no-op — no request, receipt resolves the pending op.
+/// `PATCH /messages/{id}` toggling `isRead`/`flag` from the neutral keyword sets, and the
+/// message's categories for a named keyword. An empty patch (both sides empty) is a no-op: no
+/// request, and the receipt resolves the pending op.
 async fn set_keywords(
     client: &GraphClient,
+    categories: &Categories,
     target: &ProviderKey,
     add: &BTreeSet<Keyword>,
     remove: &BTreeSet<Keyword>,
 ) -> ProviderResult<MailEditReceipt> {
-    let body = keyword_patch(add, remove)?;
+    let named = |set: &BTreeSet<Keyword>| -> Vec<_> {
+        set.iter()
+            .filter_map(|keyword| categories.named(keyword))
+            .collect()
+    };
+    let (named_add, named_remove) = (named(add), named(remove));
+    let unnamed = |set: &BTreeSet<Keyword>| -> BTreeSet<Keyword> {
+        set.iter()
+            .filter(|keyword| categories.named(keyword).is_none())
+            .cloned()
+            .collect()
+    };
+    let body = keyword_patch(&unnamed(add), &unnamed(remove))?;
+    if !named_add.is_empty() || !named_remove.is_empty() {
+        let key = categories
+            .apply(client, target, &named_add, &named_remove, body)
+            .await?;
+        return Ok(MailEditReceipt::new(key));
+    }
     if body.is_empty() {
         return Ok(MailEditReceipt::new(target.clone()));
     }
-    client
+    let sent = client
         .patch(
             &client.url(&format!("/messages/{}", target.as_str())),
             "application/json",
             None,
             serde_json::to_vec(&Value::Object(body)).map_err(GraphError::from)?,
         )
-        .await?;
+        .await;
+    GraphError::optional_answer(sent)?;
     Ok(MailEditReceipt::new(target.clone()))
 }
 
@@ -96,9 +128,9 @@ fn keyword_patch(
 }
 
 /// Sets (`set`) or clears the one Graph property a system keyword maps to. `$seen`→`isRead`
-/// bool; `$flagged`→`flag.flagStatus` (`flagged`/`notFlagged`). Any other keyword is
-/// rejected: Graph exposes no writable property for it (`$draft` is read-only, categories
-/// are a separate concept), so applying it would be a silent no-op the caller reads as done.
+/// bool; `$flagged`→`flag.flagStatus` (`flagged`/`notFlagged`). Any other keyword without a
+/// registered name is rejected: Graph exposes no writable property for it (`$draft` is
+/// read-only), so applying it would be a silent no-op the caller reads as done.
 fn apply_keyword(
     body: &mut Map<String, Value>,
     keyword: &Keyword,
@@ -131,33 +163,31 @@ async fn move_to(
     destination: &MailboxId,
 ) -> ProviderResult<MailEditReceipt> {
     let body = json!({ "destinationId": destination.as_str() });
-    client
+    let sent = client
         .post(
             &client.url(&format!("/messages/{}/move", target.as_str())),
             "application/json",
             serde_json::to_vec(&body).map_err(GraphError::from)?,
         )
-        .await?;
+        .await;
+    GraphError::optional_answer(sent)?;
     Ok(MailEditReceipt::new(target.clone()))
 }
 
-/// `POST /messages/{id}/permanentDelete` — an irreversible hard delete. An already-gone
-/// message (`404`) is idempotent success, mirroring the calendar delete; any other status
-/// propagates (the ambiguous re-delete is `403`, left to the outbox).
+/// `POST /messages/{id}/permanentDelete`, an irreversible hard delete. A message that is not there
+/// is deleted ([`GraphError::says_item_gone`]).
 async fn delete(client: &GraphClient, target: &ProviderKey) -> ProviderResult<MailEditReceipt> {
-    match client
+    let sent = client
         .post(
             &client.url(&format!("/messages/{}/permanentDelete", target.as_str())),
             "application/json",
             Vec::new(),
         )
-        .await
-    {
-        Ok(_) | Err(GraphError::Status { status: 404, .. }) => {
-            Ok(MailEditReceipt::new(target.clone()))
-        }
-        Err(other) => Err(other.into()),
+        .await;
+    if !sent.as_ref().is_err_and(GraphError::says_item_gone) {
+        GraphError::optional_answer(sent)?;
     }
+    Ok(MailEditReceipt::new(target.clone()))
 }
 
 #[cfg(test)]

@@ -204,6 +204,42 @@ async fn editing_an_already_overridden_occurrence_patches_through_its_pointer() 
 }
 
 #[tokio::test]
+async fn a_first_edit_of_another_occurrence_adds_its_whole_entry() {
+    // The map exists, but this occurrence has no entry in it yet, and RFC 8620 §5.3 lets a
+    // pointer address only what already exists: `recurrenceOverrides/<start>/title` points
+    // into an entry that is not there, and the whole update is rejected with it. Observed on
+    // Stalwart as `invalidPatch` on the second occurrence a user moved. So the new entry goes in
+    // whole, as the first one did, and the one already there is left alone.
+    let (p, exec) = recording(vec![set_response(&json!({ "updated": { EVENT: null } }))]);
+    let base = overridden_base("2026-08-08T09:00:00");
+    p.patch_event(
+        &account(),
+        &base,
+        &edit(
+            &base,
+            PatchTarget::Instance(Occurrence::starting(zoned("2026-08-15T09:00:00"))),
+            EventPatch::new(stamp())
+                .summary("Moved standup")
+                .start(zoned("2026-08-15T10:00:00")),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let (_, _, args) = exec.sole_call();
+    assert_eq!(
+        args["update"][EVENT],
+        json!({
+            "recurrenceOverrides/2026-08-15T09:00:00": {
+                "title": "Moved standup",
+                "start": "2026-08-15T10:00:00",
+            },
+        }),
+        "a new entry is added whole beside the existing one, never pointed into"
+    );
+}
+
+#[tokio::test]
 async fn a_first_edit_of_an_occurrence_assigns_the_override_map() {
     // A series nobody has touched has no `recurrenceOverrides` at all, and RFC 8620 §5.3
     // lets a pointer address only what already exists — so the pointer form above would be
@@ -242,10 +278,10 @@ async fn a_first_edit_of_an_occurrence_assigns_the_override_map() {
 }
 
 #[tokio::test]
-async fn a_first_edit_that_adds_a_location_keeps_its_pointer_inside_the_override() {
-    // The one shape that could have been mangled by nesting: a location edit is already a
-    // pointer, and an override entry is a PatchObject, so it goes in verbatim rather than
-    // being expanded into nested objects.
+async fn a_first_edit_that_adds_a_location_gives_the_override_the_whole_map() {
+    // An override entry is a PatchObject applied to the series, which has no `locations` map
+    // here, so a `locations/1` pointer inside it addresses nothing: Stalwart refuses the
+    // override as `invalidProperties`. The entry assigns the whole map instead.
     let (p, exec) = recording(vec![set_response(&json!({ "updated": { EVENT: null } }))]);
     let base = recurring_base();
     p.patch_event(
@@ -266,7 +302,7 @@ async fn a_first_edit_that_adds_a_location_keeps_its_pointer_inside_the_override
         json!({
             "recurrenceOverrides": {
                 "2026-08-08T09:00:00": {
-                    "locations/1": { "@type": "Location", "name": "Room B" },
+                    "locations": { "1": { "@type": "Location", "name": "Room B" } },
                 },
             },
         }),
@@ -338,8 +374,8 @@ async fn renaming_a_location_patches_the_one_already_on_the_event() {
 
 #[tokio::test]
 async fn giving_a_location_to_an_event_that_has_none_adds_the_whole_object() {
-    // A pointer *into* a map entry the server does not have is an `invalidPatch`, so a
-    // first location goes in as a whole Location object at a fresh id.
+    // A pointer into a map the event does not have is an `invalidPatch` (RFC 8620 §5.3):
+    // Stalwart refuses `locations/1` here. So a first location assigns the whole map.
     let (p, exec) = recording(vec![set_response(&json!({ "updated": { EVENT: null } }))]);
     let base = base();
     p.patch_event(
@@ -357,7 +393,7 @@ async fn giving_a_location_to_an_event_that_has_none_adds_the_whole_object() {
     let (_, _, args) = exec.sole_call();
     assert_eq!(
         args["update"][EVENT],
-        json!({ "locations/1": { "@type": "Location", "name": "Room B" } })
+        json!({ "locations": { "1": { "@type": "Location", "name": "Room B" } } })
     );
 }
 

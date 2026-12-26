@@ -6,14 +6,16 @@
 //! (RFC 4791 §7.9, RFC 6352 §8.7), and its answer takes the bodiless one's place, so what follows
 //! reads every changed member the same way whichever server sent it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use engine_core::dav_href::DavHref;
 use futures_util::{StreamExt, stream};
 use tokio::sync::Semaphore;
 
 use crate::{
     dav::MultiStatus,
     error::CalDavError,
+    target::Target,
     transport::{DavExecutor, DavMethod},
 };
 
@@ -45,7 +47,10 @@ impl Default for Multigets {
 /// The collection's own entry is not a member and is left as it is. A member the multiget answers
 /// with a `404` was removed after the sync listed it, and becomes a removal. Any other member the
 /// multiget does not return with a body is left as it came, which is what the caller already
-/// makes of a body it cannot read.
+/// makes of a body it cannot read. Each member is asked for once, in the spelling the report listed
+/// it under when that is a valid URI and in its canonical spelling otherwise
+/// ([`wire_spelling`]), and an answer lands on the member whatever spelling the server answers in
+/// (Stalwart answers once per spelling asked).
 ///
 /// # Errors
 ///
@@ -53,30 +58,40 @@ impl Default for Multigets {
 pub(crate) async fn fill_bodies(
     exec: &dyn DavExecutor,
     multigets: &Multigets,
-    collection: &str,
+    collection: &DavHref,
     report: &mut MultiStatus,
     data: &str,
     multiget: fn(&[String]) -> String,
 ) -> Result<(), CalDavError> {
+    let mut asked = HashSet::new();
+    // Each member is asked for once.
     let missing: Vec<String> = report
         .responses
         .iter()
         .filter(|response| {
             !response.is_removed()
                 && response.props.get(data).is_none()
-                && !same_path(response.href(), collection)
+                && !response.is_entry_of(collection)
         })
-        .map(|response| response.href().to_owned())
+        .filter_map(|response| {
+            let member = response.member()?;
+            let listed = response.listed.first()?;
+            asked
+                .insert(member.clone())
+                .then(|| wire_spelling(&listed.raw, member))
+        })
         .collect();
     if missing.is_empty() {
         return Ok(());
     }
-    let slots: HashMap<String, usize> = report
-        .responses
-        .iter()
-        .enumerate()
-        .map(|(at, response)| (path_key(response.href()), at))
-        .collect();
+    // Only listed entries take a body: a report can name one href as removed and as listed
+    // (STALWART-12), and the body belongs on the listed entry whichever comes first.
+    let mut slots: HashMap<DavHref, usize> = HashMap::new();
+    for (at, response) in report.responses.iter().enumerate() {
+        if let Some(member) = response.member().filter(|_| !response.is_removed()) {
+            slots.entry(member.clone()).or_insert(at);
+        }
+    }
     let requests: Vec<_> = missing
         .chunks(BATCH)
         .map(|batch| fetch(exec, multigets, collection, multiget(batch)))
@@ -85,8 +100,8 @@ pub(crate) async fn fill_bodies(
     while let Some(fetched) = answers.next().await {
         for found in fetched?.responses {
             if found.is_removed() {
-                for href in &found.hrefs {
-                    if let Some(&at) = slots.get(&path_key(href)) {
+                for listed in &found.listed {
+                    if let Some(&at) = listed.member.as_ref().and_then(|href| slots.get(href)) {
                         report.responses[at].status = Some(404);
                     }
                 }
@@ -97,7 +112,7 @@ pub(crate) async fn fill_bodies(
             }
             // The member keeps the href the sync named it by, which is the key the store
             // holds it under; a multiget may spell the same resource another way.
-            if let Some(&at) = slots.get(&path_key(found.href())) {
+            if let Some(&at) = found.member().and_then(|href| slots.get(href)) {
                 report.responses[at].props = found.props;
             }
         }
@@ -105,12 +120,37 @@ pub(crate) async fn fill_bodies(
     Ok(())
 }
 
+/// The href a multiget names a member by: `listed`, the spelling the server listed it under, when
+/// that is a valid URI reference, since a server may match a multiget's hrefs by string; and
+/// `member`, its canonical spelling, when it is not. Yahoo's CardDAV and iCloud's list names raw
+/// (a space, a non-ASCII byte, a stray `%`), and Yahoo answers a multiget naming a stray `%`
+/// with `500` (YAHOO-16).
+fn wire_spelling(listed: &str, member: &DavHref) -> String {
+    if is_uri_reference(listed) {
+        listed.to_owned()
+    } else {
+        member.as_str().to_owned()
+    }
+}
+
+/// Whether every byte of `text` may stand in a URI reference (RFC 3986 §2): `unreserved`,
+/// `reserved`, and `%` followed by two hex digits.
+fn is_uri_reference(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().all(|(at, &byte)| match byte {
+        b'%' => bytes
+            .get(at + 1..at + 3)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)),
+        _ => byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&byte),
+    })
+}
+
 /// One multiget. A named function rather than an `async` closure: a closure over the executor
 /// is not `Send` for every lifetime the trait's boxed future would need.
 async fn fetch(
     exec: &dyn DavExecutor,
     multigets: &Multigets,
-    collection: &str,
+    collection: &DavHref,
     body: String,
 ) -> Result<MultiStatus, CalDavError> {
     let _permit = multigets
@@ -118,26 +158,15 @@ async fn fetch(
         .acquire()
         .await
         .expect("the multiget semaphore is never closed");
-    exec.send(DavMethod::Report, collection, "1", body)
+    let target = Target::Href(collection);
+    let answer = exec
+        .send(DavMethod::Report, target, "1", body)
         .await?
-        .into_multistatus()
-}
-
-/// Whether two hrefs name the same resource: compared by path, since a server may answer with a
-/// path where it was asked about an absolute URL, and with or without a trailing slash.
-pub(crate) fn same_path(a: &str, b: &str) -> bool {
-    path_key(a) == path_key(b)
-}
-
-fn path_key(href: &str) -> String {
-    path_of(href).trim_end_matches('/').to_owned()
-}
-
-fn path_of(href: &str) -> &str {
-    match href.split_once("://") {
-        Some((_, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
-        None => href,
-    }
+        .into_listing(&exec.reader(&target))?;
+    // A batch holds far fewer hrefs than any limit; one the server cut short would leave members
+    // without a body.
+    answer.ensure_complete(collection)?;
+    Ok(answer)
 }
 
 #[cfg(test)]

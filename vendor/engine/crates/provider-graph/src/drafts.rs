@@ -16,32 +16,35 @@
 //! and a draft that has been deleted from another device, where there is nothing to
 //! rewrite and nothing to purge. Then the key **moves**, which is why the caller keeps
 //! whatever key comes back rather than assuming.
+//!
+//! What the stored message answers with carries its categories, which is where its keywords are
+//! kept (`crate::categories`), so the caller can set them without reading the message again.
 
 use engine_core::ids::ProviderKey;
 use engine_provider::{Draft, ProviderResult};
 use time::OffsetDateTime;
 
-use crate::{error::GraphError, transport::GraphClient};
+use crate::{error::GraphError, transport::GraphClient, write_outcome::unread_answer};
 
-/// Stores `draft` in the account's Drafts folder and returns its key: the key
-/// `replacing` named when the stored message could be rewritten in place, else the new
-/// message's id.
+/// Stores `draft` in the account's Drafts folder and returns its key (the key `replacing`
+/// named when the stored message could be rewritten in place, else the new message's id) and
+/// the categories the stored message carries, when the answer said.
 ///
 /// # Errors
 ///
-/// A classified [`ProviderError`](engine_provider::ProviderError) if the store failed. A
-/// failure to remove a superseded message is **not** one: the new draft is stored, and
-/// reporting it would have the caller create a further copy on retry.
+/// A classified [`ProviderError`](engine_provider::ProviderError) if the store failed, needing
+/// confirmation where the draft may have been stored. A failure to remove a superseded message is
+/// **not** one: the new draft is stored, and reporting it would have the caller create a further
+/// copy on retry.
 pub(crate) async fn put_draft(
     client: &GraphClient,
     draft: &Draft,
     replacing: Option<&ProviderKey>,
-) -> ProviderResult<ProviderKey> {
+) -> ProviderResult<(ProviderKey, Option<Vec<String>>)> {
     if let Some(existing) = replacing
-        && let Some(unchanged) =
-            crate::drafts_patch::patch_in_place(client, draft, existing).await?
+        && let Some(patched) = crate::drafts_patch::patch_in_place(client, draft, existing).await?
     {
-        return Ok(unchanged);
+        return Ok(patched);
     }
 
     // The stored draft keeps its `Bcc` header, so resuming it restores every recipient;
@@ -55,14 +58,15 @@ pub(crate) async fn put_draft(
     // html` (live-verified).
     let created = client
         .post(&client.url("/messages"), "text/plain", body)
-        .await?;
+        .await
+        .map_err(GraphError::into_write_error)?;
 
     let key = created_key(created.as_ref())?;
     if let Some(superseded) = replacing {
         // Best effort by design (see the module note).
         let _ = remove(client, superseded).await;
     }
-    Ok(key)
+    Ok((key, crate::categories::held_categories(created.as_ref())))
 }
 
 /// Removes a stored draft, reporting one that is already gone as done.
@@ -72,8 +76,7 @@ pub(crate) async fn put_draft(
 /// A classified [`ProviderError`](engine_provider::ProviderError) on any failure other
 /// than the message being absent.
 pub(crate) async fn delete_draft(client: &GraphClient, draft: &ProviderKey) -> ProviderResult<()> {
-    remove(client, draft).await?;
-    Ok(())
+    remove(client, draft).await
 }
 
 /// `POST /me/messages/{id}/permanentDelete`, treating a message that is not there as
@@ -88,51 +91,43 @@ pub(crate) async fn delete_draft(client: &GraphClient, draft: &ProviderKey) -> P
 /// (both observed against a real mailbox). Retrying this call on a draft the previous
 /// attempt purged answers `404 ErrorItemNotFound`, which is the shape this verb meets
 /// in practice. The soft `DELETE /me/messages/{id}` answers `403
-/// ErrorCannotDeleteObject` for a message it has already moved, and `mutate.rs` records
-/// the same code from the purge path during the retention window. Both are accepted,
-/// because the op behind this verb is retryable and either means the draft is not
-/// there. The code is matched rather than the bare status, since a genuine permission
-/// failure is also a `403` and must still surface.
+/// ErrorCannotDeleteObject` for a message it has already moved, and so does the purge path
+/// during the retention window. Either means the draft is not there, which is what was asked.
+/// The code is matched rather than the bare status, since a genuine permission failure is also
+/// a `403` and must still surface.
 ///
-/// This is deliberately **not** how [`crate::mutate`] treats the same `403` on
-/// [`MailEdit::Delete`](engine_provider::MailEdit::Delete): there the caller asked for
-/// irreversible removal of the user's mail, and a message still sitting in Purges has
-/// not had that done to it, so the ambiguity is reported. Here the caller asked only
-/// that the draft stop being in Drafts, which a previous attempt already achieved.
-async fn remove(client: &GraphClient, draft: &ProviderKey) -> Result<(), GraphError> {
-    match client
+/// The `403` is taken for done on a draft alone. The code reads "cannot delete", which a message
+/// that is still there can answer too, so deleting any other message for good
+/// ([`crate::mutate`]) reports it.
+async fn remove(client: &GraphClient, draft: &ProviderKey) -> ProviderResult<()> {
+    let sent = client
         .post(
             &client.url(&format!("/messages/{}/permanentDelete", draft.as_str())),
             "application/json",
             Vec::new(),
         )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(err) if already_gone(&err) => Ok(()),
-        Err(other) => Err(other),
+        .await;
+    if sent.as_ref().is_err_and(already_gone) {
+        return Ok(());
     }
+    GraphError::optional_answer(sent).map(|_| ())
 }
 
-/// Whether a failed delete means the message is not there.
+/// Whether a failed permanent delete means the draft is not there.
 fn already_gone(err: &GraphError) -> bool {
-    let GraphError::Status { status, code, .. } = err else {
-        return false;
-    };
-    match status {
-        404 => true,
-        403 => code.as_deref() == Some("ErrorCannotDeleteObject"),
-        _ => false,
-    }
+    err.says_item_gone()
+        || matches!(err, GraphError::Status { status: 403, code: Some(code), .. }
+            if code == "ErrorCannotDeleteObject")
 }
 
-/// The `id` Graph assigned the created message.
-fn created_key(created: Option<&serde_json::Value>) -> Result<ProviderKey, GraphError> {
+/// The `id` Graph assigned the created message. The status said it was stored, so an answer that
+/// does not name it leaves the save unconfirmed.
+fn created_key(created: Option<&serde_json::Value>) -> ProviderResult<ProviderKey> {
     let id = created
         .and_then(|c| c.get("id"))
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| GraphError::protocol("draft create returned no message id"))?;
-    ProviderKey::new(id).map_err(|e| GraphError::protocol(format!("bad created draft id: {e}")))
+        .ok_or_else(|| unread_answer("the draft's answer named no message"))?;
+    ProviderKey::new(id).map_err(|_| unread_answer("the draft's answer named an empty id"))
 }
 
 #[cfg(test)]

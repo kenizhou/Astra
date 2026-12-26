@@ -15,7 +15,7 @@ use engine_core::{
     mail::{EmailAddress, Keyword, MailboxRole, Message},
     sync::SyncUpdate,
 };
-use engine_provider::{Draft, MailEdit, Provider};
+use engine_provider::{Draft, Provider};
 use provider_jmap::{Credentials, JmapConfig, JmapProvider};
 use stalwart_harness::{Harness, ScratchAccount};
 
@@ -69,9 +69,10 @@ async fn copy_in(
     }
 }
 
+/// Destroys `message` wherever it is filed; deleting it as a person does takes it from Trash only.
 async fn remove(provider: &JmapProvider, message: &Message) {
     provider
-        .edit_mail(&account(), &MailEdit::delete(message.id.key().clone()))
+        .delete_draft(&account(), message.id.key())
         .await
         .expect("cleanup delete");
 }
@@ -115,9 +116,9 @@ async fn the_filed_copy_carries_the_keywords_and_the_delivered_one_does_not() {
         .await
         .expect("submit");
     assert!(
-        receipt.sent_copy_keywords.contains(&keyword),
+        receipt.sent_copy_kept.keywords.contains(&keyword),
         "the receipt says the copy kept the keyword: {:?}",
-        receipt.sent_copy_keywords
+        receipt.sent_copy_kept.keywords
     );
 
     let filed = copy_in(&carol, MailboxRole::Sent, &message_id)

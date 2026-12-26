@@ -10,13 +10,13 @@ use engine_core::{
     error::FailureClass,
     sync::{Keyed, SyncState, SyncUpdate},
 };
-use engine_provider::Provider;
-use serde_json::Value;
+use engine_provider::{CalendarSync, Provider};
+use serde_json::{Value, json};
 
 use super::{
     JmapProvider,
     bounded_server::{BoundedServer, email, event},
-    provider_test_support::account,
+    provider_test_support::{account, provider},
 };
 use crate::walk::anchors;
 
@@ -137,13 +137,40 @@ async fn mail_arriving_during_the_walk_is_not_lost() {
     assert!(keys(changed).contains("x00000new"));
 }
 
+/// A page is a query and then a `/get`, and a message can arrive between the two: the query did not
+/// list it, so the cursor must be from before it, or no delta ever names it.
+#[tokio::test]
+async fn mail_arriving_between_the_calls_of_a_one_page_snapshot_is_not_lost() {
+    let server = mailbox_of(3);
+    let before = server.state("Email");
+    server.change_within("Email/query", "Email", |store| store.upsert(email(3)));
+    let provider = provider_over(&server);
+
+    let sync = provider.sync_email(&account(), None).await.unwrap();
+    let SyncUpdate::Snapshot { objects, .. } = &sync.update else {
+        panic!("a first sync is a snapshot");
+    };
+    assert_eq!(objects.len(), 3, "the query was answered before it arrived");
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(sync.next_cursor.as_str(), before);
+
+    let delta = provider
+        .sync_email(&account(), Some(&sync.next_cursor))
+        .await
+        .unwrap();
+    let SyncUpdate::Delta { changed, .. } = &delta.update else {
+        panic!("a cursor gives a delta");
+    };
+    assert_eq!(keys(changed), BTreeSet::from(["x00003".to_owned()]));
+}
+
 /// A flag set on a message after it was read arrives with the next delta.
 #[tokio::test]
 async fn a_flag_set_during_the_walk_arrives_with_the_next_delta() {
     let server = mailbox_of(1203);
     server.change_after(0, "Email", |store| {
         let mut seen = email(0);
-        seen["keywords"] = serde_json::json!({ "$seen": true });
+        seen["keywords"] = json!({ "$seen": true });
         store.upsert(seen);
     });
     let provider = provider_over(&server);
@@ -221,7 +248,7 @@ async fn an_object_that_moves_behind_the_walk_is_found_by_a_fresh_listing() {
     });
 
     let sync = provider_over(&server)
-        .sync_events(&account(), &any_calendar(), None)
+        .sync_events(&account(), &any_calendar(), None, whole())
         .await
         .unwrap();
 
@@ -252,7 +279,7 @@ async fn a_listing_that_never_holds_still_fails_the_pass_for_a_retry() {
     }
 
     let error = provider_over(&server)
-        .sync_events(&account(), &any_calendar(), None)
+        .sync_events(&account(), &any_calendar(), None, whole())
         .await
         .unwrap_err();
 
@@ -317,6 +344,24 @@ async fn a_walk_whose_every_anchor_is_gone_starts_again_from_the_top() {
     assert_eq!(present.len(), 1203, "nothing handed on twice");
 }
 
+/// A snapshot deletes what it does not list, so an answer without the ids it has to give is no
+/// answer.
+#[tokio::test]
+async fn an_answer_without_ids_is_not_an_empty_scope() {
+    let first_sync = async |query: Value| {
+        let get = json!({ "state": "s9", "list": [], "notFound": [] });
+        let answers = json!([["Email/query", query, "0"], ["Email/get", get, "1"]]);
+        let jmap = provider(vec![json!({ "methodResponses": answers })]);
+        jmap.sync_email(&account(), None).await
+    };
+    let empty = first_sync(json!({ "queryState": "q", "ids": [], "position": 0, "total": 0 }));
+    assert!(empty.await.unwrap().is_snapshot());
+
+    let no_ids = first_sync(json!({ "queryState": "q", "position": 0, "total": 0 })).await;
+    let error = no_ids.expect_err("an answer without ids lists nothing, not none");
+    assert_eq!(error.class(), FailureClass::Permanent, "{error}");
+}
+
 /// A server that sends no `queryState` gives the closing listing nothing to compare, so it is
 /// taken as it is: the snapshot finishes rather than failing on every pass. The server caps its
 /// pages, so the listing takes several requests and has states to compare.
@@ -330,7 +375,7 @@ async fn a_server_without_query_state_still_finishes_a_snapshot() {
     server.seed("CalendarEvent", (0..1203).map(event));
 
     let sync = provider_over(&server)
-        .sync_events(&account(), &any_calendar(), None)
+        .sync_events(&account(), &any_calendar(), None, whole())
         .await
         .unwrap();
 
@@ -367,3 +412,15 @@ fn a_destroyed_anchor_is_looked_for_further_back_each_time() {
 fn any_calendar() -> engine_core::ids::CalendarId {
     engine_core::ids::CalendarId::try_from("any").unwrap()
 }
+
+/// The window an event fetch names: JMAP reads the account whole and ignores it.
+fn whole() -> engine_core::time::Horizon {
+    engine_core::time::Horizon::new(
+        "2000-01-01T00:00:00Z".parse().unwrap(),
+        "2100-01-01T00:00:00Z".parse().unwrap(),
+    )
+    .unwrap()
+}
+
+#[path = "walk_short_tests.rs"]
+mod short;

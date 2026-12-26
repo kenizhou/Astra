@@ -28,24 +28,24 @@ use engine_core::{
     sync::SyncState,
     time::CalendarDate,
 };
-use engine_provider::{KeywordName, PageToken, SyncKind, SyncPage};
-use futures_util::{StreamExt, stream};
+use engine_provider::{KeywordName, MessageDetail, PageToken, SyncKind, SyncPage};
 use serde_json::Value;
 
 use crate::{
     base64url,
     error::GoogleError,
     json::{opt_str, req_str},
+    message_fetch::{Fetched, get_messages},
     named_labels::NamedLabels,
     normalize::{
-        METADATA_HEADERS, all_mail_mailbox, keywords_from_labels, label_from_json, memberships_of,
-        message_from_json, nest_labels,
+        all_mail_mailbox, keywords_from_labels, label_from_json, memberships_of, nest_labels,
     },
     transport::{GoogleClient, encode_query_value},
+    window_listing::Listing,
 };
 
 /// The Gmail user-scoped API root (`/gmail/v1/users/me`).
-const USERS_ME: &str = "/gmail/v1/users/me";
+pub(crate) const USERS_ME: &str = "/gmail/v1/users/me";
 
 /// How many `messages.get` calls a page keeps in flight.
 ///
@@ -75,12 +75,12 @@ pub(crate) const MAX_CONCURRENT_GETS: usize = 20;
 
 /// Fetches the account's labels as mailboxes, dropping the keyword-only labels
 /// (`UNREAD`/`STARRED`) and the labels standing for a keyword under one of `names`
-/// ([`NamedLabels`], returned beside them), and appending the synthetic All Mail home.
+/// ([`NamedLabels`], returned beside them), and appending the synthetic archive home.
 ///
 /// Nesting is resolved over the whole list ([`nest_labels`]) rather than per label, because
 /// Gmail spells a nested label by its path and only the rest of the list says which prefixes of
-/// that path are labels. All Mail is appended afterwards: it is ours, not the account's, so no
-/// label of theirs may adopt it and it may adopt none of theirs.
+/// that path are labels. The archive home is appended afterwards: it is ours, not the account's, so
+/// no label of theirs may adopt it and it may adopt none of theirs.
 pub(crate) async fn labels(
     client: &GoogleClient,
     names: &[KeywordName],
@@ -99,6 +99,7 @@ pub(crate) async fn labels(
         }
     }
     nest_labels(&mut mailboxes);
+    crate::label_counts::fill(client, &mut mailboxes).await?;
     mailboxes.push(all_mail_mailbox());
     Ok((mailboxes, keyword_labels))
 }
@@ -148,59 +149,6 @@ pub(crate) async fn message_labels(
         .collect())
 }
 
-/// Fetches one message full (`format=metadata`, the envelope headers this adapter reads)
-/// and normalizes it.
-async fn get_message(client: &GoogleClient, id: &str) -> Result<Message, GoogleError> {
-    use std::fmt::Write as _;
-    let mut path = format!("{USERS_ME}/messages/{id}?format=metadata");
-    for header in METADATA_HEADERS {
-        let _ = write!(path, "&metadataHeaders={header}");
-    }
-    let doc = client.get(&client.url(&path)).await?;
-    message_from_json(&doc)
-}
-
-/// What a page's fan-out fetched, and what stopped it early if anything did.
-pub(crate) struct Fetched {
-    /// Every message listed ahead of the failure, in list order.
-    pub(crate) messages: Vec<Message>,
-    /// The failure that ended the fan-out, typically Gmail's per-minute quota refusal.
-    pub(crate) stopped: Option<GoogleError>,
-}
-
-/// Fetches every id full, up to [`MAX_CONCURRENT_GETS`] at a time, in the order `ids` gave.
-///
-/// A `404` is a message deleted in the race between the enumeration and its fetch: it drops
-/// out of the result rather than failing the page, and a later delta reports the removal.
-/// Ordered rather than completion-ordered so a page's rows land in the order the server
-/// listed them however the individual fetches interleave.
-///
-/// Any other failure ends the fan-out and keeps what came before it, so the messages a page
-/// fetched ahead of a refusal reach the store now rather than only once the page is fetched
-/// again. They are paid for again then: Gmail's position in a listing is a page, not a message.
-async fn get_messages(client: &GoogleClient, ids: Vec<String>) -> Fetched {
-    let mut gets = stream::iter(ids)
-        .map(|id| async move { get_message(client, &id).await })
-        .buffered(MAX_CONCURRENT_GETS);
-    let mut messages = Vec::new();
-    while let Some(result) = gets.next().await {
-        match result {
-            Ok(message) => messages.push(message),
-            Err(GoogleError::Status { status: 404, .. }) => {}
-            Err(err) => {
-                return Fetched {
-                    messages,
-                    stopped: Some(err),
-                };
-            }
-        }
-    }
-    Fetched {
-        messages,
-        stopped: None,
-    }
-}
-
 /// One listed page of the window, its messages fetched full.
 pub(crate) struct ListedPage {
     /// The page's messages in list order, short of any the fan-out did not reach.
@@ -211,18 +159,19 @@ pub(crate) struct ListedPage {
     pub(crate) stopped: Option<GoogleError>,
 }
 
-/// Fetches one listed page: a `messages.list` page whose ids are fetched full, concurrently.
-/// `floor` (the sync-window date floor) windows the enumeration to `after:<floor>`.
+/// Fetches one listed page: a `messages.list` page of `listing` whose ids are fetched full,
+/// concurrently.
 ///
 /// A get that fails partway leaves the page short rather than empty: it holds what was fetched
 /// ahead of the failure, which comes back beside it in [`ListedPage::stopped`].
 pub(crate) async fn listed_page(
     client: &GoogleClient,
     page: Option<&PageToken>,
-    floor: Option<CalendarDate>,
+    listing: &Listing,
     named: &NamedLabels,
+    detail: MessageDetail,
 ) -> Result<ListedPage, GoogleError> {
-    let doc = client.get(&list_url(client, page, floor, 100)).await?;
+    let doc = client.get(&list_url(client, page, listing, 100)).await?;
 
     // `messages` is absent on an empty mailbox / final empty page — treat as no rows.
     let entries = doc.get("messages").and_then(Value::as_array);
@@ -233,7 +182,7 @@ pub(crate) async fn listed_page(
     let Fetched {
         mut messages,
         stopped,
-    } = get_messages(client, ids).await;
+    } = get_messages(client, ids, detail).await;
     for message in &mut messages {
         named.apply(message);
     }
@@ -253,13 +202,14 @@ pub(crate) async fn delta_page(
     cursor: &SyncState,
     page: Option<&PageToken>,
     named: &NamedLabels,
+    detail: MessageDetail,
 ) -> Result<SyncPage<Message>, GoogleError> {
     let doc = match client.get(&history_url(client, cursor, page)).await {
         Ok(doc) => doc,
         Err(GoogleError::Status {
             status: 404, body, ..
         }) => {
-            return Err(GoogleError::history_expired(body));
+            return Err(GoogleError::history_expired(body.as_str()));
         }
         Err(other) => return Err(other),
     };
@@ -272,7 +222,7 @@ pub(crate) async fn delta_page(
     let Fetched {
         messages: mut changed,
         stopped,
-    } = get_messages(client, history.refetch).await;
+    } = get_messages(client, history.refetch, detail).await;
     if let Some(err) = stopped {
         return Err(err);
     }
@@ -432,8 +382,9 @@ fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
     )
 }
 
-/// The `messages.list` URL for `size` ids a page: a continuation `pageToken`, else the first
-/// page, optionally windowed by an `after:<epoch>` floor.
+/// The `messages.list` URL for `size` ids a page of `listing`: a continuation `pageToken`, else
+/// the first page, one label alone (`labelIds`) where the listing names one, and its days as
+/// `after:<epoch>` and `before:<epoch>`.
 ///
 /// `includeSpamTrash` is not optional here. `messages.list` omits both by default while
 /// `history.list` reports their label changes regardless — it takes no such flag — so
@@ -443,7 +394,7 @@ fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
 pub(crate) fn list_url(
     client: &GoogleClient,
     page: Option<&PageToken>,
-    floor: Option<CalendarDate>,
+    listing: &Listing,
     size: u16,
 ) -> String {
     use std::fmt::Write as _;
@@ -451,8 +402,15 @@ pub(crate) fn list_url(
     if let Some(page) = page {
         let _ = write!(url, "&pageToken={}", encode_query_value(page.as_str()));
     }
-    if let Some(epoch) = floor.and_then(midnight_epoch) {
-        let _ = write!(url, "&q=after:{epoch}");
+    if let Some(label) = &listing.label {
+        let _ = write!(url, "&labelIds={}", encode_query_value(label));
+    }
+    let days: Vec<String> = [("after", listing.after), ("before", listing.before)]
+        .into_iter()
+        .filter_map(|(bound, day)| Some(format!("{bound}:{}", midnight_epoch(day?)?)))
+        .collect();
+    if !days.is_empty() {
+        let _ = write!(url, "&q={}", days.join("%20"));
     }
     client.url(&url)
 }
@@ -470,7 +428,7 @@ fn history_url(client: &GoogleClient, cursor: &SyncState, page: Option<&PageToke
     client.url(&url)
 }
 
-/// The Unix-epoch seconds for `date` at 00:00:00 UTC (the `q: after:` window bound).
+/// The Unix-epoch seconds for `date` at 00:00:00 UTC (a `q: after:` or `before:` bound).
 fn midnight_epoch(date: CalendarDate) -> Option<i64> {
     let month = time::Month::try_from(date.month()).ok()?;
     let day = time::Date::from_calendar_date(date.year(), month, date.day()).ok()?;

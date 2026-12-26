@@ -16,7 +16,7 @@ use engine_core::{
     calendar::{Calendar, Event, Frequency, Recurrence, RecurrenceBound, RecurrenceRule},
     error::FailureClass,
     ids::{CalendarId, EventId, MailboxId, MessageId, MessageIdHeader, ProviderKey, Uid},
-    mail::{EmailAddress, MailStateChange, Mailbox, MailboxRole, Message},
+    mail::{EmailAddress, Keyword, MailStateChange, Mailbox, MailboxRole, Message},
     membership::Memberships,
     raw::RawIcal,
     sync::{JmapDataType, SyncScope, SyncState, SyncUpdate, SyncWindow},
@@ -25,11 +25,11 @@ use engine_core::{
     write::{IdempotencyKey, PendingOp, PendingOpKind, PendingOutcome, ResourceKey},
 };
 use engine_provider::{
-    CalendarListing, CalendarWrites, Capabilities, ConnectionInfo, Draft, EmailChunk, EmailStream,
-    EventDeletion, EventDraft, EventEdit, EventPatch, EventRsvp, EventWrite, EventWriteReceipt,
-    MailEdit, MailEditReceipt, MessageReport, OverrideSurvival, PatchTarget, Provider,
-    ProviderError, ProviderResult, ReportReceipt, ReportVerdict, RsvpResponse, ScopeSync,
-    SubmissionReceipt, WriteGuard,
+    CalendarListing, CalendarSync, CalendarWrites, Capabilities, ConnectionInfo, Draft,
+    DraftReceipt, EmailChunk, EmailStream, EventDeletion, EventDraft, EventEdit, EventPatch,
+    EventRsvp, EventWrite, EventWriteReceipt, MailEdit, MailEditReceipt, MessageReport,
+    OverrideSurvival, PatchTarget, Provider, ProviderError, ProviderResult, ReportReceipt,
+    ReportVerdict, RsvpResponse, ScopeSync, SubmissionReceipt, WriteGuard,
 };
 use engine_recurrence::Horizon;
 use engine_store::{
@@ -45,29 +45,55 @@ use super::{
     sync_mail,
 };
 
+#[macro_use]
+mod reads_through;
+
+mod arrival;
+pub(super) mod before_claim;
+mod calendar_expansion_wait;
 mod calendar_fanout;
+mod calendar_reach;
 mod calendar_sync;
 mod calendar_write;
 mod contact_sync;
+mod draft_keywords;
 mod drafts;
 pub(super) mod drain;
 mod durable_send;
 mod fake_provider;
+mod feed_broken_off;
+mod feed_fake;
+mod feed_pass;
+mod interrupted_edit;
+mod label_edit;
 mod long_pass;
 mod mail_account;
 mod mail_edit;
 mod mail_sync;
 mod mailbox_edit;
+mod mailbox_windows;
+mod mailbox_windows_account;
+mod order;
+mod pass_end;
 mod queued_edits;
 mod reconcile_state;
+mod replaced;
 mod sent_copy;
+mod sent_copy_keywords;
+mod sent_copy_stored;
 mod state_change;
 mod streaming;
 mod streaming_resume;
 mod submit;
+mod turns;
 mod unconfirmed_write;
+mod unknown_edit;
 mod unrecordable;
 mod vanished;
+mod widening;
+mod widening_arrival;
+mod widening_fake;
+mod widening_reopen;
 mod window_change;
 
 /// A way the fake provider can fail, so a test can drive one failure path without the
@@ -86,12 +112,17 @@ enum Fault {
     ThrottledEdit,
     /// The send is lost *after* `DATA` — the ambiguous, unretryable case.
     AmbiguousSubmit,
+    /// The send is handed over, and the attempt then never returns: a process that ends there.
+    HangingSubmit,
     /// Every write's revision guard is refused (a CalDAV `412`, a JMAP `stateMismatch`).
     WriteGuard,
     /// The calendar-container fetch fails — so a pass that touches the container scope
     /// cannot succeed, and one that is events-only cannot notice.
     CalendarFetch,
 }
+
+/// What [`FakeMail`] saw of one draft save: its `Message-ID` and the keywords it asked for.
+type DraftPutSeen = (String, BTreeSet<Keyword>);
 
 /// A configurable in-memory mail provider: a snapshot on first sync, an empty
 /// delta once a cursor exists.
@@ -123,11 +154,13 @@ struct FakeMail {
     failing_sends: Mutex<u32>,
     /// Draft saves left to refuse, for the same reason.
     failing_drafts: Mutex<u32>,
-    /// The `Message-ID` of every draft save that reached the provider, so a test can
-    /// count the writes a queue of saves actually cost.
-    draft_puts: Arc<Mutex<Vec<String>>>,
+    /// The `Message-ID` of every draft save that reached the provider, with the keywords it
+    /// asked for, so a test can count the writes a queue of saves actually cost.
+    draft_puts: Arc<Mutex<Vec<DraftPutSeen>>>,
     /// Every draft removal that reached the provider.
     draft_deletes: Arc<Mutex<Vec<ProviderKey>>>,
+    /// Every mail edit that took effect at the provider.
+    edits: Mutex<Vec<MailEdit>>,
 }
 
 impl FakeMail {
@@ -154,12 +187,19 @@ impl FakeMail {
             failing_drafts: Mutex::new(0),
             draft_puts: Arc::new(Mutex::new(Vec::new())),
             draft_deletes: Arc::new(Mutex::new(Vec::new())),
+            edits: Mutex::default(),
         }
     }
 
     /// Refuses the next `n` draft calls, so a test can queue a save with no network.
     fn failing_drafts(mut self, n: u32) -> Self {
         self.failing_drafts = Mutex::new(n);
+        self
+    }
+
+    /// Keeps the keywords a draft save asks for.
+    fn keeping_draft_keywords(mut self) -> Self {
+        self.caps = self.caps.with_draft_keywords();
         self
     }
 
@@ -179,6 +219,16 @@ impl FakeMail {
             .state_delta
             .lock()
             .expect("keyword delta mutex poisoned") = changes;
+        self
+    }
+
+    /// Keeps a draft's sent-copy keywords after the send rather than within it: the shape of an
+    /// adapter whose server files the copy on its own a moment later.
+    fn keeping_keywords_after_the_send(mut self) -> Self {
+        self.caps = self
+            .caps
+            .with_sent_copy_keywords()
+            .with_sent_copy_keywords_deferred();
         self
     }
 

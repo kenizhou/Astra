@@ -47,12 +47,21 @@ impl SyncTiming {
 }
 
 /// One folder's outcome within an account pass.
+///
+/// `#[non_exhaustive]`: the engine builds these, and a field added to say more about a folder's
+/// pass is not a breaking change for a host that reads them.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FolderSync {
     /// The folder's mail scope.
     pub scope: SyncScope,
     /// What it applied, or why it did not.
     pub result: Result<SyncApplied, SyncError>,
+    /// Whether the folder's stored mail now reaches as far back as the window this pass asked
+    /// for. `true` once a pass has ended under it: a delta, a fresh pass, or a widening whose
+    /// bands all ended in this pass. `false` when the pass ended first, with an error, or fenced
+    /// off by another pass with a widening still to finish: a later pass continues it.
+    pub reached_window: bool,
     /// Wall time for this folder alone. Folders overlap, so these do **not** sum to the pass.
     pub elapsed: Duration,
     /// Where that time went — network, projection, store.
@@ -65,6 +74,7 @@ pub struct FolderSync {
 /// folder busy, one refused, the rest fine — and collapsing that into a single `Err` throws away
 /// exactly what a caller needs to tell an outage from an expired sign-in from a concurrent pass.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct MailSyncReport {
     /// The account-level **store** steps: the thread-index repair, the recipient backfill and the
     /// coverage record.
@@ -73,6 +83,12 @@ pub struct MailSyncReport {
     /// the account being unreachable. That distinction is the whole reason it is its own field: a
     /// broken store that reports itself as an outage sends the user to check their wifi.
     pub account_steps: Result<(), SyncError>,
+    /// Reading the account's list of labels into the store, where the account keeps one
+    /// ([`LabelSupport::listed`](engine_core::mail::LabelSupport::listed)); `Ok` where it keeps
+    /// none. The pass carries on past a failure, and the stored list stays as it was until the
+    /// next pass reads it. A [`SyncError::Provider`] is the account not answering, a
+    /// [`SyncError::Store`] the list not being stored.
+    pub labels: Result<(), SyncError>,
     /// The folder-list (container) sync, or `None` when this pass never looked at it — which is
     /// what [`refresh_folders`](crate::refresh_folders) does.
     ///
@@ -115,6 +131,7 @@ impl MailSyncReport {
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.account_steps.is_ok()
+            && self.labels.is_ok()
             && self.mailboxes.as_ref().is_none_or(Result::is_ok)
             && self.folders.iter().all(|f| f.result.is_ok())
     }
@@ -125,6 +142,7 @@ impl MailSyncReport {
         self.account_steps
             .as_ref()
             .err()
+            .or_else(|| self.labels.as_ref().err())
             .or_else(|| self.mailboxes.as_ref().and_then(|r| r.as_ref().err()))
             .or_else(|| self.folders.iter().find_map(|f| f.result.as_ref().err()))
     }
@@ -169,6 +187,7 @@ mod tests {
 
     fn folder(mailbox: &str, result: Result<SyncApplied, SyncError>) -> FolderSync {
         FolderSync {
+            reached_window: result.is_ok(),
             scope: scope(mailbox),
             result,
             elapsed: Duration::ZERO,
@@ -183,6 +202,7 @@ mod tests {
     ) -> MailSyncReport {
         MailSyncReport {
             account_steps,
+            labels: Ok(()),
             mailboxes,
             folders,
             elapsed: Duration::ZERO,

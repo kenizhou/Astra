@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use engine_core::{
     calendar::{
         Calendar, DetectionSources, Event, EventStatus, FreeBusyStatus, Frequency, Location, NDay,
-        Participant, ParticipantRole, ParticipationStatus, Privacy, Recurrence, RecurrenceBound,
-        RecurrenceOverride, RecurrenceRule, Weekday, add_detected,
+        Participant, ParticipantKind, ParticipantRole, ParticipationStatus, Privacy, Recurrence,
+        RecurrenceBound, RecurrenceOverride, RecurrenceRule, Weekday, add_detected,
     },
     ids::{CalendarId, EventId, Uid},
     membership::Memberships,
@@ -49,6 +49,11 @@ pub(crate) fn calendar_from_json(value: &Value) -> Result<Calendar, JmapError> {
     }
     if let Some(subscribed) = value.get("isSubscribed").and_then(Value::as_bool) {
         calendar.is_subscribed = subscribed;
+    }
+    // `isVisible` is whether the calendar's events are shown now, which the user
+    // chooses apart from `isSubscribed`.
+    if let Some(visible) = value.get("isVisible").and_then(Value::as_bool) {
+        calendar.is_visible = Some(visible);
     }
     if let Some(default) = value.get("isDefault").and_then(Value::as_bool) {
         calendar.is_default = default;
@@ -287,9 +292,9 @@ fn parse_overrides(
         return Ok(overrides);
     };
     for (recurrence_id, patch) in entries {
-        let rid: LocalDateTime = recurrence_id.parse().map_err(|e| {
-            JmapError::protocol(format!("bad recurrence id {recurrence_id:?}: {e}"))
-        })?;
+        let rid: LocalDateTime = recurrence_id
+            .parse()
+            .map_err(|e| JmapError::protocol(format!("bad recurrence id: {e}")))?;
         let over = if patch.get("excluded").and_then(Value::as_bool) == Some(true) {
             RecurrenceOverride::Excluded
         } else {
@@ -369,7 +374,7 @@ fn participant_from_json(participant: &Value) -> Participant {
         // A cal-address URI ("mailto:alice@…") in either JSCalendar version; store the
         // bare address as the reconciliation key.
         email: participant_address(participant).map(engine_core::scheduling::normalize_address),
-        kind: None,
+        kind: opt_str(participant, "kind").map(ParticipantKind::from_wire),
         roles,
         participation_status,
         expect_reply: participant
@@ -478,3 +483,7 @@ fn str_list(value: &Value, key: &str) -> Vec<String> {
 #[cfg(test)]
 #[path = "calendar_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "calendar_visibility_tests.rs"]
+mod visibility_tests;

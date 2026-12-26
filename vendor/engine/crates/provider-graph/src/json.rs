@@ -10,7 +10,7 @@ pub(crate) fn req_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, GraphE
     value
         .get(key)
         .and_then(Value::as_str)
-        .ok_or_else(|| GraphError::protocol(format!("missing string field {key:?}")))
+        .ok_or_else(|| GraphError::protocol(format!("missing string field {key}")))
 }
 
 /// An optional string field (absent for JSON `null` or a missing key).
@@ -30,8 +30,14 @@ pub(crate) fn datetime(value: &Value, key: &str) -> Result<Option<UtcDateTime>, 
         Some(raw) => raw
             .parse::<UtcDateTime>()
             .map(Some)
-            .map_err(|e| GraphError::protocol(format!("bad {key} datetime {raw:?}: {e}"))),
+            .map_err(|e| GraphError::protocol(format!("bad {key} datetime: {e}"))),
     }
+}
+
+/// An instant a message is described by, or `None` where it is absent or cannot be read: one date
+/// must not fail the page it came on, whose folder would then stop syncing at that message.
+pub(crate) fn instant(value: &Value, key: &str) -> Option<UtcDateTime> {
+    opt_str(value, key).and_then(|raw| UtcDateTime::parse_rfc3339(raw).ok())
 }
 
 /// Wraps an id-construction result, naming the field on failure.

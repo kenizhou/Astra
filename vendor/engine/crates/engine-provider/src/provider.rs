@@ -2,25 +2,21 @@
 
 use async_trait::async_trait;
 use engine_core::{
-    calendar::Event,
-    ids::{AccountId, CalendarId, ProviderKey},
-    mail::{Mailbox, Message},
+    ids::{AccountId, ProviderKey},
+    mail::{Mailbox, Message, MessageMetadata},
     raw::RawMime,
-    sync::{JmapDataType, SyncScope, SyncState, SyncWindow},
+    sync::{JmapDataType, MailboxWindows, SyncScope, SyncState, SyncWindow, Widening},
 };
 
 use crate::{
-    CalendarListing, CalendarWrites, ConnectionInfo, DEFAULT_DRAIN_PAGE, Draft, EmailStream,
-    HandOver, MailEdit, MailEditReceipt, MailboxWrites, MessageReport, ProviderError,
-    ProviderResult, ReportReceipt, ScopeSync, SenderIdentity, SenderIdentityId, SharedAccount,
-    SourceStream, SubmissionReceipt, error::unsupported,
+    CalendarSync, CalendarWrites, ConnectionInfo, Draft, DraftReceipt, EmailStream, HandOver,
+    MailEdit, MailEditReceipt, MailboxWrites, MessageReport, ProviderError, ProviderResult,
+    ReportReceipt, ScopeSync, SenderIdentity, SenderIdentityId, SharedAccount, SourceStream,
+    SubmissionReceipt, error::unsupported, sync::jmap_scope,
 };
 // Named only by intra-doc links, which rustdoc resolves against this module's scope.
 #[allow(unused_imports, reason = "named by intra-doc links only")]
-use crate::{
-    Capabilities, EmailChunk, IdentityControls, PageToken, PassMode, ReportControls, RsvpControls,
-    SharedAccounts,
-};
+use crate::{Capabilities, EmailChunk, IdentityControls, PassMode, ReportControls, SharedAccounts};
 
 /// A read/sync provider adapter for one account's mail, calendar and submission.
 ///
@@ -29,9 +25,10 @@ use crate::{
 /// [`ScopeSync`]. The matching `*_scope` accessor names the [`SyncScope`] the
 /// orchestrator claims and applies under, so callers do not hard-code a provider's
 /// scope granularity. Adapters own protocol pagination, batching, retries, and
-/// quirks; the store owns atomic application.
+/// quirks; the store owns atomic application. A write that failed after the server may have made it
+/// answers [`ProviderError::needs_confirmation`], never a retryable class.
 #[async_trait]
-pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
+pub trait Provider: CalendarSync + CalendarWrites + MailboxWrites + Send + Sync {
     /// Everything this adapter learned about its connection once it was established:
     /// the data domains it can serve ([`ConnectionInfo::capabilities`]) and the
     /// transport versions the server negotiated.
@@ -46,19 +43,13 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
     /// a different granularity (IMAP) override it. A calendar-only provider never
     /// has this consulted (its [`Capabilities::mail`] is false).
     fn mailbox_scope(&self, account: &AccountId) -> SyncScope {
-        SyncScope::JmapType {
-            account: account.clone(),
-            data_type: JmapDataType::Mailbox,
-        }
+        jmap_scope(account, JmapDataType::Mailbox)
     }
 
     /// The scope the account's mail objects sync under. Defaults to the JMAP
     /// `(account, Email)` scope; non-JMAP mail providers override.
     fn email_scope(&self, account: &AccountId) -> SyncScope {
-        SyncScope::JmapType {
-            account: account.clone(),
-            data_type: JmapDataType::Email,
-        }
+        jmap_scope(account, JmapDataType::Email)
     }
 
     /// Fetches the account's mail collections since `cursor` (a full snapshot when
@@ -94,23 +85,11 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
         SyncWindow::full()
     }
 
-    /// Streams one email sync pass since `cursor`, bounded by `window`, as
-    /// incremental [`EmailChunk`]s — the paged primitive every mail adapter
-    /// implements.
-    ///
-    /// The two knobs it separates (`store-and-sync.md`):
-    /// - `fetch_batch` bounds each **network round trip** (an IMAP `UID FETCH` window, a JMAP
-    ///   `Email/get` page, a Graph `$top`); `0` means the adapter's protocol maximum.
-    /// - `chunk_size` bounds how many messages accumulate before a chunk is **yielded** — the
-    ///   streaming granularity a host commits and renders; `0` means one chunk per batch.
-    ///
-    /// A large `fetch_batch` with a small `chunk_size` gives *both* few round trips
-    /// *and* row-as-it-arrives commits. The returned [`EmailStream`] borrows `self`
-    /// and the arguments; the adapter's fetch advances only as the stream is polled
-    /// (backpressure). Each chunk carries a [`PassMode`] and an optional
-    /// [`advance_to`](EmailChunk::advance_to) checkpoint telling the orchestrator
-    /// how to apply and how far to advance the cursor, so a killed cold sync resumes
-    /// (`store-and-sync.md`).
+    /// Streams one email sync pass since `cursor`, bounded by `window` (the account's window
+    /// with any mailbox held further back), as incremental [`EmailChunk`]s — the paged
+    /// primitive every mail adapter implements. [`EmailStream`] states the contract: what the
+    /// window bounds, the `fetch_batch` and `chunk_size` knobs, and how each chunk's
+    /// [`PassMode`] and [`advance_to`](EmailChunk::advance_to) are applied.
     ///
     /// Mail providers ([`Capabilities::mail`]) override this; the default yields a
     /// single classified `Err`, so a capability-checking caller never relies on it.
@@ -118,25 +97,47 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
         &'a self,
         account: &'a AccountId,
         cursor: Option<&'a SyncState>,
-        window: SyncWindow,
+        window: MailboxWindows,
         fetch_batch: usize,
         chunk_size: usize,
     ) -> EmailStream<'a> {
         let _ = (account, cursor, window, fetch_batch, chunk_size);
-        Box::pin(futures_util::stream::once(async {
-            Err(unsupported("mail sync"))
-        }))
+        crate::stream::unsupported_stream()
+    }
+
+    /// The switch of how this adapter's mail is synced. `Some`: the sync layer reads it through
+    /// this feed, if its guarantee proves absence; else by [`stream_email`](Self::stream_email).
+    ///
+    /// The feed offers the [`email_scope`](Self::email_scope) at `RAW_STATE_FEED`: its cursors are
+    /// those `stream_email` takes and returns, so either continues where the other stopped, inside
+    /// a delta too. An older release may take the end of one so resumed for whole (`providers.md`).
+    fn mail_feed(&self, account: &AccountId) -> Option<Box<dyn crate::MailFeed + '_>> {
+        let _ = account;
+        None
+    }
+
+    /// Streams what `widening` newly admits for this scope, keeping `cursor`: called after a
+    /// delta when the depth the cursor covers ([`Widening::from`]) falls short of the depth asked
+    /// ([`Widening::to`]). [`EmailStream`] states the contract ("Widening").
+    ///
+    /// The default reopens, which is correct for every adapter.
+    fn widen_email<'a>(
+        &'a self,
+        account: &'a AccountId,
+        cursor: &'a SyncState,
+        widening: &'a Widening,
+        fetch_batch: usize,
+        chunk_size: usize,
+    ) -> EmailStream<'a> {
+        crate::stream::reopen(self, account, cursor, widening, fetch_batch, chunk_size)
     }
 
     /// Fetches the account's mail objects since `cursor` as a single combined
     /// update (a full snapshot when `cursor` is `None`, or when the provider can
     /// no longer compute a delta — JMAP `cannotCalculateChanges`).
     ///
-    /// This default **drains** [`Provider::stream_email`] into one [`ScopeSync`], so
-    /// adapters implement only the streaming primitive. Callers that want a
-    /// responsive, incrementally-applied sync drive [`Provider::stream_email`]
-    /// directly (see `engine-sync`'s streaming loop) rather than this whole-scope
-    /// convenience. It fetches under [`Provider::default_sync_window`].
+    /// This default **drains** [`Provider::stream_email`] into one [`ScopeSync`] under
+    /// [`Provider::default_sync_window`], so adapters implement only the streaming primitive.
     ///
     /// # Errors
     ///
@@ -147,14 +148,7 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
         account: &AccountId,
         cursor: Option<&SyncState>,
     ) -> ProviderResult<ScopeSync<Message>> {
-        crate::stream::drain_email(self.stream_email(
-            account,
-            cursor,
-            self.default_sync_window(),
-            DEFAULT_DRAIN_PAGE,
-            0,
-        ))
-        .await
+        crate::stream::drain_whole(self, account, cursor).await
     }
 
     /// Sends `draft`: creates the message and submits it, filing the sent copy.
@@ -169,8 +163,8 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
     /// an interrupted send is retried or must be confirmed turns on that record, so marking
     /// late can send a message twice, and marking early only asks the user about one that had
     /// not gone. After the commit, an error is a definitive refusal only when the server
-    /// answered one; a reply that never came, or a connection lost before it, is
-    /// [`ProviderError::needs_confirmation`].
+    /// stated one; a reply that never came or cannot be read, a connection lost before it, or an
+    /// HTTP `5xx` that states no refusal is [`ProviderError::needs_confirmation`].
     ///
     /// # Errors
     ///
@@ -211,22 +205,15 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
         ))
     }
 
-    /// Stores `draft` in the account's Drafts folder, returning the key of the stored
-    /// message. `replacing` names the draft this one supersedes: the same composition,
-    /// saved again.
+    /// Stores `draft` in the account's Drafts folder, carrying `metadata`, and answers with
+    /// the key of the stored message and what of `metadata` it carries ([`DraftReceipt`]).
+    /// `replacing` names the draft this one supersedes: the same composition, saved again.
+    /// `metadata` is the whole of what the stored draft should carry, so a re-save without a
+    /// keyword takes it off.
     ///
-    /// **The returned key is the one to keep, and it need not be `replacing`.** A
-    /// transport whose stored messages are immutable writes a new one and removes the
-    /// old, so the key moves (IMAP `APPEND` then delete, JMAP `Email/set` create then
-    /// destroy, Graph `POST` then delete); one with a draft object of its own rewrites
-    /// it and returns the key it was given (Gmail `drafts.update`). A caller stores
-    /// whatever comes back rather than assuming either, which is the whole reason this
-    /// is one verb.
-    ///
-    /// Replacing is not atomic everywhere: where the old message has to be removed
-    /// separately, a failure between the two leaves both, and the next Drafts sync is
-    /// what the user sees. That is a duplicate draft, never a lost one, which is the
-    /// right way round for a message nobody has sent.
+    /// **The returned key is the one to keep, and it need not be `replacing`**: why it moves on
+    /// some transports and not on others, and what a replace that fails halfway leaves, is
+    /// [`DraftReceipt`]'s to say.
     ///
     /// Providers advertising [`Capabilities::mail_drafts`] override this; the default
     /// rejects, so a capability-checking caller never relies on it. The write is
@@ -242,18 +229,17 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
         account: &AccountId,
         draft: &Draft,
         replacing: Option<&ProviderKey>,
-    ) -> ProviderResult<ProviderKey> {
-        let _ = (account, draft, replacing);
+        metadata: &MessageMetadata,
+    ) -> ProviderResult<DraftReceipt> {
+        let _ = (account, draft, replacing, metadata);
         Err(unsupported("mail drafts"))
     }
 
     /// Removes a stored draft: the user discarded it, or it has been sent and the copy
     /// in Drafts would otherwise linger.
     ///
-    /// **Implementations must treat an absent draft as success.** It sits behind a
-    /// retryable op, so it will be called again on a draft the first call removed, and
-    /// "no such message" is the state the caller asked for. An adapter that reported it
-    /// as a failure would park the op and retry forever.
+    /// **Implementations must treat an absent draft as success.** "No such message" is the
+    /// state the caller asked for, whoever removed it.
     ///
     /// # Errors
     ///
@@ -299,8 +285,8 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
     /// default rejects, so a capability-checking caller never relies on it.
     /// `message` carries everything an adapter needs to address the fetch: its
     /// [`id`](engine_core::mail::Message::id) key (the IMAP `(mailbox, UIDVALIDITY,
-    /// UID)`) and its [`blob_id`](engine_core::mail::Message::blob_id) (a JMAP/Graph
-    /// download handle).
+    /// UID)`; Graph's and Gmail's message id) and its
+    /// [`blob_id`](engine_core::mail::Message::blob_id) (a JMAP download handle).
     ///
     /// # Errors
     ///
@@ -325,14 +311,18 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
     ///
     /// A transport that can carry several sources in one request overrides this and reports
     /// how many in [`ConnectionInfo::sources_per_request`]. The default fetches them one after
-    /// another through [`fetch_message_source`](Self::fetch_message_source), so a caller may
-    /// use this whatever the adapter.
+    /// another through [`fetch_message_source`](Self::fetch_message_source).
     fn fetch_message_sources<'a>(
         &'a self,
         account: &'a AccountId,
         messages: &'a [Message],
     ) -> SourceStream<'a> {
         crate::sources::one_at_a_time(self, account, messages)
+    }
+
+    /// This adapter as a [`MessageRebuilder`](crate::MessageRebuilder), or `None` (the default).
+    fn message_rebuilder(&self) -> Option<&dyn crate::MessageRebuilder> {
+        None
     }
 
     /// Reports `report.target` to the provider as junk, not junk, or phishing.
@@ -393,12 +383,10 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a classified [`ProviderError`].
-    /// [`FailureClass::Permanent`](engine_core::error::FailureClass::Permanent) when the
-    /// server refuses the change outright — a JMAP server that does not implement
-    /// `Identity/set`, or a token without the scope the settings API needs. Neither is
-    /// visible in the capability, which says which door exists and never that it opens
-    /// (`crate::identity`).
+    /// [`FailureClass::Permanent`](engine_core::error::FailureClass::Permanent) when the server
+    /// refuses the change outright: a JMAP server without `Identity/set`, or a token without the
+    /// scope the settings API needs. Neither shows in the capability, which says which door
+    /// exists and never that it opens (`crate::identity`).
     async fn set_sender_name(
         &self,
         account: &AccountId,
@@ -436,65 +424,77 @@ pub trait Provider: CalendarWrites + MailboxWrites + Send + Sync {
         crate::shared::resolve_by_listing(self, address).await
     }
 
-    /// The scope the account's calendars sync under. Defaults to the JMAP
-    /// `(account, Calendar)` scope; non-JMAP providers override.
-    fn calendar_scope(&self, account: &AccountId) -> SyncScope {
-        SyncScope::JmapType {
-            account: account.clone(),
-            data_type: JmapDataType::Calendar,
-        }
+    /// This adapter as a [`MailImporter`](crate::import::MailImporter), or `None` where it
+    /// cannot import (the default).
+    ///
+    /// An adapter that implements it answers `Some(self)`: a capability is an accessor that
+    /// defaults to `None`, not a flag beside a method that rejects, so the answer and the means
+    /// to act on it are one value.
+    #[cfg(feature = "import")]
+    fn mail_importer(&self) -> Option<&dyn crate::import::MailImporter> {
+        None
     }
 
-    /// The scope `calendar`'s events sync under.
-    ///
-    /// One provider serves every calendar of the account it signed in to, so this is asked per
-    /// calendar. Where the protocol's event delta is per calendar (CalDAV, Graph, Google) each
-    /// calendar has a scope of its own; where it is account-wide (JMAP's `CalendarEvent` state)
-    /// every calendar answers the **same** scope, and the account's events sync once under it.
-    /// Defaults to that JMAP scope; non-JMAP providers override.
-    fn event_scope(&self, account: &AccountId, calendar: &CalendarId) -> SyncScope {
-        let _ = calendar;
-        SyncScope::JmapType {
-            account: account.clone(),
-            data_type: JmapDataType::CalendarEvent,
-        }
+    /// This adapter as a [`Vacation`](crate::Vacation), the out-of-office reply, or `None` where
+    /// the adapter cannot reach one (the default). `Some` says the transport has the setting,
+    /// not that the credential may use it: [`Vacation`](crate::Vacation) says what is refused.
+    fn vacation(&self) -> Option<&dyn crate::Vacation> {
+        None
     }
 
-    /// Fetches the account's calendar collections since `cursor`. Providers
-    /// advertising [`Capabilities::calendars`] override this.
-    ///
-    /// # Errors
-    ///
-    /// Returns a classified [`ProviderError`]; the default returns
-    /// [`FailureClass::InvalidState`](engine_core::error::FailureClass::InvalidState).
-    async fn sync_calendars(
-        &self,
-        account: &AccountId,
-        cursor: Option<&SyncState>,
-    ) -> ProviderResult<CalendarListing> {
-        let _ = (account, cursor);
-        Err(unsupported("calendar sync"))
+    /// This adapter as a [`FreeBusy`](crate::FreeBusy), or `None` where it cannot ask (the
+    /// default).
+    fn free_busy(&self) -> Option<&dyn crate::FreeBusy> {
+        None
     }
 
-    /// Fetches the events of the scope [`event_scope`](Self::event_scope) names for `calendar`,
-    /// since `cursor`. Where several calendars share one scope, any of them answers for all.
-    /// Providers advertising [`Capabilities::calendars`] override this.
-    ///
-    /// # Errors
-    ///
-    /// Returns a classified [`ProviderError`]; the default returns
-    /// [`FailureClass::InvalidState`](engine_core::error::FailureClass::InvalidState).
-    async fn sync_events(
-        &self,
-        account: &AccountId,
-        calendar: &CalendarId,
-        cursor: Option<&SyncState>,
-    ) -> ProviderResult<ScopeSync<Event>> {
-        let _ = (account, calendar, cursor);
-        Err(unsupported("calendar sync"))
+    /// This adapter as [`Rooms`](crate::Rooms), the rooms an account can book, or `None`.
+    fn rooms(&self) -> Option<&dyn crate::Rooms> {
+        None
+    }
+
+    /// This adapter as [`MailRules`](crate::MailRules), the account's mail rules, or `None` where
+    /// the account has none the adapter can reach (the default), as for
+    /// [`vacation`](Self::vacation): on Graph `Some`, a missing permission showing as a
+    /// `Permanent` refusal of the first read; on IMAP `Some` while its service is being probed.
+    fn mail_rules(&self) -> Option<&dyn crate::MailRules> {
+        None
+    }
+
+    /// This adapter as [`MailLabels`](crate::MailLabels), or `None` without labels (the default).
+    fn mail_labels(&self) -> Option<&dyn crate::MailLabels> {
+        None
+    }
+
+    /// This adapter as a [`RulesImporter`](crate::import::RulesImporter), importing mail rules and
+    /// the out-of-office reply, or `None` where the account has no rules it can write (the
+    /// default), as for [`mail_rules`](Self::mail_rules).
+    #[cfg(feature = "import")]
+    fn rules_importer(&self) -> Option<&dyn crate::import::RulesImporter> {
+        None
+    }
+
+    /// This adapter as a [`CalendarImporter`](crate::import::CalendarImporter), or `None` where
+    /// it cannot import events (the default), as for [`mail_importer`](Self::mail_importer).
+    #[cfg(feature = "import")]
+    fn calendar_importer(&self) -> Option<&dyn crate::import::CalendarImporter> {
+        None
+    }
+
+    /// This adapter as a [`CalendarCollections`](crate::CalendarCollections), or `None` where it
+    /// cannot create calendars (the default).
+    fn calendar_collections(&self) -> Option<&dyn crate::CalendarCollections> {
+        None
+    }
+
+    /// This adapter as a [`ContactImporter`](crate::import::ContactImporter), or `None`.
+    #[cfg(feature = "import")]
+    fn contact_importer(&self) -> Option<&dyn crate::import::ContactImporter> {
+        None
+    }
+
+    /// This adapter as an [`AddressBookCollections`](crate::AddressBookCollections), or `None`.
+    fn address_book_collections(&self) -> Option<&dyn crate::AddressBookCollections> {
+        None
     }
 }
-
-#[cfg(test)]
-#[path = "draft_tests.rs"]
-mod draft_tests;

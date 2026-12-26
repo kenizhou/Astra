@@ -1,5 +1,7 @@
 //! Schema steps that add a column to `sync_scope`: facts about what one scope's rows currently
-//! are, written under that scope's lease. v6, the expansion window; v19, the collection tag.
+//! are, written under that scope's lease. v6, the expansion window; v19, the collection tag;
+//! v23, the fetch window; v25, the tzdata release of the expansion window. v26 adds no column: it
+//! is the scope-keyed rewrite of DAV hrefs, which lives beside them.
 
 /// Migration v6: the per-scope **expansion window** — the horizon an event scope's
 /// occurrence rows are materialized over, and the zone they were resolved through.
@@ -24,3 +26,32 @@ ALTER TABLE sync_scope ADD COLUMN expansion_zone TEXT;
 pub(crate) const V19: &str = "\
 ALTER TABLE sync_scope ADD COLUMN collection_tag TEXT;
 ";
+
+/// Migration v23: the per-scope **fetch window**, the date range a windowed event scope's cursor
+/// was opened over (`ApplyBatch::fetch_window`).
+///
+/// Nullable, and set only for the event scopes of a transport that fetches a calendar inside a
+/// window (Graph's `calendarView`, Google's `timeMin`/`timeMax`). A host asking for a range inside
+/// it is answered from the store; one reaching past it reopens the cursor over the union.
+pub(crate) const V23: &str = "\
+ALTER TABLE sync_scope ADD COLUMN fetch_start TEXT;
+ALTER TABLE sync_scope ADD COLUMN fetch_end   TEXT;
+";
+
+/// Migration v25: the tzdata release an event scope's **expansion window** was expanded under
+/// (`ExpansionWindow::tzdata`).
+///
+/// A new release can move an instant while the horizon and zone stay put, and the window was
+/// the only thing that said whether a scope needed re-expanding, so a build on a new release
+/// found every scope "already expanded" and kept the old instants. Nullable: a window recorded
+/// before this step reads back with an empty release, which no build carries, so the next
+/// expansion redoes the scope once and records the release it used.
+pub(crate) const V25: &str = "\
+ALTER TABLE sync_scope ADD COLUMN expansion_tzdata TEXT;
+";
+
+/// Migration v26: one canonical spelling for every CalDAV and CardDAV href.
+///
+/// No DDL: the step rewrites keys and payloads in place, in the same transaction as the version
+/// bump ([`crate::dav_rekey`]).
+pub(crate) const V26: &str = "";

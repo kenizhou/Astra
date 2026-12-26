@@ -4,7 +4,7 @@
 //!
 //! Split from `sync_lifecycle.rs` to keep both inside the 500-line limit.
 
-use engine_api::{Engine, SearchDomain, TimeZoneId};
+use engine_api::{AccountId, Engine, SearchDomain, TimeZoneId};
 
 use super::*;
 
@@ -65,7 +65,13 @@ async fn forget_account_purges_the_account_and_a_re_add_starts_clean() {
         .await;
     let zone = TimeZoneId::iana("Europe/Amsterdam").unwrap();
     engine
-        .sync_calendar(&FakeProvider::new(), &account(), horizon(), &zone)
+        .sync_calendar(
+            &FakeProvider::new(),
+            &account(),
+            horizon(),
+            &zone,
+            &engine_api::IgnoreCommits,
+        )
         .await
         .unwrap();
     assert_eq!(engine.messages(&account()).await.unwrap().len(), 2);
@@ -106,6 +112,49 @@ async fn forget_account_purges_the_account_and_a_re_add_starts_clean() {
         .await;
     assert_eq!(readd.upserted(), 2, "re-add re-snapshots from scratch");
     assert_eq!(engine.messages(&account()).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn forget_unlisted_accounts_purges_every_stored_account_outside_the_keep_set() {
+    let engine = Engine::open_in_memory().unwrap();
+    let kept = account();
+    let old = AccountId::try_from("acct-old-id").unwrap();
+    let older = AccountId::try_from("acct-older-id").unwrap();
+    for id in [&kept, &old, &older] {
+        engine
+            .sync_mail(
+                core::slice::from_ref(&FakeProvider::new()),
+                id,
+                plain(),
+                &quiet(),
+            )
+            .await;
+    }
+    assert_eq!(engine.stored_accounts().await.unwrap().len(), 3);
+
+    // An empty keep-set is refused and nothing is touched.
+    assert!(matches!(
+        engine.forget_unlisted_accounts(&[]).await,
+        Err(engine_api::ApiError::InvalidInput(_))
+    ));
+    assert_eq!(engine.stored_accounts().await.unwrap().len(), 3);
+
+    // A keep-set naming an account the store never held purges the rest, and says which.
+    let purged = engine
+        .forget_unlisted_accounts(&[kept.clone(), AccountId::try_from("never-synced").unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(purged, [old.clone(), older.clone()]);
+    assert_eq!(
+        engine.stored_accounts().await.unwrap(),
+        core::slice::from_ref(&kept)
+    );
+    assert_eq!(engine.messages(&kept).await.unwrap().len(), 2);
+    assert_eq!(engine.messages(&old).await.unwrap(), []);
+    assert_eq!(engine.messages(&older).await.unwrap(), []);
+
+    // Idempotent: nothing is left to purge.
+    assert_eq!(engine.forget_unlisted_accounts(&[kept]).await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -182,7 +231,7 @@ async fn a_delta_cannot_re_admit_mail_from_outside_the_window() {
         .sync_mail(
             core::slice::from_ref(&provider),
             &account(),
-            windowed,
+            windowed.clone(),
             &quiet(),
         )
         .await;
@@ -313,7 +362,13 @@ async fn sync_fake_mail(engine: &Engine) -> usize {
 async fn sync_fake_calendar(engine: &Engine) -> usize {
     let zone = TimeZoneId::iana("Europe/Amsterdam").unwrap();
     engine
-        .sync_calendar(&FakeProvider::new(), &account(), horizon(), &zone)
+        .sync_calendar(
+            &FakeProvider::new(),
+            &account(),
+            horizon(),
+            &zone,
+            &engine_api::IgnoreCommits,
+        )
         .await
         .unwrap()
         .events

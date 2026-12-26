@@ -3,7 +3,7 @@
 use engine_core::{
     ids::{AccountId, MailboxId, MessageIdHeader},
     mail::{EmailAddress, MailboxRole},
-    sync::{SyncScope, SyncWindow},
+    sync::{SyncScope, SyncUpdate, SyncWindow},
 };
 use engine_provider::{Draft, EmailChunk, Provider};
 use futures_util::StreamExt;
@@ -34,7 +34,7 @@ fn account() -> AccountId {
 
 /// Builds a provider bound to INBOX over a mock that has greeted and accepted login.
 async fn connected_provider(server: Vec<u8>) -> ImapProvider<MockStream> {
-    let (stream, _) = MockStream::new(server);
+    let (stream, _) = MockStream::recounting(server);
     let mut conn = Connection::open(stream).await.unwrap();
     conn.login("alice", "pw").await.unwrap();
     ImapProvider::with_connection(conn, MailboxId::try_from("INBOX").unwrap())
@@ -61,6 +61,14 @@ async fn scopes_are_imap_shaped() {
     assert!(provider.connection_info().capabilities.mail_writes());
     assert!(!provider.connection_info().capabilities.submission());
     assert!(!provider.connection_info().capabilities.sent_copy_keywords());
+    // A draft is an `APPEND`, so it needs no SMTP, and its keywords ride that `APPEND`.
+    assert!(provider.connection_info().capabilities.draft_keywords());
+    assert!(
+        provider
+            .connection_info()
+            .capabilities
+            .widens_mail_by_band()
+    );
     assert!(!provider.connection_info().capabilities.calendars());
     // This provider's connection never ran CAPABILITY negotiation, so push (IDLE) is
     // not advertised — it is gated on the server, like submission is on SMTP.
@@ -96,13 +104,15 @@ async fn idle_capability_reflects_a_post_auth_advertisement() {
 #[tokio::test]
 async fn edit_mail_marks_a_message_read_through_the_provider() {
     // The trait method is a thin lock-and-call into `mutate`: SELECT (UIDVALIDITY
-    // guard) then a silent STORE. The receipt carries the target key.
+    // guard), the question whether the message is there, then a silent STORE. The receipt carries
+    // the target key.
     let select = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] v\r\na2 OK [READ-WRITE] done\r\n";
     let (stream, recorded) = MockStream::new(script(&[
         GREETING,
         LOGIN_OK,
         select,
-        "a3 OK STORE done\r\n",
+        "* SEARCH 42\r\na3 OK SEARCH done\r\n",
+        "a4 OK STORE done\r\n",
     ]));
     let mut conn = Connection::open(stream).await.unwrap();
     conn.login("alice", "pw").await.unwrap();
@@ -121,7 +131,7 @@ async fn edit_mail_marks_a_message_read_through_the_provider() {
     let sent = written(&recorded);
     assert!(sent.contains("a2 SELECT \"INBOX\""), "{sent}");
     assert!(
-        sent.contains("a3 UID STORE 42 +FLAGS.SILENT (\\Seen)"),
+        sent.contains("a4 UID STORE 42 +FLAGS.SILENT (\\Seen)"),
         "{sent}"
     );
 }
@@ -169,7 +179,8 @@ async fn a_first_sync_streams_a_resumable_backfill() {
     let provider = connected_provider(script(&[GREETING, LOGIN_OK, select, fetch])).await;
 
     let account = account();
-    let mut stream = Box::pin(provider.stream_email(&account, None, SyncWindow::full(), 50, 0));
+    let mut stream =
+        Box::pin(provider.stream_email(&account, None, SyncWindow::full().into(), 50, 0));
     let mut chunks: Vec<EmailChunk> = Vec::new();
     while let Some(item) = stream.next().await {
         chunks.push(item.unwrap());
@@ -189,7 +200,7 @@ async fn a_first_sync_streams_a_resumable_backfill() {
     );
     let upserted: usize = chunks.iter().map(|c| c.changed.len()).sum();
     assert_eq!(upserted, 3);
-    assert_eq!(last.advance_to.as_ref().unwrap().as_str(), "v1000;n4;g1;r");
+    assert_eq!(last.advance_to.as_ref().unwrap().as_str(), "v1000;n4;g2;r");
 }
 
 #[tokio::test]
@@ -210,7 +221,41 @@ async fn the_drain_default_merges_a_first_sync_into_a_reconciling_snapshot() {
         sync.is_snapshot(),
         "a fresh backfill reconciles on completion"
     );
-    assert_eq!(sync.next_cursor.as_str(), "v1000;n4;g1;r");
+    assert_eq!(sync.next_cursor.as_str(), "v1000;n4;g2;r");
+}
+
+/// A synced message says it was sent when its `Date` header does and was received when the
+/// server stored it: the metadata fetch asks for ENVELOPE, whose first field is that header.
+#[tokio::test]
+async fn a_synced_message_is_sent_when_its_date_header_says() {
+    let select = "* 1 EXISTS\r\n* OK [UIDVALIDITY 1000] v\r\n\
+                  * OK [UIDNEXT 2] n\r\na2 OK [READ-WRITE] done\r\n";
+    let fetch = "* 1 FETCH (UID 1 FLAGS (\\Seen) INTERNALDATE \"20-Nov-2026 20:15:44 +0000\" \
+                 ENVELOPE (\"Thu, 29 Oct 2026 10:00:00 +0100\" \"Re: Planning\" NIL NIL NIL NIL \
+                 NIL NIL NIL \"<reply-0001@test.local>\") BODY[HEADER.FIELDS (REFERENCES \
+                 CONTENT-TYPE CONTENT-DISPOSITION)] \"\")\r\na3 OK FETCH done\r\n";
+    let (stream, recorded) = MockStream::recounting(script(&[GREETING, LOGIN_OK, select, fetch]));
+    let mut conn = Connection::open(stream).await.unwrap();
+    conn.login("alice", "pw").await.unwrap();
+    let provider = ImapProvider::with_connection(conn, MailboxId::try_from("INBOX").unwrap());
+
+    let sync = provider.sync_email(&account(), None).await.unwrap();
+    let SyncUpdate::Snapshot { objects, .. } = sync.update else {
+        panic!("a first sync is a snapshot");
+    };
+    let sent = written(&recorded);
+    let fetch_line = sent.lines().find(|line| line.contains("FETCH")).unwrap();
+    assert!(fetch_line.contains(" ENVELOPE "), "{fetch_line}");
+    assert!(fetch_line.contains(" INTERNALDATE "), "{fetch_line}");
+    assert_eq!(objects.len(), 1);
+    assert_eq!(
+        objects[0].sent_at.map(|at| at.to_string()).as_deref(),
+        Some("2026-10-29T09:00:00Z")
+    );
+    assert_eq!(
+        objects[0].received_at.map(|at| at.to_string()).as_deref(),
+        Some("2026-11-20T20:15:44Z")
+    );
 }
 
 #[tokio::test]
@@ -378,7 +423,7 @@ async fn submit_email_reports_the_keywords_the_filed_copy_carries() {
         )
         .await
         .unwrap();
-    assert_eq!(receipt.sent_copy_keywords, [keyword].into());
+    assert_eq!(receipt.sent_copy_kept.keywords, [keyword].into());
 }
 
 #[tokio::test]
@@ -397,16 +442,15 @@ async fn submit_email_without_a_transport_is_rejected() {
 }
 
 #[test]
-fn config_debug_redacts_the_password() {
+fn config_debug_redacts_the_password_and_the_username() {
     let config = ImapConfig::new(
         "127.0.0.1:11993",
         "localhost",
-        crate::credentials::Credentials::password("alice@test.local", "super-secret"),
+        engine_provider::Credential::password("alice@test.local", "super-secret"),
     );
     let shown = format!("{config:?}");
-    assert!(shown.contains("alice@test.local"));
-    assert!(
-        !shown.contains("super-secret"),
-        "password must not leak: {shown}"
-    );
+    assert!(shown.contains("127.0.0.1:11993"), "{shown}");
+    for leaked in ["super-secret", "alice"] {
+        assert!(!shown.contains(leaked), "{leaked} leaked: {shown}");
+    }
 }

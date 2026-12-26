@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     ids::{MessageIdHeader, ProviderKey, ThreadId},
-    mail::{EmailAddress, MailFlags, Message},
+    mail::{EmailAddress, Importance, MailFlags, Message},
     time::UtcDateTime,
     version::RevisionTokens,
 };
@@ -47,9 +47,11 @@ pub struct MailAddressRow {
 /// the mailbox. Opening a message still reads its normalized object; showing it in a list does
 /// not.
 ///
-/// `date_utc` is the message's `received_at`, falling back to `sent_at` (the JMAP `Email/query`
-/// convention), and `None` when neither is known — the executor excludes such a message from
-/// `before:`/`after:` filtering, and a list sinks it below every dated message.
+/// `date_utc` is when the message arrived: its `received_at`, never its `sent_at`, which is the
+/// sender's word. A projection has `None` where the server gave no arrival, or none that can be
+/// read; the store then dates the row by when it first stored the message, and a row read back
+/// carries that. A row that never went through a store has no such date, and a list sinks it below
+/// every dated message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailRow {
     /// The message.
@@ -58,12 +60,15 @@ pub struct MailRow {
     pub thread_id: Option<ThreadId>,
     /// The first `Message-ID` header value, which collapses one message's copies across folders.
     pub message_id: Option<MessageIdHeader>,
-    /// The date used for ordering and for `before:`/`after:`.
+    /// When the message arrived: the date used for ordering and for `before:`/`after:`.
     pub date_utc: Option<UtcDateTime>,
     /// The system keywords the row's appearance depends on.
     pub flags: MailFlags,
     /// Whether the message has a non-inline attachment.
     pub has_attachment: bool,
+    /// The importance the sender stated ([`Envelope::importance`](crate::mail::Envelope)).
+    #[serde(default)]
+    pub importance: Importance,
     /// How large the provider says the message is, in octets, when it says at all.
     ///
     /// `None` means *no opinion* — an adapter that reports no size — never "small". Stored so a
@@ -154,6 +159,13 @@ pub fn project_message(message: &Message) -> MailProjection {
             value: keyword.as_str().to_owned(),
         });
     }
+    for category in &message.categories {
+        memberships.push(MembershipRow {
+            key: key.clone(),
+            kind: MembershipKind::Category,
+            value: category.as_str().to_owned(),
+        });
+    }
 
     let sender = message.envelope.from.first();
     MailProjection {
@@ -162,9 +174,10 @@ pub fn project_message(message: &Message) -> MailProjection {
             key: key.clone(),
             thread_id: message.thread_id().cloned(),
             message_id: message.envelope.message_id.first().cloned(),
-            date_utc: message.received_at.or(message.sent_at),
+            date_utc: message.received_at,
             flags: MailFlags::from_keywords(&message.keywords),
             has_attachment: message.has_attachment,
+            importance: message.envelope.importance,
             size_octets: message.size,
             from_name: sender.and_then(|address| address.name.clone()),
             from_addr: sender.map(|address| address.email.as_str().to_owned()),
@@ -323,6 +336,21 @@ mod tests {
     }
 
     #[test]
+    fn categories_are_their_own_membership_kind() {
+        let mut msg = message();
+        msg.categories
+            .insert(crate::mail::Category::new("Rode categorie").unwrap());
+        let p = project_message(&msg);
+        let categories: Vec<_> = p
+            .memberships
+            .iter()
+            .filter(|row| row.kind == MembershipKind::Category)
+            .map(|row| row.value.as_str())
+            .collect();
+        assert_eq!(categories, ["Rode categorie"]);
+    }
+
+    #[test]
     fn the_row_carries_the_first_message_id_for_cross_folder_dedup() {
         let mut msg = message();
         msg.envelope.message_id = vec![
@@ -345,13 +373,10 @@ mod tests {
     }
 
     #[test]
-    fn date_prefers_received_then_falls_back_to_sent() {
+    fn the_date_is_the_arrival_and_never_the_date_header() {
         let mut msg = message();
         msg.sent_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
-        assert_eq!(
-            project_message(&msg).row.date_utc,
-            Some("2026-01-01T00:00:00Z".parse().unwrap())
-        );
+        assert_eq!(project_message(&msg).row.date_utc, None);
         msg.received_at = Some("2026-02-02T00:00:00Z".parse().unwrap());
         assert_eq!(
             project_message(&msg).row.date_utc,

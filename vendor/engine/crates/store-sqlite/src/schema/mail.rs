@@ -1,5 +1,5 @@
-//! The mail row and the message-id graph: schema steps v8 through v10, v17 and v21; and v18, the
-//! instants every table stores.
+//! The mail row and the message-id graph: schema steps v8 through v10, v17, v21 and v27; and v18,
+//! the instants every table stores.
 //!
 //! Split from [`super`], which holds the base store, the search layer and the calendar steps.
 //! These are one story — a message's mutable half becoming a table, the graph its conversation
@@ -129,12 +129,13 @@ CREATE INDEX msgid_ref_lookup ON msgid_ref (account, msgid);
 
 /// Migration v17: the keywords a message shows while a change to them is queued.
 ///
-/// A queued op carries the [`KeywordEdit`](engine_core::write::KeywordEdit) it makes
-/// (`pending_op.keyword_edit`, JSON), which the store applies to the message the moment the op is
-/// queued. `server_keywords` holds, for a message with such an op still unsettled, the keyword set
-/// the server last reported: a sync replaces it, an accepted change joins it, and the message row
-/// shows it with every unsettled change applied. `pending_op.settled_at` records when an op
-/// settled, so a sync pass that began before an accepted change landed cannot undo it on screen.
+/// A queued op carries the keyword change it makes (`pending_op.keyword_edit`, JSON; since v27 any
+/// [`StateEdit`](engine_core::write::StateEdit)), which the store applies to the message the moment
+/// the op is queued. `server_keywords` holds, for a message with such an op still unsettled, the
+/// keyword set the server last reported: a sync replaces it, an accepted change joins it, and the
+/// message row shows it with every unsettled change applied. `pending_op.settled_at` records when
+/// an op settled, so a sync pass that began before an accepted change landed cannot undo it on
+/// screen.
 ///
 /// Nothing to fill: no op queued before v17 carries a change, and so no message has a server set
 /// to keep.
@@ -173,5 +174,120 @@ CREATE TABLE source_attachment (
     provider_key   TEXT    NOT NULL,
     has_attachment INTEGER NOT NULL,
     PRIMARY KEY (account, provider_key)
+) STRICT, WITHOUT ROWID;
+";
+
+/// Migration v22: `message.importance`, the importance the sender stated, as its RFC 2156 token
+/// (`low`, `normal`, `high`).
+///
+/// A list row draws it, so it sits in the row rather than only in the payload. No backfill: a row
+/// written before reads `normal` until `NORMALIZER_VERSION` 16's re-snapshot rewrites it.
+pub(crate) const V22: &str = "\
+ALTER TABLE message ADD COLUMN importance TEXT NOT NULL DEFAULT 'normal';
+";
+
+/// Migration v24: `membership.date_utc`, the date of the message a membership row files, and the
+/// index that walks one mailbox newest-first.
+///
+/// A folder's list is "the newest N messages filed here", and `membership` is keyed by the
+/// message, not by its date. Walking `message`'s date index and probing the membership per row
+/// (what a bounded span does) costs the rows *skipped* — a quiet folder in a busy account is read
+/// by visiting the whole account. Joining from the membership and sorting costs the whole folder.
+/// A copy of the date on the junction row lets one index answer the read: `(value, scope_key,
+/// date_utc, provider_key)` fixes the mailbox and the scope by equality and leaves the rest in
+/// the list's own order, so the read costs the rows it returns.
+///
+/// The copy is a **cache of `message.date_utc`**, kept by three triggers rather than by the
+/// writers, so a future write path to either table cannot forget it: a membership insert takes the
+/// date of its message, and a message insert or a change of its date rewrites it on the memberships
+/// already there. It is `NULL` for a message with no date and for every membership that files no
+/// message. The index is partial: only `mailbox` rows are ever walked this way, and keyword rows
+/// far outnumber them.
+///
+/// Backfilled in the same transaction, from `message`.
+pub(crate) const V24: &str = "\
+ALTER TABLE membership ADD COLUMN date_utc TEXT;
+
+UPDATE membership SET date_utc = (
+    SELECT m.date_utc FROM message m
+     WHERE m.scope_key = membership.scope_key AND m.provider_key = membership.provider_key);
+
+CREATE INDEX membership_mailbox_date
+    ON membership (value, scope_key, date_utc, provider_key) WHERE kind = 'mailbox';
+
+CREATE TRIGGER membership_date_on_insert AFTER INSERT ON membership
+WHEN (SELECT date_utc FROM message
+       WHERE scope_key = NEW.scope_key AND provider_key = NEW.provider_key) IS NOT NULL
+BEGIN
+    UPDATE membership
+       SET date_utc = (SELECT date_utc FROM message
+                        WHERE scope_key = NEW.scope_key AND provider_key = NEW.provider_key)
+     WHERE scope_key = NEW.scope_key AND provider_key = NEW.provider_key
+       AND kind = NEW.kind AND value = NEW.value;
+END;
+
+CREATE TRIGGER membership_date_on_message_insert AFTER INSERT ON message
+BEGIN
+    UPDATE membership SET date_utc = NEW.date_utc
+     WHERE scope_key = NEW.scope_key AND provider_key = NEW.provider_key
+       AND date_utc IS NOT NEW.date_utc;
+END;
+
+CREATE TRIGGER membership_date_on_message_update AFTER UPDATE OF date_utc ON message
+WHEN NEW.date_utc IS NOT OLD.date_utc
+BEGIN
+    UPDATE membership SET date_utc = NEW.date_utc
+     WHERE scope_key = NEW.scope_key AND provider_key = NEW.provider_key;
+END;
+";
+
+/// Migration v27: what the server last reported on **each axis** of a message with a queued change
+/// to it, where v17 kept keywords alone.
+///
+/// A queued change names its axis ([`StateEdit`](engine_core::write::StateEdit)): its keywords,
+/// the mailboxes it is filed in, or its categories, so a label added on Gmail or Outlook shows at
+/// once as a flag does. `server_state` is `server_keywords` with the axis in its key and the same
+/// JSON array of membership values; the keyword sets already held move across under `keyword`.
+///
+/// Safe to run again over a store it already moved (a store rewound to an earlier version re-runs
+/// every later step): the old table is put back empty first, so the copy finds nothing to add.
+pub(crate) const V27: &str = "\
+CREATE TABLE IF NOT EXISTS server_keywords (
+    account      TEXT NOT NULL,
+    provider_key TEXT NOT NULL,
+    keywords     TEXT NOT NULL,
+    PRIMARY KEY (account, provider_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS server_state (
+    account      TEXT NOT NULL,
+    provider_key TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    vals         TEXT NOT NULL,
+    PRIMARY KEY (account, provider_key, kind)
+) STRICT, WITHOUT ROWID;
+
+INSERT OR IGNORE INTO server_state (account, provider_key, kind, vals)
+SELECT account, provider_key, 'keyword', keywords FROM server_keywords;
+
+DROP TABLE server_keywords;
+";
+
+/// Migration v28: `account_label`, the labels an account lists, kept so a host reads them offline.
+///
+/// One row per label in the order the account listed them (`position`); a refresh replaces the
+/// account's rows whole. `label_id` is the label's text form and `colour` the JSON of its
+/// [`LabelColour`](engine_core::mail::LabelColour), `NULL` for none. The list is re-fetched from
+/// the account, so there is nothing to move forward.
+///
+/// Safe to run again over a store that already has it.
+pub(crate) const V28: &str = "\
+CREATE TABLE IF NOT EXISTS account_label (
+    account  TEXT    NOT NULL,
+    position INTEGER NOT NULL,
+    label_id TEXT    NOT NULL,
+    name     TEXT    NOT NULL,
+    colour   TEXT,
+    PRIMARY KEY (account, position)
 ) STRICT, WITHOUT ROWID;
 ";

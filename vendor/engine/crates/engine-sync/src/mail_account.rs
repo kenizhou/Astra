@@ -26,9 +26,10 @@ use futures_util::{StreamExt, stream};
 
 use crate::{
     MailboxScope, StreamTuning, SyncError, SyncObserver,
+    labels::refresh_labels,
     mail_report::{FolderSync, MailSyncReport, SyncTiming},
-    recipients, run_scope,
-    stream::{FolderPass, stream_email},
+    recipients, run_scope, sent_copies,
+    stream::{FolderPass, folder_of, stream_email},
     threading::repair_thread_index_if_damaged,
     vanished,
 };
@@ -95,6 +96,7 @@ where
         observer.account_sync_finished(account);
         return MailSyncReport {
             account_steps: Ok(()),
+            labels: Ok(()),
             mailboxes: None,
             folders: Vec::new(),
             elapsed: started.elapsed(),
@@ -115,26 +117,60 @@ where
         Err(_) => Ok(()),
     };
 
+    // The account's list of labels, once per pass. A failure does not stop the pass: it is
+    // reported, the stored list stays as it was and the next pass asks again.
+    let labels = refresh_labels(first, store, account).await;
+
     // Once per account, not once per folder. Both read and write the whole account's recipient
     // state, so running them per folder had every folder redo the same work concurrently.
     let sent = match recipients::sent_mailboxes(store, account).await {
         Ok(sent) => sent,
-        Err(err) => return fail_early(observer, account, repaired, mailboxes, err, started),
+        Err(err) => {
+            return fail_early(
+                observer,
+                account,
+                (repaired, labels),
+                mailboxes,
+                err,
+                started,
+            );
+        }
     };
     if !sent.is_empty()
         && let Err(err) = recipients::backfill(store, account, &sent).await
     {
-        return fail_early(observer, account, repaired, mailboxes, err, started);
+        return fail_early(
+            observer,
+            account,
+            (repaired, labels),
+            mailboxes,
+            err,
+            started,
+        );
     }
 
-    let folders = run_folders(providers, store, account, &req, tuning, observer, &sent).await;
+    let folders = run_folders(providers, store, account, &req, &tuning, observer, &sent).await;
 
-    let coverage = recipients::record_coverage(store, account, tuning.window, !sent.is_empty());
-    let account_steps = repaired.and(forgotten).and(coverage.await);
+    // The account's window, not a deepened mailbox's: coverage says how far back *every*
+    // mailbox's recipients have been observed, so it reaches further back only once every
+    // folder's widening has ended.
+    let reached = folders.iter().all(|folder| folder.reached_window);
+    let coverage = recipients::record_coverage(
+        store,
+        account,
+        tuning.window.account(),
+        reached,
+        !sent.is_empty(),
+    );
+    let account_steps = repaired
+        .and(forgotten)
+        .and(coverage.await)
+        .and(settle_waiting_sends(store, account, &sent).await);
     observer.account_sync_finished(account);
 
     MailSyncReport {
         account_steps,
+        labels,
         mailboxes: Some(mailboxes),
         folders,
         elapsed: started.elapsed(),
@@ -155,9 +191,10 @@ where
 /// `LIST-STATUS` is asked for a `STATUS` **per folder**: one extra round trip becomes fourteen on
 /// a thirteen-folder account, on the path whose whole job is making new mail appear at once.
 ///
-/// The one account-level thing it does keep is reading which mailboxes are Sent, because a
-/// message landing in Sent must still be recorded as a recipient observation and that is a store
-/// read with no round trip in it.
+/// What it does keep needs no round trip: reading which mailboxes are Sent, because a message
+/// landing in Sent must still be recorded as a recipient observation, and settling the sends that
+/// await confirmation from the copies the store holds, because a push may be the only pass for a
+/// while.
 ///
 /// **Where new account-level work goes: [`sync_mail`], and only there.** This is a different
 /// operation, not a second way to run a pass — its contract is that it does none of that — so
@@ -189,21 +226,36 @@ where
             observer.account_sync_finished(account);
             return MailSyncReport {
                 account_steps: Err(err),
+                labels: Ok(()),
                 mailboxes: None,
                 folders: Vec::new(),
                 elapsed: started.elapsed(),
             };
         }
     };
-    let folders = run_folders(providers, store, account, &req, tuning, observer, &sent).await;
+    let folders = run_folders(providers, store, account, &req, &tuning, observer, &sent).await;
+    let account_steps = settle_waiting_sends(store, account, &sent).await;
     observer.account_sync_finished(account);
 
     MailSyncReport {
-        account_steps: Ok(()),
+        account_steps,
+        labels: Ok(()),
         mailboxes: None,
         folders,
         elapsed: started.elapsed(),
     }
+}
+
+/// Settles the sends awaiting confirmation whose copy the store already holds, after the folders:
+/// a copy this pass brought has settled its send already.
+async fn settle_waiting_sends<S: Store + StoreRead>(
+    store: &S,
+    account: &AccountId,
+    sent: &BTreeSet<MailboxId>,
+) -> Result<(), SyncError> {
+    sent_copies::settle_by_stored_copies(store, account, sent)
+        .await
+        .map(|_| ())
 }
 
 /// Orders the folders, tells the observer what is coming, and streams them concurrently.
@@ -219,7 +271,7 @@ async fn run_folders<P, S, O>(
     store: &S,
     account: &AccountId,
     req: &LeaseRequest,
-    tuning: StreamTuning,
+    tuning: &StreamTuning,
     observer: &O,
     sent: &BTreeSet<MailboxId>,
 ) -> Vec<FolderSync>
@@ -247,12 +299,14 @@ where
             let mut timing = SyncTiming::default();
             // Filled through even on the paths that return early, so a folder that failed still
             // says where it got to.
-            let result = stream_email(provider, account, pass, &mut timing).await;
+            let outcome = stream_email(provider, account, pass, &mut timing).await;
             let scope = provider.email_scope(account);
-            observer.folder_sync_finished(account, &scope, result.is_ok());
+            observer.folder_sync_finished(account, &scope, outcome.is_ok());
+            let reached_window = outcome.as_ref().is_ok_and(|outcome| outcome.reached);
             FolderSync {
                 scope,
-                result,
+                result: outcome.map(|outcome| outcome.applied),
+                reached_window,
                 elapsed: started.elapsed(),
                 timing,
             }
@@ -267,7 +321,7 @@ where
 fn fail_early<O: SyncObserver>(
     observer: &O,
     account: &AccountId,
-    repaired: Result<(), SyncError>,
+    (repaired, labels): (Result<(), SyncError>, Result<(), SyncError>),
     mailboxes: Result<SyncApplied, SyncError>,
     err: SyncError,
     started: Instant,
@@ -276,6 +330,7 @@ fn fail_early<O: SyncObserver>(
     observer.account_sync_finished(account);
     MailSyncReport {
         account_steps: repaired.and(Err(err)),
+        labels,
         mailboxes: Some(mailboxes),
         folders: Vec::new(),
         elapsed: started.elapsed(),
@@ -324,11 +379,7 @@ async fn stored_inbox<S: StoreRead>(store: &S, account: &AccountId) -> Option<Ma
 
 /// Whether a mail scope is the one for `mailbox`.
 fn names_mailbox(scope: &SyncScope, mailbox: &MailboxId) -> bool {
-    match scope {
-        SyncScope::ImapMailbox { mailbox: named, .. }
-        | SyncScope::GraphFolder { folder: named, .. } => named == mailbox,
-        _ => false,
-    }
+    folder_of(scope) == Some(mailbox)
 }
 
 #[cfg(test)]

@@ -9,11 +9,17 @@ license.workspace = true
 
 [dependencies]
 engine-core = { workspace = true }
-engine-store = { workspace = true }
 jiff = { workspace = true }
 jiff-tzdb = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# An app that embeds the engine can turn jiff's system tzdb source back on: Cargo unifies a
+# crate's features across one build, and jiff's defaults include `tzdb-zoneinfo`. The tests
+# build with it on too, so they prove the engine reads only its bundle (`zone.rs`).
+jiff = { workspace = true, features = ["tzdb-zoneinfo"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

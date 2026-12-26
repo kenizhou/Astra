@@ -196,6 +196,31 @@ async fn bodies_stream_under_their_gmail_ids_from_wherever_each_is_filed() {
     );
 }
 
+/// As a batch of sources does (`crate::fetch_batch`): bodies left unread close the connection, a
+/// completion alone does not.
+#[tokio::test]
+async fn sources_dropped_between_bodies_close_their_connection() {
+    let replies = [
+        LIST,
+        "* 3 EXISTS\r\n* OK [UIDVALIDITY 11] v\r\na4 OK [READ-ONLY] done\r\n",
+        "* SEARCH 5 6\r\na5 OK done\r\n",
+        "* 1 FETCH (UID 5 X-GM-MSGID 100)\r\n* 2 FETCH (UID 6 X-GM-MSGID 200)\r\na6 OK done\r\n",
+        "* 1 FETCH (UID 5 BODY[] {2}\r\nhi)\r\n* 2 FETCH (UID 6 BODY[] {2}\r\nho)\r\na7 OK done\r\n",
+    ];
+    let ids = [100, 200];
+    for (taken, kept) in [(1, false), (2, true)] {
+        let (account, _) = gmail_over(GMAIL_CAPABILITY, &replies).await;
+        let gmail = account.gmail().unwrap();
+        let mut sources = gmail.sources(&ids);
+        for _ in 0..taken {
+            assert!(sources.next().await.unwrap().is_ok());
+        }
+        drop(sources);
+        // An offline account dials no second connection.
+        assert_eq!(gmail.pool.acquire().await.is_ok(), kept, "{taken}");
+    }
+}
+
 #[tokio::test]
 async fn a_refused_body_read_ends_the_stream_with_its_failure() {
     let replies = [LIST, "a4 NO [NONEXISTENT] Unknown Mailbox\r\n"];
@@ -205,4 +230,35 @@ async fn a_refused_body_read_ends_the_stream_with_its_failure() {
     let got: Vec<_> = gmail.sources(&ids).collect().await;
     assert_eq!(got.len(), 1);
     assert!(got[0].is_err());
+}
+
+#[tokio::test]
+async fn the_reader_signs_in_as_the_account_does() {
+    let (account, _) = gmail_over(GMAIL_CAPABILITY, &[]).await;
+    let gmail = account.gmail().unwrap();
+    assert_eq!(gmail.credential_subject(), &account.subject);
+    assert_eq!(
+        gmail.clone().credential_subject(),
+        gmail.credential_subject()
+    );
+}
+
+#[tokio::test]
+async fn a_connected_account_signs_in_as_its_sources_subject() {
+    use std::sync::Arc;
+
+    use engine_provider::{Credential, CredentialSubject, FixedCredential};
+
+    let (cert, addr) = crate::test_server::gmail().await;
+    let tls = engine_tls::client_config(&engine_tls::TlsPolicy::pinned(vec![cert])).expect("tls");
+    let subject = CredentialSubject::new("acct-1");
+    let source = FixedCredential::new(subject.clone(), Credential::password("alice", "pw"));
+    let config = crate::ImapConfig::from_credential_source(addr, "127.0.0.1", Arc::new(source));
+
+    let account = ImapAccount::connect(&config, tls.connector())
+        .await
+        .expect("connect");
+
+    let gmail = account.gmail().expect("X-GM-EXT-1");
+    assert_eq!(gmail.credential_subject(), &subject);
 }
