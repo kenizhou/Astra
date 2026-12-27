@@ -466,8 +466,8 @@ is authoritative for the `provider-caldav` calendar client.
 
   A cursor of version 1 is one of a folder not reconciled, so its first pass is `Complete`.
 
-  A message the server holds and does not give is in `FeedChanges::unreadable`, before the
-  checkpoint that covers it, and the pass goes on to its end.
+  A message the server holds and does not give is in `FeedChanges::withheld`, before the end of
+  the pass, which goes on to that end.
 
   **It reads under the window it is asked for**, and names that window in `Complete`: a reader
   refuses a listing of any other. The depth a provider was built with (`ImapConfig::with_since`) is
@@ -524,12 +524,13 @@ is authoritative for the `provider-caldav` calendar client.
 - **Mail the server does not give (`withheld.rs`).** A message the folder holds whose content did not
   come is asked for once more. One still without is passed over, since a folder that never syncs again
   is worse than one message missing: it counts as present, the pass ends unproven, and the cursor
-  moves on. The feed names it in `unreadable`; a chunk of `stream_email` or of a band has no place to.
+  moves on. The feed names it in `withheld`; a chunk of `stream_email` or of a band has no place to.
 
   **A message missed once may never be fetched.** The next pass knows only that the folder holds it,
   not that the store lacks it. It comes when the folder is read afresh
   (`Engine::clear_mail_cursors`). The same holds where a backfill stops between a group's checkpoint
-  and its end: what that group did not give is not asked for by the pass that resumes it.
+  and its end: what that group did not give is not asked for by the pass that resumes it, nor named
+  by either.
 
   - **A `NO` to a whole group** has its messages asked for one at a time. One refused again is passed
     over if the server answered for another message; else the pass fails, since a server that gives
@@ -1261,9 +1262,9 @@ connection budget (`docs/design/filters-and-out-of-office.md`, decision 7, and "
   sent: an IMAP message is in one folder, and its labels are keywords (`SetKeywords`).
 - **`Delete`** (permanent, not a Trash move) → `UID STORE +FLAGS.SILENT (\Deleted)`
   then `UID EXPUNGE <uid>` (UIDPLUS, RFC 4315: only the named UID is expunged, so a
-  concurrent `\Deleted` elsewhere is not collaterally removed). **A server that advertises
-  neither `UIDPLUS` nor `IMAP4rev2` is asked nothing**: the edit, and a draft's removal, is
-  `InvalidState` before the `UID STORE` (`Negotiated::may_expunge_by_uid`). Marked and not
+  concurrent `\Deleted` elsewhere is not collaterally removed). **A session without it is
+  asked nothing** (`Extension::UidPlus`: advertised, or folded into an enabled IMAP4rev2): the
+  edit, and a draft's removal, is `InvalidState` before the `UID STORE`. Marked and not
   expunged, the message would stay in sight until any client's `EXPUNGE` destroyed it. A move to
   Trash still works there.
 - **UIDVALIDITY guard.** Every edit first `SELECT`s the target key's mailbox and
@@ -1664,7 +1665,9 @@ it does not re-root.
 - **Reads of the hits.** `arrivals` (`INTERNALDATE`) and `messages` (the account's
   `MessageDetail`, through the same fetch and attachment settling as a sync, with the ids and
   memberships `stream_email` gives) refuse with `NeedsResync` when the folder's `UIDVALIDITY`
-  moved. A UID gone meanwhile is left out; `messages` keeps the order of the UIDs asked.
+  moved. A UID gone meanwhile is left out; `messages` keeps the order of the UIDs asked. Dovecot
+  adds a flag row, with its UID, for each message another session changed since, whether asked for
+  or not; `messages` drops those (`FetchRow::is_message`).
 - **Criteria** (`search_criteria`): every one listed holds; the values of one field are
   alternatives (nested `OR`).
 
@@ -1697,7 +1700,8 @@ it does not re-root.
 - **Live proof** is `tests/live_imap_mail_search.rs` and `live_imap_mail_search_each.rs`, on
   the Stalwart harness and both Dovecot services: newest-first order over mail whose UIDs are not
   in arrival order, a part of a word, `Überweisung` as a literal, `from:` alternatives,
-  `$flagged`, a date bound, `arrivals` and `messages` against the ids `sync_email` gives, and
+  `$flagged`, a date bound, `arrivals` and `messages` against the ids `sync_email` gives, a flag
+  changed by another session between the search and the read, and
   forty folders in one call against forty one-folder calls.
 
 ## Known limitations (documented, not bugs)
@@ -1847,7 +1851,8 @@ whole rule:
   carrying the dialect and the extensions the session may use, so a diagnostic log says which of
   the two dialects an account settled on and what came with it. It reports *usable*, not
   advertised — on rev2 that includes everything folded in, which is the distinction a support
-  report turns on.
+  report turns on. A host that requires an extension reads it here. `UIDPLUS` is the answer
+  `Delete` acts on; `MOVE` is reported only, since a move is sent without asking.
 - **The dialect reaches the data in exactly one place: mailbox names.** rev1 encodes them
   as modified UTF-7, rev2 as UTF-8 (§5.1, item 16). `utf7` handles both directions and the
   transport owns the conversion, so a `Mailbox` id is the decoded name on either dialect and
