@@ -31,6 +31,7 @@ mod forget;
 mod identities;
 mod labels;
 mod mail_depth;
+mod mail_list;
 mod mailbox_reads;
 mod mailbox_writes;
 mod owed_rereads;

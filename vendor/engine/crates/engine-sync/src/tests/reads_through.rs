@@ -17,9 +17,9 @@ macro_rules! reads_through {
                 write::{PendingOpId, ResourceKey},
             };
             use engine_store::{
-                IndexRowCounts, MailFilter, MailListRow, MailListScope, MailOrder, MailSelector,
-                MailboxCounts, OccurrenceRow, PendingOpRow, PendingOpState, SchemaStatus,
-                StoreError, StoreRead,
+                IndexRowCounts, MailFilter, MailListChanges, MailListGrouping, MailListPage,
+                MailListRow, MailListScope, MailOrder, MailPlace, MailSelector, MailboxCounts,
+                OccurrenceRow, PendingOpRow, PendingOpState, SchemaStatus, StoreError, StoreRead,
             };
             use serde_json::Value;
 
@@ -90,6 +90,30 @@ macro_rules! reads_through {
 
                 async fn has_ungrouped_graphed_mail(&self, account: &AccountId) -> Result<bool> {
                     self.$inner.has_ungrouped_graphed_mail(account).await
+                }
+
+                async fn list_mail_page(
+                    &self,
+                    mailboxes: &[(AccountId, MailboxId)],
+                    grouping: MailListGrouping,
+                    after: Option<&MailPlace>,
+                    limit: usize,
+                ) -> Result<MailListPage> {
+                    self.$inner
+                        .list_mail_page(mailboxes, grouping, after, limit)
+                        .await
+                }
+
+                async fn list_mail_changes(
+                    &self,
+                    mailboxes: &[(AccountId, MailboxId)],
+                    grouping: MailListGrouping,
+                    account: &AccountId,
+                    keys: &[ProviderKey],
+                ) -> Result<MailListChanges> {
+                    self.$inner
+                        .list_mail_changes(mailboxes, grouping, account, keys)
+                        .await
                 }
 
                 async fn list_mail_ordered(
@@ -169,6 +193,10 @@ macro_rules! reads_through {
                     resource: &ResourceKey,
                 ) -> Result<Vec<PendingOpRow>> {
                     self.$inner.list_waiting_ops(account, resource).await
+                }
+
+                async fn list_mail_edits(&self, account: AccountId) -> Result<Vec<PendingOpRow>> {
+                    self.$inner.list_mail_edits(account).await
                 }
 
                 async fn list_unconfirmed_sends(

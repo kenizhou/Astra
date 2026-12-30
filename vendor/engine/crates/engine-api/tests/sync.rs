@@ -47,6 +47,8 @@ mod interrupted;
 mod labels;
 #[path = "sync/mail_list_ordered.rs"]
 mod mail_list_ordered;
+#[path = "sync/mail_list_page.rs"]
+mod mail_list_page;
 #[path = "sync/mailbox_counts.rs"]
 mod mailbox_counts;
 #[path = "sync/mailbox_window.rs"]
