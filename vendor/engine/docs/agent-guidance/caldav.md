@@ -310,7 +310,10 @@ are split escape-aware so the writer and the parser agree.
   an object it has just listed, and the snapshot would tombstone it), and an answer lands on it
   whatever spelling the server answers in (Stalwart answers once per spelling asked). The collection's own entry is not a member, and a
   member that is listed but cannot be read (no body even after the multiget, or iCalendar
-  that does not parse) still counts as present, so a snapshot never deletes it locally.
+  that does not parse) still counts as present, so a snapshot never deletes it locally, and a
+  calendar's sync names it (`providers.md`, "One event that cannot be read"). A task, a journal
+  entry or published availability kept in the calendar counts as present and is not named: it is no
+  event (`engine_ical::holds_no_event`). Nor is a response without an href, which names nothing.
   CardDAV does the same with `addressbook-multiget`. A member the multiget answers with a
   `404` was removed after the sync listed it, and is a removal. A failed multiget fails the
   pass: advancing the cursor without the bodies would never fetch them.
@@ -353,7 +356,7 @@ are split escape-aware so the writer and the parser agree.
 - **A server without `sync-collection`** is read through its CTag (`ctag_sync`), for
   calendars and address books alike. It counts as one when the report is refused with the
   `DAV:supported-report` precondition in a `403` or `409` (RFC 3253 §3.6, the answer the RFC
-  requires), with a `405` or `501`, or with a `400` to the first request of a collection (one
+  requires) or in the `415` Nextcloud's recently contacted book gives (PENDING-5), with a `405` or `501`, or with a `400` to the first request of a collection (one
   carrying a token is not read that way: a server that never did the report never issued
   one), or when the answer carries no sync-token. Yahoo does the last for a calendar, an
   empty `207`, and answers an address book's report with a `400`; it refuses
