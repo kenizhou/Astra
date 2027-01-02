@@ -4,21 +4,31 @@
 //! Split from the writer/lease/outbox half in `write.rs`,
 //! mirroring how the in-memory reference store separates `mem/read.rs` from `mem/write.rs`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use async_trait::async_trait;
 use engine_core::{
-    ids::{AccountId, ProviderKey},
+    ids::{AccountId, MailboxId, ProviderKey},
+    mail::{Label, LabelId},
     sync::SyncScope,
-    time::{ExpansionWindow, Horizon},
+    time::{ExpansionWindow, Horizon, UtcDateTime},
     version::CollectionTag,
-    write::PendingOpId,
+    write::{PendingOpId, ResourceKey},
 };
 use engine_store::{
-    Clock, IndexRowCounts, MailListRow, MailSelector, OccurrenceRow, PendingOpRow, PendingOpState,
-    Result, SchemaStatus, StoreRead,
+    Clock, IndexRowCounts, MailFilter, MailListChanges, MailListGrouping, MailListPage,
+    MailListRow, MailListScope, MailOrder, MailPlace, MailSelector, MailboxCounts, OccurrenceRow,
+    PendingOpRow, PendingOpState, Result, SchemaStatus, StoreRead,
 };
 use serde_json::Value;
 
-use crate::{SqliteStore, convert::scope_key, derived_ops, mail_ops, outbox_ops, scope_ops};
+use crate::{
+    SqliteStore, arrival,
+    convert::scope_key,
+    derived_ops, label_ops, mail_ops,
+    mail_ops::{list_page, ordered},
+    object_ops, outbox_ops, scope_ops,
+};
 
 #[async_trait]
 impl<C: Clock> StoreRead for SqliteStore<C> {
@@ -46,6 +56,12 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
             .await
     }
 
+    async fn fetch_window(&self, scope: &SyncScope) -> Result<Option<Horizon>> {
+        let key = scope_key(scope);
+        self.read(move |conn| crate::window_ops::fetch_window(conn, &key))
+            .await
+    }
+
     async fn object_keys(&self, scope: &SyncScope) -> Result<Vec<ProviderKey>> {
         let key = scope_key(scope);
         self.read(move |conn| scope_ops::object_keys(conn, &key))
@@ -56,6 +72,28 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
         let scope = scope_key(scope);
         let provider_key = key.as_str().to_owned();
         self.read(move |conn| scope_ops::object_payload(conn, &scope, &provider_key))
+            .await
+    }
+
+    async fn object_payloads(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<Vec<(ProviderKey, Value)>> {
+        let scope = scope_key(scope);
+        let keys: Vec<String> = keys.iter().map(|key| key.as_str().to_owned()).collect();
+        self.read(move |conn| object_ops::object_payloads(conn, &scope, &keys))
+            .await
+    }
+
+    async fn mail_arrivals(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<BTreeMap<ProviderKey, UtcDateTime>> {
+        let scope = scope_key(scope);
+        let keys: Vec<String> = keys.iter().map(|key| key.as_str().to_owned()).collect();
+        self.read(move |conn| arrival::of_keys(conn, &scope, &keys))
             .await
     }
 
@@ -87,6 +125,99 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
             .await
     }
 
+    async fn list_mail_page(
+        &self,
+        mailboxes: &[(AccountId, MailboxId)],
+        grouping: MailListGrouping,
+        after: Option<&MailPlace>,
+        limit: usize,
+    ) -> Result<MailListPage> {
+        let (mailboxes, after) = (mailboxes.to_vec(), after.cloned());
+        let now = self.clock.now();
+        self.read(move |conn| {
+            list_page::read(conn, now, &mailboxes, grouping, |list| {
+                list.page(after.as_ref(), limit)
+            })
+        })
+        .await
+    }
+
+    async fn list_mail_changes(
+        &self,
+        mailboxes: &[(AccountId, MailboxId)],
+        grouping: MailListGrouping,
+        account: &AccountId,
+        keys: &[ProviderKey],
+    ) -> Result<MailListChanges> {
+        let (mailboxes, account, keys) = (mailboxes.to_vec(), account.clone(), keys.to_vec());
+        let now = self.clock.now();
+        self.read(move |conn| {
+            list_page::read(conn, now, &mailboxes, grouping, |list| {
+                list.of_keys(&account, &keys)
+            })
+        })
+        .await
+    }
+
+    async fn list_mail_ordered(
+        &self,
+        scope: MailListScope<'_>,
+        filter: Option<MailFilter<'_>>,
+        order: MailOrder,
+        limit: usize,
+    ) -> Result<Vec<MailListRow>> {
+        let Some(scope) = ordered::Scope::own(scope) else {
+            return Ok(Vec::new());
+        };
+        let filter = filter.map(ordered::Filter::own);
+        self.read(move |conn| ordered::list(conn, &scope, filter.as_ref(), order, limit))
+            .await
+    }
+
+    async fn count_mail(
+        &self,
+        scope: MailListScope<'_>,
+        filter: Option<MailFilter<'_>>,
+    ) -> Result<usize> {
+        let Some(scope) = ordered::Scope::own(scope) else {
+            return Ok(0);
+        };
+        let filter = filter.map(ordered::Filter::own);
+        self.read(move |conn| ordered::count(conn, &scope, filter.as_ref()))
+            .await
+    }
+
+    async fn oldest_in_mailbox(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<Option<UtcDateTime>> {
+        let account = account.clone();
+        let mailbox = mailbox.clone();
+        self.read(move |conn| mail_ops::mailbox::oldest_in_mailbox(conn, &account, &mailbox))
+            .await
+    }
+
+    async fn mailbox_counts(
+        &self,
+        account: &AccountId,
+    ) -> Result<BTreeMap<MailboxId, MailboxCounts>> {
+        let account = account.clone();
+        self.read(move |conn| mail_ops::mailbox::mailbox_counts(conn, &account))
+            .await
+    }
+
+    async fn mailbox_counts_of(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<MailboxCounts> {
+        let account = account.clone();
+        let mailbox = mailbox.clone();
+        self.read(move |conn| mail_ops::mailbox::mailbox_counts_of(conn, &account, &mailbox))
+            .await
+    }
+
     async fn scope_occurrences(
         &self,
         scope: &SyncScope,
@@ -100,6 +231,28 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
     async fn list_pending_ops(&self, account: AccountId) -> Result<Vec<PendingOpRow>> {
         let now = self.clock.now();
         self.read(move |conn| outbox_ops::list_pending_ops(conn, &account, now))
+            .await
+    }
+
+    async fn list_waiting_ops(
+        &self,
+        account: AccountId,
+        resource: &ResourceKey,
+    ) -> Result<Vec<PendingOpRow>> {
+        let (now, resource) = (self.clock.now(), resource.clone());
+        self.read(move |conn| outbox_ops::list_waiting_ops(conn, &account, &resource, now))
+            .await
+    }
+
+    async fn list_mail_edits(&self, account: AccountId) -> Result<Vec<PendingOpRow>> {
+        let now = self.clock.now();
+        self.read(move |conn| outbox_ops::list_mail_edits(conn, &account, now))
+            .await
+    }
+
+    async fn list_unconfirmed_sends(&self, account: AccountId) -> Result<Vec<PendingOpRow>> {
+        let now = self.clock.now();
+        self.read(move |conn| outbox_ops::list_unconfirmed_sends(conn, &account, now))
             .await
     }
 
@@ -117,6 +270,18 @@ impl<C: Clock> StoreRead for SqliteStore<C> {
         let scope = scope_key(scope);
         let provider_key = key.as_str().to_owned();
         self.read(move |conn| derived_ops::index_row_counts(conn, &scope, &provider_key))
+            .await
+    }
+
+    async fn account_labels(&self, account: &AccountId) -> Result<Vec<Label>> {
+        let account = account.clone();
+        self.read(move |conn| label_ops::listed(conn, &account))
+            .await
+    }
+
+    async fn labels_in_use(&self, account: &AccountId) -> Result<BTreeSet<LabelId>> {
+        let account = account.clone();
+        self.read(move |conn| label_ops::in_use(conn, &account))
             .await
     }
 }

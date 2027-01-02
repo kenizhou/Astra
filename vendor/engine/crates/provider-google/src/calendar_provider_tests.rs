@@ -1,7 +1,7 @@
 //! Offline calendar-provider tests: `sync_calendars` and the snapshot/delta/410-restart
 //! `sync_events` drain.
 
-use engine_core::sync::SyncUpdate;
+use engine_core::{sync::SyncUpdate, time::Horizon};
 
 use super::*;
 use crate::test_support::{fake_client, fake_client_fallible, json};
@@ -17,6 +17,15 @@ fn account() -> AccountId {
 
 fn calendar() -> CalendarId {
     CalendarId::try_from("me@example.com").unwrap()
+}
+
+/// A window wide enough to be the whole calendar.
+fn whole() -> Horizon {
+    Horizon::new(
+        "2000-01-01T00:00:00Z".parse().unwrap(),
+        "2100-01-01T00:00:00Z".parse().unwrap(),
+    )
+    .unwrap()
 }
 
 fn provider(routes: Vec<(&'static str, serde_json::Value)>) -> GoogleCalendarProvider {
@@ -74,7 +83,7 @@ async fn the_default_calendar_syncs_under_its_address_not_the_alias() {
     let aliased = CalendarId::try_from("primary").unwrap();
     assert!(
         provider(vec![("/events?singleEvents=false", json(EVENTS))])
-            .sync_events(&account(), &aliased, None)
+            .sync_events(&account(), &aliased, None, whole())
             .await
             .is_err()
     );
@@ -83,7 +92,7 @@ async fn the_default_calendar_syncs_under_its_address_not_the_alias() {
 #[tokio::test]
 async fn sync_events_snapshot_reconciles_with_a_sync_token() {
     let sync = provider(vec![("/events?singleEvents=false", json(EVENTS))])
-        .sync_events(&account(), &calendar(), None)
+        .sync_events(&account(), &calendar(), None, whole())
         .await
         .unwrap();
     assert!(sync.is_snapshot());
@@ -101,6 +110,7 @@ async fn sync_events_delta_is_additive_with_a_tombstone() {
             &account(),
             &calendar(),
             Some(&SyncState::new("v1;events-sync-token-1")),
+            whole(),
         )
         .await
         .unwrap();
@@ -117,13 +127,8 @@ async fn sync_events_delta_is_additive_with_a_tombstone() {
 }
 
 #[test]
-fn with_window_and_write_capabilities_and_debug() {
-    use engine_core::time::CalendarDate;
-    let window = crate::CalendarWindow::new(
-        CalendarDate::new(2026, 8, 1).unwrap(),
-        CalendarDate::new(2026, 9, 1).unwrap(),
-    );
-    let p = provider(vec![]).with_window(window);
+fn write_capabilities_and_debug() {
+    let p = provider(vec![]);
     // Google enforces the If-Match guard → writes advertised.
     assert!(p.connection_info().capabilities.calendar_writes());
     assert!(p.connection_info().capabilities.conference_writes());
@@ -244,10 +249,110 @@ async fn sync_events_restarts_as_a_snapshot_when_the_sync_token_expired() {
         vec![("syncToken=", Err((410, json(SYNC_GONE))))];
     routes.push(("/events?singleEvents=false", Ok(json(EVENTS))));
     let sync = GoogleCalendarProvider::new(fake_client_fallible(routes))
-        .sync_events(&account(), &calendar(), Some(&SyncState::new("v1;old")))
+        .sync_events(
+            &account(),
+            &calendar(),
+            Some(&SyncState::new("v1;old")),
+            whole(),
+        )
         .await
         .unwrap();
     // Recovery yields a fresh snapshot, not an error.
     assert!(sync.is_snapshot());
     assert_eq!(sync.next_cursor.as_str(), "v1;events-sync-token-1");
+}
+
+/// The window the engine names bounds the snapshot: the route answers only the December range.
+/// A delta carries no window at all.
+#[tokio::test]
+async fn sync_events_opens_over_the_window_the_engine_names() {
+    let p = provider(vec![
+        (
+            "&timeMin=2026-12-01T00:00:00Z&timeMax=2027-01-01T00:00:00Z",
+            json(EVENTS),
+        ),
+        ("syncToken=", json(DELTA)),
+    ]);
+    assert!(p.connection_info().capabilities.windowed_events());
+    let december = Horizon::new(
+        "2026-12-01T00:00:00Z".parse().unwrap(),
+        "2026-12-31T12:00:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    let snapshot = p
+        .sync_events(&account(), &calendar(), None, december)
+        .await
+        .unwrap();
+    assert!(snapshot.is_snapshot());
+    let delta = p
+        .sync_events(
+            &account(),
+            &calendar(),
+            Some(&snapshot.next_cursor),
+            december,
+        )
+        .await
+        .unwrap();
+    assert!(!delta.is_snapshot());
+}
+
+/// One single event, one series and two entries that cannot be read: a single event with no time in
+/// its start, and an occurrence of the series with none either.
+fn with_unreadable() -> serde_json::Value {
+    let at = |time: &str| serde_json::json!({ "dateTime": time, "timeZone": "Europe/Amsterdam" });
+    let event = |id: &str, start: &str| {
+        serde_json::json!({
+            "id": id, "iCalUID": format!("{id}@example.com"), "summary": id,
+            "start": at(start), "end": at("2026-12-07T10:00:00+01:00"),
+        })
+    };
+    let nine = "2026-12-07T09:00:00+01:00";
+    let mut series = event("series", nine);
+    series["recurrence"] = serde_json::json!(["RRULE:FREQ=DAILY;COUNT=3"]);
+    let mut moved = event("series_1", "after lunch");
+    moved["recurringEventId"] = "series".into();
+    moved["originalStartTime"] = at(nine);
+    serde_json::json!({
+        "nextSyncToken": "t1",
+        "items": [event("good", nine), event("bad", "after lunch"), series, moved],
+    })
+}
+
+#[tokio::test]
+async fn an_event_that_cannot_be_read_is_named_and_the_others_are_read() {
+    let p = provider(vec![
+        ("/events?singleEvents=false", with_unreadable()),
+        ("syncToken=", with_unreadable()),
+    ]);
+    for cursor in [None, Some(SyncState::new("v1;t0"))] {
+        let sync = p
+            .sync_events(&account(), &calendar(), cursor.as_ref(), whole())
+            .await
+            .unwrap();
+        let read: Vec<&str> = sync
+            .update
+            .changed()
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(read, ["me@example.com/good"]);
+        let named: Vec<&str> = sync.unreadable().iter().map(|i| i.key().as_str()).collect();
+        assert_eq!(named, ["me@example.com/bad", "me@example.com/series"]);
+        for item in sync.unreadable() {
+            assert!(item.reason().contains("start dateTime"), "{item:?}");
+            assert!(!item.reason().contains("lunch"), "{item:?}");
+        }
+        assert_eq!(sync.update.removed(), []);
+        assert_eq!(sync.next_cursor.as_str(), "v1;t1");
+    }
+}
+
+#[tokio::test]
+async fn an_entry_without_a_usable_id_fails_the_pass() {
+    let mut page = with_unreadable();
+    page["items"][1]["id"] = serde_json::Value::Null;
+    let pass = provider(vec![("/events?singleEvents=false", page)])
+        .sync_events(&account(), &calendar(), None, whole())
+        .await;
+    assert!(pass.is_err());
 }

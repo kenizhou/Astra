@@ -1,18 +1,12 @@
 //! Offline tests for the JMAP send request: the draft create, the submission, and the
 //! receipt parse.
 
-use engine_core::error::FailureClass;
+use engine_core::{error::FailureClass, mail::Importance};
 
 use super::*;
 
 fn send_response() -> Value {
     serde_json::from_str(include_str!("../tests/fixtures/submit_send_response.json")).unwrap()
-}
-
-fn results(doc: &Value) -> (Value, Value) {
-    // methodResponses: [Email/set "0", EmailSubmission/set "1", implicit Email/set "1"]
-    let responses = doc["methodResponses"].as_array().unwrap();
-    (responses[0][1].clone(), responses[1][1].clone())
 }
 
 /// The proof a submission recorded its hand-over, as the request that sent it leaves one.
@@ -23,6 +17,27 @@ async fn proof() -> engine_provider::HandedOver {
         .unwrap()
 }
 
+/// The receipt read from the two answers, as calls `0` and `1` of the request.
+fn receipt(
+    email: &Value,
+    submission: &Value,
+    proof: &engine_provider::HandedOver,
+) -> Result<SubmissionReceipt, JmapError> {
+    read(
+        &json!({ "methodResponses": [
+            ["Email/set", email, "0"],
+            ["EmailSubmission/set", submission, "1"]
+        ] }),
+        proof,
+    )
+}
+
+fn read(doc: &Value, proof: &engine_provider::HandedOver) -> Result<SubmissionReceipt, JmapError> {
+    let (email_set, submission_set) = (CallId::from_wire("0"), CallId::from_wire("1"));
+    let response = Response::parse(doc).unwrap();
+    answer(&response, &email_set, &submission_set, &message_id(), proof)
+}
+
 fn message_id() -> MessageIdHeader {
     MessageIdHeader::new("step4-send-probe-0002@test.local").unwrap()
 }
@@ -30,9 +45,7 @@ fn message_id() -> MessageIdHeader {
 #[tokio::test]
 async fn parses_the_sent_email_key_and_echoes_message_id() {
     let proof = proof().await;
-    let doc = send_response();
-    let (email, submission) = results(&doc);
-    let receipt = parse_receipt(&email, &submission, &message_id(), &proof).unwrap();
+    let receipt = read(&send_response(), &proof).unwrap();
     // The created email id (kept across the Drafts→Sent move) is the resolved key.
     assert_eq!(receipt.email_key.as_str(), "bmaaaaal");
     assert_eq!(receipt.message_id, message_id());
@@ -44,8 +57,8 @@ async fn email_set_error_classifies_and_aborts() {
     let email = json!({
         "notCreated": { "draft": { "type": "invalidProperties", "properties": ["from"] } }
     });
-    let submission = json!({ "created": { "sub": { "id": "x" } } });
-    let err = parse_receipt(&email, &submission, &message_id(), &proof).unwrap_err();
+    let submission = json!({ "notCreated": { "sub": { "type": "invalidProperties" } } });
+    let err = receipt(&email, &submission, &proof).unwrap_err();
     assert_eq!(err.failure_class(), FailureClass::Permanent);
 }
 
@@ -57,7 +70,7 @@ async fn submission_error_classifies_after_email_created() {
     let submission = json!({
         "notCreated": { "sub": { "type": "invalidProperties", "properties": ["identityId"] } }
     });
-    let err = parse_receipt(&email, &submission, &message_id(), &proof).unwrap_err();
+    let err = receipt(&email, &submission, &proof).unwrap_err();
     assert_eq!(err.failure_class(), FailureClass::Permanent);
 }
 
@@ -66,8 +79,77 @@ async fn rate_limited_submission_is_retryable() {
     let proof = proof().await;
     let email = json!({ "created": { "draft": { "id": "e1" } } });
     let submission = json!({ "notCreated": { "sub": { "type": "rateLimit" } } });
-    let err = parse_receipt(&email, &submission, &message_id(), &proof).unwrap_err();
+    let err = receipt(&email, &submission, &proof).unwrap_err();
     assert!(err.failure_class().is_retryable());
+}
+
+/// There is no target that could have moved on: what is not found is something the request names,
+/// an identity or a blob, and the same request fails again.
+#[tokio::test]
+async fn something_a_send_names_and_the_server_lacks_is_permanent() {
+    let proof = proof().await;
+    let made = json!({ "created": { "draft": { "id": "e1" } } });
+    let lacking = |creation: &str| json!({ "notCreated": { creation: { "type": "notFound" } } });
+    for (email, submission) in [(made, lacking("sub")), (lacking("draft"), lacking("sub"))] {
+        let err = receipt(&email, &submission, &proof).unwrap_err();
+        assert_eq!(err.failure_class(), FailureClass::Permanent, "{err}");
+        assert!(err.into_submission_error().refused_the_message());
+    }
+}
+
+/// A `SetError` answers for the message; a method error of the same type answers for the call. All
+/// else the two say can be the same, so the difference is a fact of its own.
+#[tokio::test]
+async fn only_a_refused_object_is_the_servers_answer_about_the_message() {
+    let created = json!(["Email/set", { "created": { "draft": { "id": "e1" } } }, "0"]);
+    let of = |calls: Value, proof: &engine_provider::HandedOver| {
+        read(&json!({ "methodResponses": calls }), proof)
+            .unwrap_err()
+            .into_submission_error()
+    };
+    let proof = proof().await;
+    for kind in ["forbidden", "serverFail"] {
+        let set = |method: &str, creation: &str, call: &str| json!([method, { "notCreated": { creation: { "type": kind } } }, call]);
+        let submission = set("EmailSubmission/set", "sub", "1");
+        let draft = set("Email/set", "draft", "0");
+        let method = |call: &str| json!(["error", { "type": kind }, call]);
+        let refused = of(json!([created, submission]), &proof);
+        let undrafted = of(json!([draft, submission]), &proof);
+        let failed = of(json!([created, method("1")]), &proof);
+        let unread = of(json!([method("0"), method("1")]), &proof);
+        assert!(refused.refused_the_message(), "{kind}: {refused:?}");
+        assert!(undrafted.refused_the_message(), "{kind}: {undrafted:?}");
+        assert!(!failed.refused_the_message(), "{kind}: {failed:?}");
+        assert!(!unread.refused_the_message(), "{kind}: {unread:?}");
+        assert_eq!(refused.class(), failed.class(), "{kind}");
+        assert_eq!(refused.cause(), failed.cause(), "{kind}");
+        let reworded = refused.reworded("in our words");
+        assert!(reworded.refused_the_message(), "{kind}");
+    }
+}
+
+/// No answer at all, and one that says some of it was done, are not about the message.
+#[tokio::test]
+async fn an_open_answer_never_reads_as_a_refused_message() {
+    let proof = proof().await;
+    let email = json!({ "created": { "draft": { "id": "e1" } } });
+    let unnamed = receipt(&email, &json!({ "created": {} }), &proof).unwrap_err();
+    let partial = json!({ "methodResponses": [
+        ["Email/set", email, "0"],
+        ["error", { "type": "serverPartialFail" }, "1"]
+    ]});
+    for error in [
+        unnamed,
+        read(&partial, &proof).unwrap_err(),
+        JmapError::status(500, ""),
+        JmapError::status(502, ""),
+    ] {
+        let error = error.into_submission_error();
+        assert!(error.requires_confirmation(), "{error:?}");
+        assert!(!error.refused_the_message(), "{error:?}");
+    }
+    let refused = JmapError::status(403, "").into_submission_error();
+    assert!(!refused.refused_the_message() && !refused.requires_confirmation());
 }
 
 #[test]
@@ -162,9 +244,25 @@ fn build_draft_omits_the_headers_a_draft_does_not_have() {
         "Body",
     );
     let create = build_draft("d", &draft, &[]);
-    for absent in ["cc", "bcc", "inReplyTo", "references"] {
+    for absent in [
+        "cc",
+        "bcc",
+        "inReplyTo",
+        "references",
+        IMPORTANCE_HEADER,
+        X_PRIORITY_HEADER,
+    ] {
         assert!(create.get(absent).is_none(), "{absent}: {create}");
     }
+}
+
+/// JMAP has no importance property, so the created Email names the headers themselves.
+#[test]
+fn build_draft_writes_an_importance_other_than_normal_as_headers() {
+    let draft = addressed_draft().with_importance(Importance::High);
+    let create = build_draft("d", &draft, &[]);
+    assert_eq!(create[IMPORTANCE_HEADER], json!("high"));
+    assert_eq!(create[X_PRIORITY_HEADER], json!("1 (Highest)"));
 }
 
 /// Every recipient is in the envelope, To + Cc + Bcc, deduplicated case-insensitively

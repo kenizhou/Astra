@@ -6,6 +6,10 @@
 //! streams the bodies back to back, so a batch costs one round trip plus its bytes. Each body
 //! is handed on as it parses off the wire, never collected, so a batch holds one message in
 //! memory at a time.
+//!
+//! A batch dropped with bodies still asked for closes its connection: they would be read for the
+//! next borrower's command. How large they are is not known, so that holds for one small body too,
+//! where a dial costs more.
 
 use std::sync::Arc;
 
@@ -65,7 +69,7 @@ where
             let Some((mailbox, validity, uid)) = parsed else {
                 yield (
                     index,
-                    Err(ProviderError::invalid_state(format!("unparseable IMAP message key: {key}"))),
+                    Err(ProviderError::invalid_state("unparseable IMAP message key")),
                 );
                 continue;
             };
@@ -150,6 +154,7 @@ where
                             let (arrived, rest): (Vec<Wanted>, Vec<Wanted>) =
                                 wanted.into_iter().partition(|each| each.uid == uid);
                             wanted = rest;
+                            connection.bodies_remain(!wanted.is_empty());
                             for each in arrived {
                                 yield (each.index, Ok(RawMime::new(bytes.clone())));
                             }
@@ -213,9 +218,10 @@ where
 }
 
 /// Whether to ask once more after `err`: only for a failure that may pass (a lost connection,
-/// a refusal the server called temporary), and only once.
+/// a refusal the server called temporary), and only once. Not when no credential could be had:
+/// a new connection would ask the same source at once.
 fn again(retried: &mut bool, err: &ProviderError) -> bool {
-    if *retried || err.class() != FailureClass::Retryable {
+    if *retried || err.class() != FailureClass::Retryable || err.is_credential_failure() {
         return false;
     }
     *retried = true;
@@ -223,9 +229,9 @@ fn again(retried: &mut bool, err: &ProviderError) -> bool {
 }
 
 /// The same failure for another message of the batch; a `ProviderError` carries its source
-/// and is not `Clone`, and the class and detail are what a caller reads.
+/// and is not `Clone`, and its facts and detail are what a caller reads.
 fn copy(err: &ProviderError) -> ProviderError {
-    ProviderError::new(err.class(), err.to_string())
+    err.reworded(err.to_string())
 }
 
 #[cfg(test)]

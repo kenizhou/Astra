@@ -13,7 +13,7 @@ use engine_core::{
     calendar::ParticipationStatus,
     ids::ProviderKey,
     search_index::{EventParticipantRow, FtsField, MailAddressRow, MembershipRow},
-    time::Horizon,
+    time::{Horizon, UtcDateTime},
 };
 use engine_store::{
     DerivedWrite, IndexRowCounts, OccurrenceRow, Result, StoreError, TzdataVersion,
@@ -28,10 +28,14 @@ use crate::{convert, sql};
 /// `removed` is cleared **first**, then the upserts, so a single re-expansion batch
 /// (`{removed: [event], occurrences: [fresh]}`) clears the stale occurrences and
 /// writes the fresh ones in one transaction without the clear wiping the new rows.
+///
+/// `began` is when the pass began reading the server: the date of a message stored for the first
+/// time that the server gave no arrival for, unless the write says it is older.
 pub(crate) fn apply_derived(
     tx: &Transaction<'_>,
     scope_key: &str,
     derived: &DerivedWrite,
+    began: UtcDateTime,
 ) -> Result<()> {
     for key in &derived.removed {
         delete_derived_rows(tx, scope_key, key.as_str())?;
@@ -76,8 +80,10 @@ pub(crate) fn apply_derived(
         // Resolved once per batch, not once per row: the account is a property of the scope, and
         // the scope is lease-held for the whole apply.
         let account = scope_account(tx, scope_key)?;
+        let first = derived.first_dates(began);
         for row in &derived.messages {
-            upsert_message(tx, scope_key, &account, row)?;
+            let first = first.get(&row.key).copied().unwrap_or(began);
+            upsert_message(tx, scope_key, &account, row, began, first)?;
         }
         // The graph rows first, then the assignment that reads them: an incoming message has to
         // be *in* the graph before the component it joins is looked up, or it cannot find the
@@ -392,7 +398,7 @@ fn count_for_key(
     usize::try_from(count).map_err(convert::backend)
 }
 
-mod mail;
+pub(crate) mod mail;
 mod threading;
 
 use mail::apply_state_change;
@@ -400,3 +406,5 @@ pub(crate) use mail::{replace_kind, upsert_message};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_membership_date;

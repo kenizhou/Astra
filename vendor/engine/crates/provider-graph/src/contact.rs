@@ -8,28 +8,32 @@ use engine_core::{
         AddressBook, ContactCard, ContactDraft, ContactField, ContactFieldSet, ContactPatch,
         ContactResource, ContactSourceClass,
     },
-    error::FailureClass,
     ids::{AccountId, AddressBookId, ContactId, ProviderKey},
     sync::{SyncScope, SyncState, SyncUpdate},
 };
 use engine_provider::{
-    CalendarWrites, Capabilities, ConnectionInfo, ContactDestination, ContactPhoto,
+    CalendarSync, CalendarWrites, Capabilities, ConnectionInfo, ContactDestination, ContactPhoto,
     ContactSourceSync, ContactUnavailable, ContactWriteReceipt, ContactsProvider, Provider,
-    ProviderResult, ScopeSync, WriteGuard,
+    ProviderResult, ScopeSync, SharedAccount, SharedAccounts, WriteGuard,
 };
 use serde_json::Value;
 
 use crate::{
-    contact_normalize, contact_photo, contact_write,
-    error::{GraphError, unread_answer},
-    transport::GraphClient,
+    contact_normalize, contact_photo, contact_write, delta_link, error::GraphError,
+    transport::GraphClient, write_outcome::unread_answer,
 };
 
 const ROOT_BOOK: &str = "graph-personal-root";
 const ORG_BOOK: &str = "graph-organizational-contacts";
 const DIRECTORY_BOOK: &str = "graph-directory-users";
 const FOLDER_CURSOR: &str = "graph-contact-folders";
-const CONTACT_SELECT: &str = "id,changeKey,displayName,givenName,middleName,surname,title,generation,emailAddresses,businessPhones,homePhones,mobilePhone,businessAddress,homeAddress,otherAddress,companyName,department,jobTitle,personalNotes,birthday,businessHomePage,categories";
+/// Every property of Graph v1.0's `contact` but the folder and the derived email slots
+/// (`primaryEmailAddress` and the next two repeat `emailAddresses`).
+const CONTACT_SELECT: &str = "id,changeKey,createdDateTime,lastModifiedDateTime,displayName,givenName,middleName,surname,title,generation,initials,nickName,fileAs,yomiGivenName,yomiSurname,yomiCompanyName,emailAddresses,imAddresses,businessPhones,homePhones,mobilePhone,businessAddress,homeAddress,otherAddress,companyName,department,jobTitle,profession,officeLocation,manager,assistantName,spouseName,children,personalNotes,birthday,businessHomePage,categories";
+/// What the organisational source has always asked of an `orgContact`, which has none of the
+/// Outlook fields the personal select adds (whether `orgContact` takes this list is unproven: the
+/// test accounts lack `OrgContact.Read.All`).
+const ORG_CONTACT_SELECT: &str = "id,changeKey,displayName,givenName,middleName,surname,title,generation,emailAddresses,businessPhones,homePhones,mobilePhone,businessAddress,homeAddress,otherAddress,companyName,department,jobTitle,personalNotes,birthday,businessHomePage,categories";
 const USER_SELECT: &str = "id,displayName,givenName,surname,mail,userPrincipalName,proxyAddresses,businessPhones,mobilePhone,officeLocation,companyName,department,jobTitle,userType";
 
 /// Which Graph contact source one adapter instance syncs.
@@ -89,9 +93,16 @@ impl GraphContactProvider {
     }
 
     fn new(client: GraphClient, source: GraphContactSource) -> Self {
-        let mut capabilities = Capabilities::none().with_contacts().with_contact_photos();
+        let mut capabilities = Capabilities::none()
+            .with_changes_recorded()
+            .with_contacts()
+            .with_contact_photos();
         if matches!(source, GraphContactSource::Personal(_)) {
-            capabilities = capabilities.with_contact_writes(WriteGuard::Absent);
+            // A mailbox's own folders are what a delegate may be given (`crate::shared`); the
+            // tenant's sources are the same whichever mailbox the client is rooted at.
+            capabilities = capabilities
+                .with_contact_writes(WriteGuard::Absent)
+                .with_shared_accounts(SharedAccounts::ByAddress);
         }
         Self {
             client,
@@ -144,7 +155,7 @@ impl GraphContactProvider {
                 .url(&format!("{path}/delta?$select={CONTACT_SELECT}")),
             GraphContactSource::Organizational => self
                 .client
-                .global_url(&format!("{path}/delta?$select={CONTACT_SELECT}")),
+                .global_url(&format!("{path}/delta?$select={ORG_CONTACT_SELECT}")),
             GraphContactSource::Directory => self
                 .client
                 .global_url(&format!("{path}/delta?$select={USER_SELECT}")),
@@ -155,22 +166,16 @@ impl GraphContactProvider {
         &self,
         cursor: Option<&SyncState>,
     ) -> Result<ContactSourceSync<ContactCard>, GraphError> {
-        let mut recovered = false;
-        let mut delta = cursor.is_some();
-        let mut url = cursor.map_or_else(
-            || self.initial_delta_url(),
-            |cursor| cursor.as_str().to_owned(),
-        );
+        let link = cursor.and_then(|cursor| delta_link::delta_link(cursor.as_str()));
+        let mut recovered = cursor.is_some() && link.is_none();
+        let mut delta = link.is_some();
+        let mut url = link.map_or_else(|| self.initial_delta_url(), str::to_owned);
         let mut changed = Vec::new();
         let mut removed = Vec::new();
         loop {
             let page = match self.client.get(&url).await {
                 Ok(page) => page,
-                Err(error)
-                    if cursor.is_some()
-                        && changed.is_empty()
-                        && error.failure_class() == FailureClass::NeedsResync =>
-                {
+                Err(error) if delta && changed.is_empty() && delta_link::is_refused(&error) => {
                     recovered = true;
                     delta = false;
                     url = self.initial_delta_url();
@@ -265,7 +270,22 @@ impl Provider for GraphContactProvider {
             ..ConnectionInfo::new(self.capabilities)
         }
     }
+
+    /// Checks that this credential can open the contacts of the mailbox at `address`, and that
+    /// they are not the credential's own (`crate::shared`). As for mail, no route lists the
+    /// stores shared with a credential, so enumeration stays at its rejecting default.
+    /// A tenant source belongs to no mailbox, so it has no mechanism, as the trait's default.
+    async fn resolve_shared_account(&self, address: &str) -> ProviderResult<SharedAccount> {
+        if !self.writable() {
+            return Err(engine_provider::ProviderError::invalid_state(
+                "a tenant contact source is the same for every mailbox",
+            ));
+        }
+        crate::shared::resolve_contacts(&self.client, address).await
+    }
 }
+
+impl CalendarSync for GraphContactProvider {}
 
 impl engine_provider::MailboxWrites for GraphContactProvider {}
 impl CalendarWrites for GraphContactProvider {}
@@ -396,7 +416,8 @@ impl ContactsProvider for GraphContactProvider {
     async fn delete_contact(&self, _account: &AccountId, base: &ContactCard) -> ProviderResult<()> {
         require_personal(&self.source)?;
         match self.client.delete(&self.item_url(&base.id), None).await {
-            Ok(()) | Err(GraphError::Status { status: 404, .. }) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(gone) if gone.says_item_gone() => Ok(()),
             Err(error) => Err(error.into_write_error()),
         }
     }
@@ -421,21 +442,14 @@ async fn discover_folders(client: &GraphClient) -> Result<Vec<AddressBook>, Grap
     let mut queue = VecDeque::from([
         client.url("/contactFolders?$select=id,displayName,parentFolderId&$top=100")
     ]);
-    while let Some(mut url) = queue.pop_front() {
-        loop {
-            let page = client.get(&url).await?;
-            for value in values(&page)? {
-                let book = contact_normalize::folder(value)?;
-                queue.push_back(client.url(&format!(
-                    "/contactFolders/{}/childFolders?$select=id,displayName,parentFolderId&$top=100",
-                    book.id.as_str()
-                )));
-                books.push(book);
-            }
-            let Some(next) = page.get("@odata.nextLink").and_then(Value::as_str) else {
-                break;
-            };
-            url = next.into();
+    while let Some(url) = queue.pop_front() {
+        for value in client.all_values(&url, "contact").await? {
+            let book = contact_normalize::folder(&value)?;
+            queue.push_back(client.url(&format!(
+                "/contactFolders/{}/childFolders?$select=id,displayName,parentFolderId&$top=100",
+                book.id.as_str()
+            )));
+            books.push(book);
         }
     }
     books.sort_by(|left, right| left.id.cmp(&right.id));

@@ -9,6 +9,7 @@ use engine_core::{
     membership::Memberships,
     sync::SyncUpdate,
 };
+use engine_http::test_server::{answering, reply};
 use futures_util::StreamExt;
 
 use super::*;
@@ -79,7 +80,7 @@ async fn sync_mailboxes_snapshots_labels_with_roles_and_all_mail() {
     let roles: std::collections::BTreeSet<MailboxRole> =
         objects.iter().filter_map(|m| m.role.clone()).collect();
     assert!(roles.contains(&MailboxRole::Inbox));
-    assert!(roles.contains(&MailboxRole::All)); // the synthetic All Mail
+    assert!(roles.contains(&MailboxRole::Archive)); // the synthetic archive home
     // Present set covers every emitted label (full snapshot each pass).
     assert_eq!(present.len(), objects.len());
 }
@@ -171,7 +172,7 @@ async fn sync_email_backfills_again_when_the_history_cursor_expired() {
         .unwrap();
     // Recovery is a fresh backfill, not an error.
     assert!(!sync.is_snapshot());
-    assert_eq!(sync.next_cursor.as_str(), "reconcile;h=1988");
+    assert_eq!(sync.next_cursor.as_str(), "reconcile;h=1988;lost");
 }
 
 #[tokio::test]
@@ -192,7 +193,7 @@ async fn a_page_refused_partway_still_hands_on_what_it_fetched() {
     ]));
     let account = account();
     let items: Vec<_> = provider
-        .stream_email(&account, None, SyncWindow::full(), 0, 0)
+        .stream_email(&account, None, SyncWindow::full().into(), 0, 0)
         .collect()
         .await;
 
@@ -266,7 +267,7 @@ async fn edit_mail_and_submit_email_route_through_the_provider() {
         .unwrap();
     assert_eq!(sent.email_key.as_str(), "19f7sent0000abcd");
     // Gmail keeps no custom keyword, so the send goes out and says none were kept.
-    assert!(sent.sent_copy_keywords.is_empty());
+    assert!(sent.sent_copy_kept.keywords.is_empty());
 }
 
 #[tokio::test]
@@ -353,6 +354,25 @@ async fn setting_a_name_patches_the_send_as_resource_and_nothing_else() {
     assert_eq!(body["displayName"], "Alice Smith");
     // Naming `sendAsEmail` would ask Gmail to change which address the alias is.
     assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
+}
+
+#[tokio::test]
+async fn a_name_set_with_no_answer_to_say_so_needs_confirming() {
+    for (answer, unknown) in [
+        (reply("500 Internal Server Error", "text/plain", ""), true),
+        (reply("200 OK", "application/json", "{"), false),
+    ] {
+        let (base, _requests) = answering(move |_| answer.clone());
+        let client = GoogleClient::with_base("tok", base, tls(), &retry(), &user_agent()).unwrap();
+        let alice = SenderIdentityId::new("alice@example.com");
+        let set = GmailProvider::new(client)
+            .set_sender_name(&account(), &alice, "Alice Smith")
+            .await;
+        match set {
+            Ok(()) => assert!(!unknown),
+            Err(err) => assert!(unknown && err.requires_confirmation(), "{err:?}"),
+        }
+    }
 }
 
 #[test]

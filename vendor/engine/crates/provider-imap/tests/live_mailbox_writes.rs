@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use engine_core::{
     error::FailureClass,
-    ids::{AccountId, MailboxId, MessageIdHeader},
-    mail::{EmailAddress, Mailbox, MailboxRole},
+    ids::{AccountId, MailboxId, MessageIdHeader, ProviderKey},
+    mail::{EmailAddress, Mailbox, MailboxRole, MessageMetadata},
     sync::SyncUpdate,
 };
 use engine_provider::{Draft, MailEdit, MailboxEdit, MailboxEditReceipt, MailboxWrites, Provider};
@@ -70,10 +70,17 @@ fn listed(all: &[Mailbox], id: &MailboxId) -> Option<Mailbox> {
 
 /// How many messages the folder at `path` holds, read through a provider bound to it.
 async fn count(server: &Server, path: &str, test: &str) -> usize {
+    keys(server, path, test).await.len()
+}
+
+/// The keys of the messages the folder at `path` holds.
+async fn keys(server: &Server, path: &str, test: &str) -> Vec<ProviderKey> {
     let provider = connect_to(server, path, test).await.expect("configured");
     match provider.sync_email(&account(), None).await {
         Ok(scope) => match scope.update {
-            SyncUpdate::Snapshot { objects, .. } => objects.len(),
+            SyncUpdate::Snapshot { objects, .. } => {
+                objects.iter().map(|m| m.id.key().clone()).collect()
+            }
             SyncUpdate::Delta { .. } => panic!("a first pass is a snapshot"),
         },
         Err(err) => panic!("sync {path} on {}: {err}", server.label),
@@ -93,10 +100,7 @@ async fn a_folder_is_made_renamed_and_moved_and_its_children_go_with_it() {
         let root = resolved(
             &edit(
                 &provider,
-                MailboxEdit::Create {
-                    name: unique("FolderWrites"),
-                    parent: None,
-                },
+                MailboxEdit::create(unique("FolderWrites"), None),
                 label,
             )
             .await,
@@ -105,10 +109,7 @@ async fn a_folder_is_made_renamed_and_moved_and_its_children_go_with_it() {
         let receipts = resolved(
             &edit(
                 &provider,
-                MailboxEdit::Create {
-                    name: "Reçus".into(),
-                    parent: Some(root.clone()),
-                },
+                MailboxEdit::create("Reçus", Some(root.clone())),
                 label,
             )
             .await,
@@ -116,10 +117,7 @@ async fn a_folder_is_made_renamed_and_moved_and_its_children_go_with_it() {
         let inner = resolved(
             &edit(
                 &provider,
-                MailboxEdit::Create {
-                    name: "2024".into(),
-                    parent: Some(receipts.clone()),
-                },
+                MailboxEdit::create("2024", Some(receipts.clone())),
                 label,
             )
             .await,
@@ -133,10 +131,7 @@ async fn a_folder_is_made_renamed_and_moved_and_its_children_go_with_it() {
         // Making it again is the retry case: the same folder, and no error.
         let again = edit(
             &provider,
-            MailboxEdit::Create {
-                name: "Reçus".into(),
-                parent: Some(root.clone()),
-            },
+            MailboxEdit::create("Reçus", Some(root.clone())),
             label,
         )
         .await;
@@ -255,24 +250,11 @@ async fn a_trashed_folder_lands_in_trash_with_its_mail_and_a_delete_removes_it_f
         };
 
         let name = unique("Trashed");
-        let root = resolved(
-            &edit(
-                &provider,
-                MailboxEdit::Create {
-                    name: name.clone(),
-                    parent: None,
-                },
-                label,
-            )
-            .await,
-        );
+        let root = resolved(&edit(&provider, MailboxEdit::create(name.clone(), None), label).await);
         let inner = resolved(
             &edit(
                 &provider,
-                MailboxEdit::Create {
-                    name: "Inner".into(),
-                    parent: Some(root.clone()),
-                },
+                MailboxEdit::create("Inner", Some(root.clone())),
                 label,
             )
             .await,
@@ -286,14 +268,17 @@ async fn a_trashed_folder_lands_in_trash_with_its_mail_and_a_delete_removes_it_f
             "Body",
         );
         let key = provider
-            .put_draft(&account(), &draft, None)
+            .put_draft(&account(), &draft, None, &MessageMetadata::default())
             .await
-            .unwrap_or_else(|err| panic!("store a draft on {label}: {err}"));
-        provider
+            .unwrap_or_else(|err| panic!("store a draft on {label}: {err}"))
+            .key;
+        let moved = provider
             .edit_mail(&account(), &MailEdit::move_to(key, inner.clone()))
             .await
             .unwrap_or_else(|err| panic!("move it into {inner} on {label}: {err}"));
-        assert_eq!(count(server, inner.as_str(), test).await, 1, "{label}");
+        let held = keys(server, inner.as_str(), test).await;
+        assert_eq!(held.len(), 1, "{label}");
+        assert_eq!(moved.moved_key.as_ref(), held.first(), "{label}");
 
         let receipt = edit(
             &provider,
@@ -354,10 +339,7 @@ async fn a_parent_made_only_to_hold_a_folder_is_listed_as_not_selectable() {
         let child = resolved(
             &edit(
                 &provider,
-                MailboxEdit::Create {
-                    name: "Child".into(),
-                    parent: Some(parent.clone()),
-                },
+                MailboxEdit::create("Child", Some(parent.clone())),
                 label,
             )
             .await,

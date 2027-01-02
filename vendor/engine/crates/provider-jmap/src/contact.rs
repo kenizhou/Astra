@@ -9,7 +9,7 @@ use engine_core::{
         ContactKind, ContactMember, ContactName, ContactPatch, ContactProperty, ContactResource,
         ContactSourceClass, NameComponent, NameComponentKind, PropertyId,
     },
-    ids::{AccountId, AddressBookId, ContactId},
+    ids::{AccountId, AddressBookId, ContactId, Uid},
     membership::Memberships,
     raw::{RawJsContact, RawProviderJson},
     sync::SyncState,
@@ -25,6 +25,7 @@ use crate::{
     error::{JmapError, set_error_type, set_refusal},
     executor, fetch, fetch_scope,
     request::{Request, capability},
+    uid_lookup,
 };
 
 const CREATION_ID: &str = "new";
@@ -82,7 +83,12 @@ pub(crate) fn card(value: &Value) -> Result<ContactCard, JmapError> {
     let memberships =
         Memberships::new(books).map_err(|error| JmapError::protocol(error.to_string()))?;
     let mut card = ContactCard::new(id, memberships);
-    card.uid = value.get("uid").and_then(Value::as_str).map(str::to_owned);
+    // A `uid` no `Uid` takes (empty, or over its 1024 octets) reads as none, never as a failed
+    // card; the raw JSContact keeps it as sent.
+    card.uid = value
+        .get("uid")
+        .and_then(Value::as_str)
+        .and_then(|uid| Uid::new(uid).ok());
     card.kind = match value
         .get("kind")
         .and_then(Value::as_str)
@@ -135,9 +141,19 @@ fn normalize_name(value: Option<&Value>) -> Option<ContactName> {
             "credential" => NameComponentKind::Suffix,
             other => NameComponentKind::Other(other.to_owned()),
         };
-        name.components
-            .push(NameComponent::new(kind, component.get("value")?.as_str()?));
+        let mut part = NameComponent::new(kind, component.get("value")?.as_str()?);
+        part.phonetic = component
+            .get("phonetic")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        name.components.push(part);
     }
+    name.phonetic_system = value
+        .get("phoneticSystem")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // A form with a script and no system (RFC 9553 §1.5.4 allows either).
+    name.declare_phonetic_script();
     Some(name)
 }
 
@@ -289,18 +305,28 @@ impl ContactsProvider for JmapProvider {
         _account: &AccountId,
         draft: &ContactDraft,
     ) -> ProviderResult<ContactWriteReceipt> {
-        let mut object = contact_write::writable_object(&draft.card);
-        object.insert(
-            "addressBookIds".into(),
-            json!({ draft.address_book.as_str(): true }),
-        );
+        let object = contact_write::create_object(draft);
+        let account = self.contact_account()?;
         let result = self
             .contact_set(json!({
-                "accountId": self.contact_account()?,
+                "accountId": account,
                 "create": { CREATION_ID: object }
             }))
             .await?;
-        check_set_error(&result, "notCreated", CREATION_ID)?;
+        if let Some(refusal) = set_refusal(&result, "notCreated", CREATION_ID) {
+            let uid = object.get("uid").cloned().unwrap_or(Value::Null);
+            let refusal = uid_lookup::create_refusal(
+                self.executor.as_ref(),
+                &[capability::CORE, capability::CONTACTS],
+                "ContactCard",
+                &account,
+                json!({ "uid": uid }),
+                CREATION_ID,
+                refusal,
+            )
+            .await;
+            return Err(refusal.after_write().into());
+        }
         let id = result
             .get("created")
             .and_then(|created| created.get(CREATION_ID))

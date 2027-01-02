@@ -194,7 +194,10 @@ async fn contact_delta_tombstone_cursor_recovery_and_permission_degradation() {
         }),
     )]));
     let result = provider
-        .sync_contacts(&account(), Some(&SyncState::new("stored-cursor")))
+        .sync_contacts(
+            &account(),
+            Some(&SyncState::new("https://graph.test/stored-cursor")),
+        )
         .await
         .unwrap();
     let ContactSourceSync::Available { sync, .. } = result else {
@@ -219,7 +222,26 @@ async fn contact_delta_tombstone_cursor_recovery_and_permission_degradation() {
             })),
         ),
     ]))
-    .sync_contacts(&account(), Some(&SyncState::new("expired-cursor")))
+    .sync_contacts(
+        &account(),
+        Some(&SyncState::new("https://graph.test/expired-cursor")),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        recovered,
+        ContactSourceSync::Available {
+            cursor_recovered: true,
+            sync,
+        } if matches!(sync.update, SyncUpdate::Snapshot { .. })
+    ));
+
+    // A stored cursor that is no link recovers the same way, with no request made for it.
+    let recovered = GraphContactProvider::personal(fake_client(vec![(
+        "/contacts/delta",
+        json!({ "value": [], "@odata.deltaLink": "https://graph.test/fresh" }),
+    )]))
+    .sync_contacts(&account(), Some(&SyncState::new("zzzz")))
     .await
     .unwrap();
     assert!(matches!(

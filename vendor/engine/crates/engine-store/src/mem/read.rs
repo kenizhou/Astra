@@ -1,29 +1,109 @@
 //! The [`StoreRead`](crate::StoreRead) query path for `MemStore`: scope and
 //! object reads, the mail list, op state, and index-row counts.
 
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use engine_core::{
-    ids::{AccountId, MailboxId, ProviderKey, ThreadId},
-    mail::Keyword,
+    ids::{AccountId, MailboxId, ProviderKey},
+    mail::{Category, Keyword, Label, LabelId},
     search_index::MembershipKind,
     sync::SyncScope,
-    time::{ExpansionWindow, Horizon},
+    time::{ExpansionWindow, Horizon, UtcDateTime},
     version::CollectionTag,
     write::PendingOpId,
 };
 use serde_json::Value;
 
-use super::{MemStore, ScopeCell};
+use super::{Inner, MemStore, ScopeCell, list_mail::list_mail};
 use crate::{
     apply::OccurrenceRow,
     error::Result,
     lease::Clock,
+    list_order::{MailFilter, MailListScope, MailOrder},
+    list_page::{MailListChanges, MailListGrouping, MailListPage, MailListReader, MailListSource},
     outbox::{PendingOpRow, PendingOpState},
-    read::{IndexRowCounts, MailListRow, MailSelector, SchemaStatus, StoreRead},
-    settle::stays_listed,
+    place::MailPlace,
+    read::{IndexRowCounts, MailListRow, MailSelector, MailboxCounts, StoreRead},
+    schema_status::SchemaStatus,
+    settle::{Recorded, stays_listed},
 };
+
+impl<C: Clock> MemStore<C> {
+    /// `account`'s ops that `keep` keeps by what a read shows of them, in the order queued.
+    fn rows_of(
+        &self,
+        account: &AccountId,
+        keep: impl Fn(&super::OpCell, &Recorded) -> bool,
+    ) -> Result<Vec<PendingOpRow>> {
+        rows_of(&self.read(), account, self.clock.now(), keep)
+    }
+}
+
+/// `account`'s ops in `inner` that `keep` keeps by what a read at `now` shows of them, in the order
+/// queued.
+fn rows_of(
+    inner: &Inner,
+    account: &AccountId,
+    now: UtcDateTime,
+    keep: impl Fn(&super::OpCell, &Recorded) -> bool,
+) -> Result<Vec<PendingOpRow>> {
+    let mut rows = Vec::new();
+    for (id, cell) in inner.ops.iter().filter(|(_, op)| op.account == *account) {
+        let view = cell.view(now)?;
+        if keep(cell, &view) {
+            rows.push(PendingOpRow {
+                id: *id,
+                kind: Some(cell.op.kind),
+                idempotency_key: cell.op.idempotency_key.clone(),
+                resource_key: cell.op.resource_key.clone(),
+                payload: cell.op.payload.clone(),
+                state: view.state,
+                attempts: view.attempts,
+                next_attempt_at: view.next_attempt_at,
+                failure_class: view.failure_class,
+                detail: view.detail,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// A list's reads, over one locked state.
+struct ListSource<'a> {
+    inner: &'a Inner,
+    now: UtcDateTime,
+}
+
+impl MailListSource for ListSource<'_> {
+    fn list_mail(
+        &self,
+        accounts: &[AccountId],
+        select: MailSelector<'_>,
+        limit: usize,
+    ) -> Result<Vec<MailListRow>> {
+        Ok(list_mail(self.inner, accounts, select, limit))
+    }
+
+    fn list_mail_edits(&self, account: &AccountId) -> Result<Vec<PendingOpRow>> {
+        rows_of(self.inner, account, self.now, |cell, view| {
+            cell.is_listed_edit(view.state, view.detail.as_deref())
+        })
+    }
+
+    fn account_scopes(&self, account: &AccountId) -> Result<Vec<SyncScope>> {
+        let scopes = self.inner.scopes.keys();
+        Ok(scopes
+            .filter(|scope| scope.account() == account)
+            .cloned()
+            .collect())
+    }
+
+    fn objects(&self, scope: &SyncScope) -> Result<Vec<Value>> {
+        let cell = self.inner.scopes.get(scope);
+        Ok(cell.map_or_else(Vec::new, |cell| cell.objects.values().cloned().collect()))
+    }
+}
 
 #[async_trait]
 impl<C: Clock> StoreRead for MemStore<C> {
@@ -36,7 +116,7 @@ impl<C: Clock> StoreRead for MemStore<C> {
     }
 
     async fn has_ungrouped_graphed_mail(&self, account: &AccountId) -> Result<bool> {
-        let inner = self.lock();
+        let inner = self.read();
         Ok(inner.scopes.iter().any(|(scope, cell)| {
             scope.account() == account
                 && cell.messages.iter().any(|(key, row)| {
@@ -46,7 +126,7 @@ impl<C: Clock> StoreRead for MemStore<C> {
     }
 
     async fn account_scopes(&self, account: AccountId) -> Result<Vec<SyncScope>> {
-        let inner = self.lock();
+        let inner = self.read();
         let mut scopes: Vec<SyncScope> = inner
             .scopes
             .keys()
@@ -73,8 +153,16 @@ impl<C: Clock> StoreRead for MemStore<C> {
             .and_then(|cell| cell.collection_tag.clone()))
     }
 
+    async fn fetch_window(&self, scope: &SyncScope) -> Result<Option<Horizon>> {
+        Ok(self
+            .lock()
+            .scopes
+            .get(scope)
+            .and_then(|cell| cell.fetch_window))
+    }
+
     async fn object_keys(&self, scope: &SyncScope) -> Result<Vec<ProviderKey>> {
-        let inner = self.lock();
+        let inner = self.read();
         let mut keys: Vec<ProviderKey> = inner
             .scopes
             .get(scope)
@@ -85,15 +173,46 @@ impl<C: Clock> StoreRead for MemStore<C> {
     }
 
     async fn object_payload(&self, scope: &SyncScope, key: &ProviderKey) -> Result<Option<Value>> {
-        let inner = self.lock();
+        let inner = self.read();
         Ok(inner
             .scopes
             .get(scope)
             .and_then(|c| c.objects.get(key).cloned()))
     }
 
+    async fn object_payloads(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<Vec<(ProviderKey, Value)>> {
+        let inner = self.read();
+        let Some(cell) = inner.scopes.get(scope) else {
+            return Ok(Vec::new());
+        };
+        let wanted: BTreeSet<&ProviderKey> = keys.iter().collect();
+        Ok(wanted
+            .into_iter()
+            .filter_map(|key| Some((key.clone(), cell.objects.get(key)?.clone())))
+            .collect())
+    }
+
+    async fn mail_arrivals(
+        &self,
+        scope: &SyncScope,
+        keys: &[ProviderKey],
+    ) -> Result<BTreeMap<ProviderKey, UtcDateTime>> {
+        let inner = self.read();
+        let Some(cell) = inner.scopes.get(scope) else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(keys
+            .iter()
+            .filter_map(|key| Some((key.clone(), cell.messages.get(key)?.date_utc?)))
+            .collect())
+    }
+
     async fn scope_objects(&self, scope: &SyncScope) -> Result<Vec<(ProviderKey, Value)>> {
-        let inner = self.lock();
+        let inner = self.read();
         let mut objects: Vec<(ProviderKey, Value)> = inner
             .scopes
             .get(scope)
@@ -114,39 +233,120 @@ impl<C: Clock> StoreRead for MemStore<C> {
         select: MailSelector<'_>,
         limit: usize,
     ) -> Result<Vec<MailListRow>> {
-        let wanted: BTreeSet<&AccountId> = accounts.iter().collect();
-        let inner = self.lock();
-        // The reference store has no index to seek into, so it scans every scope of every named
-        // account and orders in memory. What it pins is the *answer*; a backend that stores an
-        // ordered index on the date column reads only the rows it returns.
-        let mut rows: Vec<MailListRow> = Vec::new();
-        for (scope, cell) in &inner.scopes {
-            if !wanted.contains(scope.account()) {
-                continue;
-            }
-            // Mail rows are cleared on tombstone (`remove_derived`), so the stored ones are
-            // exactly the scope's live mail objects — no separate liveness join needed.
+        Ok(list_mail(&self.read(), accounts, select, limit))
+    }
+
+    async fn list_mail_page(
+        &self,
+        mailboxes: &[(AccountId, MailboxId)],
+        grouping: MailListGrouping,
+        after: Option<&MailPlace>,
+        limit: usize,
+    ) -> Result<MailListPage> {
+        let inner = self.read();
+        let now = self.clock.now();
+        let source = ListSource { inner: &inner, now };
+        MailListReader::new(source, mailboxes, grouping)?.page(after, limit)
+    }
+
+    async fn list_mail_changes(
+        &self,
+        mailboxes: &[(AccountId, MailboxId)],
+        grouping: MailListGrouping,
+        account: &AccountId,
+        keys: &[ProviderKey],
+    ) -> Result<MailListChanges> {
+        let inner = self.read();
+        let now = self.clock.now();
+        let source = ListSource { inner: &inner, now };
+        MailListReader::new(source, mailboxes, grouping)?.of_keys(account, keys)
+    }
+
+    async fn list_mail_ordered(
+        &self,
+        scope: MailListScope<'_>,
+        filter: Option<MailFilter<'_>>,
+        order: MailOrder,
+        limit: usize,
+    ) -> Result<Vec<MailListRow>> {
+        Ok(super::list_order::list(
+            &self.read(),
+            scope,
+            filter,
+            order,
+            limit,
+        ))
+    }
+
+    async fn count_mail(
+        &self,
+        scope: MailListScope<'_>,
+        filter: Option<MailFilter<'_>>,
+    ) -> Result<usize> {
+        Ok(super::list_order::count(&self.read(), scope, filter))
+    }
+
+    async fn oldest_in_mailbox(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<Option<UtcDateTime>> {
+        let inner = self.read();
+        Ok(inner
+            .scopes
+            .iter()
+            .filter(|(scope, _)| scope.account() == account)
+            .flat_map(|(_, cell)| {
+                cell.messages
+                    .iter()
+                    .filter(|(key, _)| mailboxes_of(cell, key).contains(mailbox))
+                    .filter_map(|(_, mail)| mail.date_utc)
+            })
+            .min())
+    }
+
+    async fn mailbox_counts(
+        &self,
+        account: &AccountId,
+    ) -> Result<BTreeMap<MailboxId, MailboxCounts>> {
+        let inner = self.read();
+        let mut counts: BTreeMap<MailboxId, MailboxCounts> = BTreeMap::new();
+        for (_, cell) in inner
+            .scopes
+            .iter()
+            .filter(|(scope, _)| scope.account() == account)
+        {
             for (key, mail) in &cell.messages {
-                if !selects(select, key, mail.thread_id.as_ref()) {
-                    continue;
+                for mailbox in mailboxes_of(cell, key) {
+                    let entry = counts.entry(mailbox).or_default();
+                    entry.total += 1;
+                    entry.unread += usize::from(mail.flags.is_unread());
                 }
-                rows.push(MailListRow {
-                    account: scope.account().clone(),
-                    mailboxes: mailboxes_of(cell, key),
-                    keywords: keywords_of(cell, key),
-                    mail: mail.clone(),
-                });
             }
         }
-        // Newest first, undated last, ties broken on the row's own identity so the sequence — and
-        // so the window `limit` cuts — is the same on every read of an unchanged store.
-        rows.sort_by(|a, b| {
-            Reverse(a.mail.date_utc)
-                .cmp(&Reverse(b.mail.date_utc))
-                .then_with(|| (&a.account, &a.mail.key).cmp(&(&b.account, &b.mail.key)))
-        });
-        rows.truncate(limit);
-        Ok(rows)
+        Ok(counts)
+    }
+
+    async fn mailbox_counts_of(
+        &self,
+        account: &AccountId,
+        mailbox: &MailboxId,
+    ) -> Result<MailboxCounts> {
+        let inner = self.read();
+        let mut counts = MailboxCounts::default();
+        for (_, cell) in inner
+            .scopes
+            .iter()
+            .filter(|(scope, _)| scope.account() == account)
+        {
+            for (key, mail) in &cell.messages {
+                if mailboxes_of(cell, key).contains(mailbox) {
+                    counts.total += 1;
+                    counts.unread += usize::from(mail.flags.is_unread());
+                }
+            }
+        }
+        Ok(counts)
     }
 
     async fn scope_occurrences(
@@ -154,7 +354,7 @@ impl<C: Clock> StoreRead for MemStore<C> {
         scope: &SyncScope,
         window: Horizon,
     ) -> Result<Vec<OccurrenceRow>> {
-        let inner = self.lock();
+        let inner = self.read();
         // Occurrences are cleared on tombstone (`remove_derived`), so the stored rows are
         // exactly the live events' — no liveness join needed, as for the mail index.
         let Some(cell) = inner.scopes.get(scope) else {
@@ -180,7 +380,7 @@ impl<C: Clock> StoreRead for MemStore<C> {
 
     async fn pending_op_state(&self, id: PendingOpId) -> Result<Option<PendingOpState>> {
         let now = self.clock.now();
-        let inner = self.lock();
+        let inner = self.read();
         inner
             .ops
             .get(&id)
@@ -189,32 +389,15 @@ impl<C: Clock> StoreRead for MemStore<C> {
     }
 
     async fn list_pending_ops(&self, account: AccountId) -> Result<Vec<PendingOpRow>> {
+        self.rows_of(&account, |cell, view| {
+            stays_listed(Some(cell.op.kind), view.state)
+        })
+    }
+
+    async fn list_mail_edits(&self, account: AccountId) -> Result<Vec<PendingOpRow>> {
         let now = self.clock.now();
-        let inner = self.lock();
-        // `ops` is a BTreeMap keyed by id, so this is already enqueue order.
-        let mut rows = Vec::new();
-        for (id, cell) in &inner.ops {
-            if cell.account != account {
-                continue;
-            }
-            let view = cell.view(now)?;
-            if !stays_listed(Some(cell.op.kind), view.state) {
-                continue;
-            }
-            rows.push(PendingOpRow {
-                id: *id,
-                kind: Some(cell.op.kind),
-                idempotency_key: cell.op.idempotency_key.clone(),
-                resource_key: cell.op.resource_key.clone(),
-                payload: cell.op.payload.clone(),
-                state: view.state,
-                attempts: view.attempts,
-                next_attempt_at: view.next_attempt_at,
-                failure_class: view.failure_class,
-                detail: view.detail,
-            });
-        }
-        Ok(rows)
+        let inner = self.read();
+        ListSource { inner: &inner, now }.list_mail_edits(&account)
     }
 
     async fn index_row_counts(
@@ -222,7 +405,7 @@ impl<C: Clock> StoreRead for MemStore<C> {
         scope: &SyncScope,
         key: &ProviderKey,
     ) -> Result<IndexRowCounts> {
-        let inner = self.lock();
+        let inner = self.read();
         let Some(cell) = inner.scopes.get(scope) else {
             return Ok(IndexRowCounts::default());
         };
@@ -236,20 +419,35 @@ impl<C: Clock> StoreRead for MemStore<C> {
             participants: cell.participants.get(key).map_or(0, Vec::len),
         })
     }
-}
 
-/// Whether one stored row is named by `select`. An empty `Threads`/`Keys` slice names nothing,
-/// which is what makes "complete these conversations" with no conversations a no-op.
-fn selects(select: MailSelector<'_>, key: &ProviderKey, thread: Option<&ThreadId>) -> bool {
-    match select {
-        MailSelector::Newest => true,
-        MailSelector::Threads(threads) => thread.is_some_and(|id| threads.contains(id)),
-        MailSelector::Keys(keys) => keys.contains(key),
+    async fn account_labels(&self, account: &AccountId) -> Result<Vec<Label>> {
+        Ok(self.read().labels.get(account).cloned().unwrap_or_default())
+    }
+
+    async fn labels_in_use(&self, account: &AccountId) -> Result<BTreeSet<LabelId>> {
+        let inner = self.read();
+        let mut in_use = BTreeSet::new();
+        for (_, cell) in inner
+            .scopes
+            .iter()
+            .filter(|(scope, _)| scope.account() == account)
+        {
+            for key in cell.messages.keys() {
+                in_use.extend(
+                    keywords_of(cell, key)
+                        .into_iter()
+                        .filter(LabelId::is_label_keyword)
+                        .map(LabelId::Keyword),
+                );
+                in_use.extend(categories_of(cell, key).into_iter().map(LabelId::Category));
+            }
+        }
+        Ok(in_use)
     }
 }
 
-/// One message's mailbox membership, out of the junction rows that hold every axis.
-fn keywords_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<Keyword> {
+/// One message's keywords, out of the junction rows that hold every axis.
+pub(super) fn keywords_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<Keyword> {
     cell.memberships
         .get(key)
         .into_iter()
@@ -259,7 +457,18 @@ fn keywords_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<Keyword> {
         .collect()
 }
 
-fn mailboxes_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<MailboxId> {
+/// One message's categories, out of the same junction rows.
+pub(super) fn categories_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<Category> {
+    cell.memberships
+        .get(key)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.kind == MembershipKind::Category)
+        .filter_map(|row| Category::new(row.value.as_str()).ok())
+        .collect()
+}
+
+pub(super) fn mailboxes_of(cell: &ScopeCell, key: &ProviderKey) -> Vec<MailboxId> {
     cell.memberships
         .get(key)
         .into_iter()

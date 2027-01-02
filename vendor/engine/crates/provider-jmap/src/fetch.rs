@@ -15,8 +15,9 @@ use serde_json::{Map, Value, json};
 use crate::{
     error::JmapError,
     executor::Executor,
-    request::{Request, result_ref, with_back_reference},
-    sync_ops::{Changes, clamp_limit, objects},
+    request::{CallId, Request, ResultRef, with_back_reference},
+    response::Response,
+    sync_ops::{Changes, clamp_limit, objects, state},
     walk::{Order, Walk},
 };
 
@@ -66,6 +67,8 @@ pub(crate) struct MemberPass<'f, 'a> {
     filter: Option<Value>,
     limit: usize,
     step: Step<'f, 'a>,
+    /// Whether the delta is on its second walk ([`DeltaPage::behind`]).
+    walking_on: bool,
 }
 
 enum Step<'f, 'a> {
@@ -91,6 +94,8 @@ pub(crate) struct PassPage<T: SyncObject> {
     pub(crate) total: Option<usize>,
     /// The cursor the pass ends on, on its last page only.
     pub(crate) next_cursor: Option<SyncState>,
+    /// Whether the pass ended before the server's changes did.
+    pub(crate) cut_short: bool,
 }
 
 impl<'f, 'a> MemberPass<'f, 'a> {
@@ -109,6 +114,7 @@ impl<'f, 'a> MemberPass<'f, 'a> {
             filter,
             limit: clamp_limit(limit, fetch.executor.session().limits().max_objects_in_get),
             step: Step::Start(cursor.cloned()),
+            walking_on: false,
         }
     }
 
@@ -146,6 +152,7 @@ impl<'f, 'a> MemberPass<'f, 'a> {
                         present: Vec::new(),
                         total: None,
                         next_cursor: Some(since),
+                        cut_short: true,
                     }),
                     other => Ok(self.delta(other?)),
                 }
@@ -188,11 +195,16 @@ impl<'f, 'a> MemberPass<'f, 'a> {
             present: page.present,
             total: page.total,
             next_cursor,
+            cut_short: false,
         })
     }
 
     fn delta<T: SyncObject>(&mut self, page: DeltaPage<T>) -> PassPage<T> {
-        let next_cursor = if page.has_more {
+        // The first walk's end may have been fixed before the pass began, by a pass it resumes. A
+        // second begins inside the pass, so wherever it ends it holds everything from before it.
+        let walk_on = !page.has_more && page.behind && !self.walking_on;
+        self.walking_on |= walk_on;
+        let next_cursor = if page.has_more || walk_on {
             self.step = Step::Delta(page.new_state);
             None
         } else {
@@ -206,17 +218,24 @@ impl<'f, 'a> MemberPass<'f, 'a> {
             present: Vec::new(),
             total: None,
             next_cursor,
+            cut_short: false,
         }
     }
 }
 
 /// One `Foo/changes` page, its created ids fetched whole and its updated ids as state.
-struct DeltaPage<T: SyncObject> {
-    changed: Vec<T>,
-    patched: Vec<T::Patch>,
-    removed: Vec<ProviderKey>,
-    new_state: SyncState,
-    has_more: bool,
+pub(crate) struct DeltaPage<T: SyncObject> {
+    pub(crate) changed: Vec<T>,
+    pub(crate) patched: Vec<T::Patch>,
+    pub(crate) removed: Vec<ProviderKey>,
+    pub(crate) new_state: SyncState,
+    /// `hasMoreChanges`.
+    pub(crate) has_more: bool,
+    /// Whether the updated objects were read at another state than `new_state`: the type had
+    /// changed again. A `has_more` of `false` should rule that out, since RFC 8620 §5.2 makes
+    /// `newState` the current state then, but Stalwart fixes a walk's end when the walk begins
+    /// (STALWART-20 in `spec-deviations.md`).
+    pub(crate) behind: bool,
 }
 
 /// Fetches `ids` of `fetch`'s type by name, with `fetch.properties`. An id destroyed since it was
@@ -245,7 +264,7 @@ pub(crate) async fn get_ids<T>(
 /// objects via two `Foo/get` back-references. A page that claims more changes without moving its
 /// state is answered as `cannotCalculateChanges` (RFC 8620 §5.2), the answer a server with no
 /// intermediate state to offer gives, so it is never paged forever.
-async fn delta_page<T: SyncObject>(
+pub(crate) async fn delta_page<T: SyncObject>(
     fetch: &MemberFetch<'_>,
     since: &SyncState,
     limit: usize,
@@ -255,22 +274,65 @@ async fn delta_page<T: SyncObject>(
     // An updated id costs only the type's mutable half.
     let call = changes_request(fetch, since, limit, Some(updated_handling.properties));
     let resp = fetch.executor.execute(&call.request).await?;
-    let diff = Changes::parse(resp.result(&call.changes)?)?;
+    let diff = Changes::parse(changes_result(fetch, limit, &resp, &call.changes).await?)?;
     if diff.has_more && diff.new_state == *since {
         return Err(cannot_calculate_changes(call.changes));
     }
+    let updated = resp.result(&call.updated)?;
+    let read_at = updated.get("state").and_then(Value::as_str);
     Ok(DeltaPage {
         changed: objects(resp.result(&call.created)?, normalize)?,
-        patched: objects(resp.result(&call.updated)?, updated_handling.normalize)?,
+        patched: objects(updated, updated_handling.normalize)?,
         removed: diff.destroyed,
+        behind: read_at != Some(diff.new_state.as_str()),
         new_state: diff.new_state,
         has_more: diff.has_more,
     })
 }
 
+/// A `Foo/changes` call's result, a state the server cannot read answered as one it cannot
+/// calculate from.
+///
+/// RFC 8620 §5.2 names `cannotCalculateChanges` for a state too old to answer from, and says
+/// nothing of one that is no state at all; Stalwart answers that with `invalidArguments`
+/// (`docs/agent-guidance/jmap.md`). Both are the same dead end, and both recover with a snapshot.
+/// The state is the only argument of this call that comes from storage, but not the only one: a
+/// server that refuses its own current state as well refuses another, no snapshot would help, and
+/// that refusal is the error.
+pub(crate) async fn changes_result<'r>(
+    fetch: &MemberFetch<'_>,
+    limit: usize,
+    resp: &'r Response,
+    call_id: &CallId,
+) -> Result<&'r Value, JmapError> {
+    match resp.result(call_id) {
+        Err(JmapError::Method { error_type, .. }) if error_type == "invalidArguments" => {
+            let mut current = Request::new(fetch.using.iter().copied());
+            let get = current.invoke(
+                format!("{}/get", fetch.type_name),
+                json!({ "accountId": fetch.account, "ids": [] }),
+            );
+            let answer = fetch.executor.execute(&current).await?;
+            let current = state(answer.result(&get)?, "state")?;
+            let mut again = Request::new(fetch.using.iter().copied());
+            let changes = again.invoke(
+                format!("{}/changes", fetch.type_name),
+                changes_arguments(fetch.account, &current, limit),
+            );
+            fetch.executor.execute(&again).await?.result(&changes)?;
+            Err(cannot_calculate_changes(call_id.clone()))
+        }
+        other => other,
+    }
+}
+
+fn changes_arguments(account: &str, since: &SyncState, limit: usize) -> Value {
+    json!({ "accountId": account, "sinceState": since.as_str(), "maxChanges": limit })
+}
+
 /// The `cannotCalculateChanges` method error (RFC 8620 §5.2) for `call_id`, which the caller
 /// recovers from with a snapshot.
-pub(crate) fn cannot_calculate_changes(call_id: String) -> JmapError {
+pub(crate) fn cannot_calculate_changes(call_id: CallId) -> JmapError {
     JmapError::Method {
         call_id,
         error_type: "cannotCalculateChanges".to_owned(),
@@ -283,11 +345,11 @@ pub(crate) struct ChangesRequest {
     /// The request to execute.
     pub(crate) request: Request,
     /// The `Foo/changes` call id.
-    pub(crate) changes: String,
+    pub(crate) changes: CallId,
     /// The call id of the `Foo/get` over the created ids.
-    pub(crate) created: String,
+    pub(crate) created: CallId,
     /// The call id of the `Foo/get` over the updated ids.
-    pub(crate) updated: String,
+    pub(crate) updated: CallId,
 }
 
 /// Builds a [`ChangesRequest`] from `since`; `updated_properties` narrows the `Foo/get` of the
@@ -302,7 +364,7 @@ pub(crate) fn changes_request(
     let changes_method = format!("{}/changes", fetch.type_name);
     let changes = request.invoke(
         changes_method.clone(),
-        json!({ "accountId": fetch.account, "sinceState": since.as_str(), "maxChanges": limit }),
+        changes_arguments(fetch.account, since, limit),
     );
     let mut get = |path: &str, properties: Option<&[&str]>| {
         request.invoke(
@@ -324,7 +386,7 @@ pub(crate) fn changes_request(
 /// via a `#ids` result back-reference (RFC 8620 §3.7).
 fn back_ref_get(
     account: &str,
-    result_of: &str,
+    result_of: &CallId,
     name: &str,
     path: &str,
     properties: Option<&[&str]>,
@@ -334,5 +396,5 @@ fn back_ref_get(
     if let Some(props) = properties {
         args.insert("properties".to_owned(), json!(props));
     }
-    with_back_reference(args, "ids", result_ref(result_of, name, path))
+    with_back_reference(args, "ids", &ResultRef::new(result_of, name, path))
 }

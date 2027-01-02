@@ -34,8 +34,8 @@ use engine_core::{
     sync::{JmapDataType, SyncState, SyncUpdate},
 };
 use engine_provider::{
-    CalendarWrites, Capabilities, ConnectionInfo, EmailChunk, EmailStream, Provider, ProviderError,
-    ProviderResult, ScopeSync,
+    CalendarSync, CalendarWrites, Capabilities, ConnectionInfo, EmailChunk, EmailStream, Provider,
+    ProviderError, ProviderResult, ScopeSync,
 };
 
 fn account() -> AccountId {
@@ -214,7 +214,7 @@ impl Provider for SimProvider {
         &'a self,
         _account: &'a AccountId,
         cursor: Option<&'a SyncState>,
-        _window: SyncWindow,
+        _window: engine_core::sync::MailboxWindows,
         _fetch_batch: usize,
         _chunk_size: usize,
     ) -> EmailStream<'a> {
@@ -248,11 +248,13 @@ impl Provider for SimProvider {
     }
 }
 
+impl CalendarSync for SimProvider {}
+
 impl engine_provider::MailboxWrites for SimProvider {}
 impl CalendarWrites for SimProvider {}
 
-/// The client's in-memory mailbox view, updated purely from streamed change events —
-/// what a native list-view binds to. Keyed by provider key so upserts replace.
+/// The client's in-memory mailbox view, filled from the messages each commit brings. Keyed by
+/// provider key so upserts replace.
 #[derive(Default)]
 struct ClientView {
     order: Vec<ProviderKey>,
@@ -269,10 +271,6 @@ impl ClientView {
             self.subjects
                 .insert(key, message.envelope.subject.clone().unwrap_or_default());
         }
-        for key in commit.removed {
-            self.order.retain(|k| k != key);
-            self.subjects.remove(key);
-        }
     }
 
     fn len(&self) -> usize {
@@ -288,5 +286,7 @@ fn responsive() -> StreamTuning {
 
 #[path = "scenarios/cases.rs"]
 mod cases;
+#[path = "scenarios/previews.rs"]
+mod previews;
 #[path = "scenarios/size_cap.rs"]
 mod size_cap;

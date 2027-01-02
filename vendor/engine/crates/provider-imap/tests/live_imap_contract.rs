@@ -18,9 +18,10 @@
 mod imap_live;
 
 use engine_core::{ids::AccountId, mail::MailboxRole, sync::SyncWindow, time::CalendarDate};
-use engine_provider::Provider;
+use engine_provider::{ConnectObserver, ConnectStep, Credential, Provider};
 use futures_util::StreamExt;
-use imap_live::{SERVERS, connect, find, folders};
+use imap_live::{SERVERS, connect, find, folders, no_verify_connector};
+use provider_imap::{ImapAccount, ImapConfig};
 
 #[tokio::test]
 async fn the_account_has_exactly_one_folder_for_each_special_role() {
@@ -140,6 +141,57 @@ async fn the_folder_list_carries_its_unread_counts() {
 }
 
 #[tokio::test]
+async fn the_folder_list_carries_the_servers_total_for_each_folder() {
+    for server in &SERVERS {
+        let Some(provider) = connect(
+            server,
+            "the_folder_list_carries_the_servers_total_for_each_folder",
+        )
+        .await
+        else {
+            continue;
+        };
+        let all = folders(&provider).await;
+
+        // The total rides the same `STATUS` as the unread count, so it is asked for or it is
+        // absent; and a folder cannot hold fewer messages than it holds unread ones.
+        for mailbox in &all {
+            let total = mailbox.total_count.unwrap_or_else(|| {
+                panic!("{} left {} without a total", server.label, mailbox.name)
+            });
+            assert!(
+                mailbox.unread_count.is_some_and(|unread| total >= unread),
+                "{}: {} holds {total} but {:?} unread",
+                server.label,
+                mailbox.name,
+                mailbox.unread_count
+            );
+        }
+
+        // An independent count: every message one unbounded pass over INBOX streams, which
+        // reads the folder by UID rather than through `STATUS`. At least, not equal: `MESSAGES`
+        // also counts a message flagged `\Deleted` that is not expunged yet, which a pass may
+        // skip.
+        let inbox = all
+            .iter()
+            .find(|mailbox| mailbox.role == Some(MailboxRole::Inbox))
+            .expect("an inbox");
+        let streamed = u32::try_from(streamed(&provider, SyncWindow::full()).await).unwrap();
+        assert!(
+            streamed > 0,
+            "{}: the seeded inbox streams mail",
+            server.label
+        );
+        assert!(
+            inbox.total_count.is_some_and(|total| total >= streamed),
+            "{}: the inbox's total {:?} counts every message streaming it yields ({streamed})",
+            server.label,
+            inbox.total_count
+        );
+    }
+}
+
+#[tokio::test]
 async fn no_mailbox_is_invented_from_a_completion_line() {
     for server in &SERVERS {
         let Some(provider) = connect(server, "no_mailbox_is_invented_from_a_completion_line").await
@@ -230,7 +282,7 @@ async fn one_mailbox_has_one_identity_on_either_dialect() {
 /// Every message one pass over INBOX streams, under `window`.
 async fn streamed(provider: &imap_live::LiveProvider, window: SyncWindow) -> usize {
     let account = AccountId::try_from("live-contract").unwrap();
-    let mut stream = provider.stream_email(&account, None, window, 50, 20);
+    let mut stream = provider.stream_email(&account, None, window.into(), 50, 20);
     let mut total = 0;
     while let Some(chunk) = stream.next().await {
         total += chunk.expect("a streamed chunk").changed.len();
@@ -262,5 +314,43 @@ async fn a_window_that_covers_the_whole_folder_streams_every_message() {
         .await;
         assert!(everything > 2, "{}: the seed holds several", server.label);
         assert_eq!(since_long_ago, everything, "{}", server.label);
+    }
+}
+
+/// Keeps the features a session reported.
+#[derive(Default)]
+struct Features(std::sync::Mutex<Vec<String>>);
+
+impl ConnectObserver for Features {
+    fn step(&self, step: &ConnectStep<'_>) {
+        if let ConnectStep::Negotiated { features, .. } = step {
+            *self.0.lock().unwrap() = features.iter().map(|f| (*f).to_owned()).collect();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_is_told_the_session_can_move_and_expunge_by_uid() {
+    for server in &SERVERS {
+        let Ok(addr) = std::env::var(server.addr_var) else {
+            eprintln!("skipping: {} unset", server.addr_var);
+            continue;
+        };
+        let seen = std::sync::Arc::new(Features::default());
+        let credential = Credential::password(server.account, server.password);
+        let config =
+            ImapConfig::new(&addr, "localhost", credential).with_connect_observer(seen.clone());
+        ImapAccount::connect(&config, no_verify_connector())
+            .await
+            .unwrap_or_else(|err| panic!("{}: {err}", server.label));
+
+        let features = seen.0.lock().unwrap().clone();
+        for wanted in ["MOVE", "UIDPLUS", "SPECIAL-USE"] {
+            assert!(
+                features.iter().any(|feature| feature == wanted),
+                "{}: no {wanted} in {features:?}",
+                server.label
+            );
+        }
     }
 }

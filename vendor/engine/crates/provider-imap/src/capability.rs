@@ -29,10 +29,10 @@ use std::collections::BTreeSet;
 /// and the capability that advertises it.
 const IMAP4REV2: &str = "IMAP4rev2";
 
-/// An optional IMAP extension this client changes its behaviour for.
+/// An optional IMAP extension this client uses.
 ///
-/// Deliberately only the ones something actually consults: an entry here that no code
-/// reads is a claim about a server nobody checks.
+/// Deliberately only the ones the client acts on: an entry here for one it never uses is a
+/// claim about a server nobody checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Extension {
     /// `IDLE` (RFC 2177) — a standing connection can be pushed change notifications.
@@ -41,6 +41,10 @@ pub(crate) enum Extension {
     ListStatus,
     /// `SPECIAL-USE` (RFC 6154) — `LIST` can be asked for the role attributes.
     SpecialUse,
+    /// `CREATE-SPECIAL-USE` (RFC 6154 §3) — a `CREATE` can give the new folder a role with a
+    /// `USE` parameter. Apart from `SPECIAL-USE`: a server may list roles and let no client set
+    /// one.
+    CreateSpecialUse,
     /// `QRESYNC` (RFC 7162) — a mailbox delta can reconcile flags and expunges.
     Qresync,
     /// `NAMESPACE` (RFC 2342) — the server says which part of the mailbox tree is the
@@ -71,15 +75,36 @@ pub(crate) enum Extension {
     /// `HIGHESTMODSEQ` without CONDSTORE, and it moves on every change to the folder (an
     /// arrival, a flag, a removal). So an unchanged value means an unchanged folder.
     XymHighestModseq,
+    /// `SORT` (RFC 5256) — a `UID SORT` returns the matching messages in a requested order.
+    Sort,
+    /// `ESORT` (RFC 5267) — `SORT` takes `RETURN (…)` options, so its answer is one
+    /// `* ESEARCH … ALL <sequence-set>` line. Needs no `ENABLE`.
+    Esort,
+    /// `ESEARCH` (RFC 4731) — the extended search answer, and `RETURN` options on `SEARCH`.
+    /// IMAP4rev2 folds it in (RFC 9051 Appendix E item 3).
+    Esearch,
+    /// `LITERAL+` (RFC 7888 §3) — a literal may be sent as `{n+}`, so a command carrying one is a
+    /// single write the server never answers with a continuation request.
+    LiteralPlus,
+    /// `LITERAL-` (RFC 7888 §4) — as `LITERAL+`, for literals of at most 4096 bytes. IMAP4rev2
+    /// folds it in (Appendix E item 3).
+    LiteralMinus,
+    /// `MOVE` (RFC 6851): `UID MOVE`. A move is sent without asking this first, so it is here for
+    /// a host to read. IMAP4rev2 folds it in (Appendix E item 2).
+    Move,
+    /// `UIDPLUS` (RFC 4315): `UID EXPUNGE`, which removes the named messages and no others.
+    /// IMAP4rev2 folds it in (Appendix E item 2).
+    UidPlus,
 }
 
 impl Extension {
     /// Every extension, in declaration order — what the `ENABLE` argument list and the
     /// connect trace iterate, so a new one cannot be added here and forgotten there.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Idle,
         Self::ListStatus,
         Self::SpecialUse,
+        Self::CreateSpecialUse,
         Self::Qresync,
         Self::Namespace,
         Self::Acl,
@@ -89,6 +114,13 @@ impl Extension {
         Self::Condstore,
         Self::XGmExt1,
         Self::XymHighestModseq,
+        Self::Sort,
+        Self::Esort,
+        Self::Esearch,
+        Self::LiteralPlus,
+        Self::LiteralMinus,
+        Self::Move,
+        Self::UidPlus,
     ];
 
     /// The capability atom a server advertises this under.
@@ -97,6 +129,7 @@ impl Extension {
             Self::Idle => "IDLE",
             Self::ListStatus => "LIST-STATUS",
             Self::SpecialUse => "SPECIAL-USE",
+            Self::CreateSpecialUse => "CREATE-SPECIAL-USE",
             Self::Qresync => "QRESYNC",
             Self::Namespace => "NAMESPACE",
             Self::Acl => "ACL",
@@ -106,6 +139,13 @@ impl Extension {
             Self::Condstore => "CONDSTORE",
             Self::XGmExt1 => "X-GM-EXT-1",
             Self::XymHighestModseq => "XYMHIGHESTMODSEQ",
+            Self::Sort => "SORT",
+            Self::Esort => "ESORT",
+            Self::Esearch => "ESEARCH",
+            Self::LiteralPlus => "LITERAL+",
+            Self::LiteralMinus => "LITERAL-",
+            Self::Move => "MOVE",
+            Self::UidPlus => "UIDPLUS",
         }
     }
 
@@ -114,18 +154,31 @@ impl Extension {
     ///
     /// `QRESYNC` is **not** folded in — rev2 took only its `CLOSED` response code (item 9),
     /// leaving the extension itself to RFC 7162 and to its own `ENABLE`. Nor are `ACL` and
-    /// `LIST-MYRIGHTS`, which Appendix E does not mention; `NAMESPACE` is, in item 2.
+    /// `LIST-MYRIGHTS`, which Appendix E does not mention; `NAMESPACE` is, in item 2. Nor is
+    /// `CREATE-SPECIAL-USE`: item 2 folds in only "the list of new mailbox attributes from
+    /// SPECIAL-USE", and rev2's `CREATE` takes no parameters (§9, `create`).
     pub(crate) const fn folded_into_rev2(self) -> bool {
         match self {
-            Self::Idle | Self::ListStatus | Self::SpecialUse | Self::Namespace => true,
-            Self::Qresync
+            Self::Idle
+            | Self::ListStatus
+            | Self::SpecialUse
+            | Self::Namespace
+            | Self::Esearch
+            | Self::LiteralMinus
+            | Self::Move
+            | Self::UidPlus => true,
+            Self::CreateSpecialUse
+            | Self::Qresync
             | Self::Acl
             | Self::ListMyrights
             | Self::UidOnly
             | Self::Partial
             | Self::Condstore
             | Self::XGmExt1
-            | Self::XymHighestModseq => false,
+            | Self::XymHighestModseq
+            | Self::Sort
+            | Self::Esort
+            | Self::LiteralPlus => false,
         }
     }
 
@@ -138,15 +191,37 @@ impl Extension {
             Self::Idle
             | Self::ListStatus
             | Self::SpecialUse
+            | Self::CreateSpecialUse
             | Self::Namespace
             | Self::Acl
             | Self::ListMyrights
             | Self::Partial
             | Self::Condstore
             | Self::XGmExt1
-            | Self::XymHighestModseq => false,
+            | Self::XymHighestModseq
+            | Self::Sort
+            | Self::Esort
+            | Self::Esearch
+            | Self::LiteralPlus
+            | Self::LiteralMinus
+            | Self::Move
+            | Self::UidPlus => false,
         }
     }
+}
+
+/// How a command may carry a string a quoted string cannot hold (RFC 7888).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Literals {
+    /// `LITERAL+`: a `{n+}` literal of any length.
+    Plus,
+    /// `LITERAL-`: a `{n+}` literal of at most [`Literals::MINUS_MAX`] bytes.
+    Minus,
+}
+
+impl Literals {
+    /// The longest literal `LITERAL-` allows (RFC 7888 §4).
+    pub(crate) const MINUS_MAX: usize = 4096;
 }
 
 /// The dialect and extension set of one authenticated session.
@@ -161,6 +236,16 @@ pub(crate) struct Negotiated {
 }
 
 impl Negotiated {
+    /// The largest message, in bytes, the server takes for any mailbox: `APPENDLIMIT=<n>`
+    /// (RFC 7889 §2). A bare `APPENDLIMIT` means the limit differs per mailbox and is asked
+    /// through `STATUS`, so it states none here.
+    #[cfg(feature = "import")]
+    pub(crate) fn append_limit(&self) -> Option<u64> {
+        self.advertised
+            .iter()
+            .find_map(|atom| atom.strip_prefix("appendlimit=")?.parse().ok())
+    }
+
     /// Records what the server advertised. Any previously confirmed `ENABLE` is dropped:
     /// a fresh capability list belongs to a fresh session (a STARTTLS upgrade, a re-dial).
     pub(crate) fn from_capabilities(capabilities: &[String]) -> Self {
@@ -232,6 +317,22 @@ impl Negotiated {
         }
     }
 
+    /// What a server-side mail search needs: `SORT` with `ESORT` and `ESEARCH`, and a
+    /// non-synchronizing literal. `None` when any is missing; else the literal form to use
+    /// (`LITERAL+` where both are offered, since it has no length limit).
+    pub(crate) fn mail_search(&self) -> Option<Literals> {
+        let sorted =
+            self.has(Extension::Sort) && self.has(Extension::Esort) && self.has(Extension::Esearch);
+        if !sorted {
+            return None;
+        }
+        if self.has(Extension::LiteralPlus) {
+            Some(Literals::Plus)
+        } else {
+            self.has(Extension::LiteralMinus).then_some(Literals::Minus)
+        }
+    }
+
     /// Whether a `LIST` has to ask for the SPECIAL-USE attributes with a return option.
     ///
     /// Gated on what the server **advertised**, not on the dialect and not on
@@ -249,6 +350,17 @@ impl Negotiated {
     ///   attributes arrive as base data or not at all.
     pub(crate) fn must_request_special_use(&self) -> bool {
         self.advertises(Extension::SpecialUse.atom())
+    }
+
+    /// Whether a `CREATE` may give the new folder a role (`USE`, RFC 6154 §3), the one answer
+    /// the capability, a folder write and the sent copy's fallback folder all use.
+    ///
+    /// The server must advertise `CREATE-SPECIAL-USE`: never on a guess, since Dovecot takes an
+    /// unadvertised `USE` and drops the role (DOVECOT-1). And the session must be able to read
+    /// roles back ([`has`](Self::has) `SPECIAL-USE`: advertised, or base `LIST` data on rev2),
+    /// or a create could not tell a landed retry from someone else's folder, nor confirm the role.
+    pub(crate) fn may_create_with_role(&self) -> bool {
+        self.has(Extension::CreateSpecialUse) && self.has(Extension::SpecialUse)
     }
 
     /// The dialect this session settled on, named as the protocol names it — for the

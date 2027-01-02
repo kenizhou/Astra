@@ -98,10 +98,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 if !pending.remove(tag) {
                     return Err(ImapError::protocol(format!(
                         "unexpected line while reading MYRIGHTS: {}",
-                        text.trim()
+                        crate::error_cause::echoed(text.trim())
                     )));
                 }
             }
+            // Not told by `completion`, which waits for one tag: these come in any order.
+            self.mid_exchange = false;
         }
         Ok(mailboxes
             .iter()

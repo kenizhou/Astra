@@ -16,30 +16,26 @@
 //! `Bcc` record while no recipient can see it. This is only the provider side effect;
 //! durability and idempotency are the caller's outbox (`engine-sync`).
 
-use engine_core::ids::ProviderKey;
 use engine_provider::{Draft, HandOver, ProviderResult, SubmissionReceipt};
 use time::OffsetDateTime;
 
-use crate::{
-    categories::{Categories, FIND_SCHEDULE},
-    transport::GraphClient,
-};
+use crate::transport::GraphClient;
 
 /// Sends `draft`: assembles the RFC 5322 message, base64-encodes it, and `POST`s it to
 /// `sendMail` in MIME format, committing `hand_over` before the end of that request's body
-/// (the one request that can deliver). Once it is accepted, the filed copy is given the category of
-/// each keyword the draft asks for that `categories` has a name for (`crate::categories`);
-/// that step never fails the send.
+/// (the one request that can deliver). The receipt keeps none of the draft's
+/// [`sent_copy_metadata`](Draft::sent_copy_metadata): `sendMail` files the copy a moment later,
+/// so they are kept by an edit the outbox records after the send (`crate::categories`).
 ///
 /// # Errors
 ///
 /// A classified [`ProviderError`](engine_provider::ProviderError): an assembly failure
 /// (a header value carrying CR/LF/NUL) is permanent; a `400 ErrorMimeContentInvalidBase64String`
-/// is permanent; `401`/`429`/`5xx` classify as auth/rate-limit/retryable.
+/// is permanent; `401` and `429` classify as auth and rate limit. A lost or unreadable answer
+/// needs confirming, and so does a `5xx` unless its code is a throttle (`crate::write_outcome`).
 pub(crate) async fn send(
     client: &GraphClient,
     draft: &Draft,
-    categories: &Categories,
     hand_over: &HandOver<'_>,
 ) -> ProviderResult<SubmissionReceipt> {
     check_from_matches_principal(client, draft)?;
@@ -49,20 +45,20 @@ pub(crate) async fn send(
     let mime = engine_rfc5322::assemble_filed_message(draft, OffsetDateTime::now_utc())?;
     // sendMail MIME format: the whole message as a base64 `text/plain` body.
     let body = engine_rfc5322::base64_encode(&mime).into_bytes();
-    // Once it may have reached Graph the message may have been sent, so a failure from then
-    // on needs confirming rather than retrying.
+    // Once it may have reached Graph the message may have been sent, so a failure from then on
+    // needs confirming rather than retrying, unless the answer refuses the send.
     client
         .submit(&client.url("/sendMail"), "text/plain", body, hand_over)
         .await
         .map_err(crate::error::GraphError::into_submission_error)?;
     // Recorded by the request that just went out; this only fetches the proof.
     let handed_over = hand_over.commit().await?;
-    let kept = categories.tag_sent_copy(client, draft, FIND_SCHEDULE).await;
-    let key = sent_placeholder_key(draft);
-    Ok(
-        SubmissionReceipt::filed(key, draft.message_id.clone(), &handed_over)
-            .with_sent_copy_keywords(kept),
-    )
+    Ok(SubmissionReceipt::filed(
+        // `sendMail` returns no id, so this stands in until the copy syncs back from Sent Items.
+        SubmissionReceipt::placeholder_key(&draft.message_id),
+        draft.message_id.clone(),
+        &handed_over,
+    ))
 }
 
 /// Refuses a draft whose `From` names another mailbox than the one this client posts to.
@@ -90,19 +86,10 @@ fn check_from_matches_principal(client: &GraphClient, draft: &Draft) -> Provider
     if mailbox.eq_ignore_ascii_case(&draft.from.email) {
         return Ok(());
     }
-    Err(engine_provider::ProviderError::permanent(format!(
-        "this client sends from {mailbox:?}, not from the draft's {:?}; bind a client to \
-         the mailbox the message is from",
-        draft.from.email
-    )))
-}
-
-/// The placeholder key for the sent copy — `sent:<Message-ID>` — mirroring IMAP's
-/// no-`UIDPLUS` filing key. `sendMail` returns no id, so this stands in until the sent
-/// message syncs back from Sent Items and reconciles by `Message-ID`.
-fn sent_placeholder_key(draft: &Draft) -> ProviderKey {
-    ProviderKey::new(format!("sent:{}", draft.message_id.as_str()))
-        .expect("a Message-ID-derived placement key is never empty")
+    Err(engine_provider::ProviderError::permanent(
+        "this client sends from the mailbox it is bound to, and the draft is from another; \
+         bind a client to the mailbox the message is from",
+    ))
 }
 
 #[cfg(test)]
@@ -127,7 +114,7 @@ mod tests {
         draft: &Draft,
     ) -> ProviderResult<SubmissionReceipt> {
         let hand_over = engine_provider::HandOver::new(&engine_provider::Unrecorded);
-        send(client, draft, &Categories::default(), &hand_over).await
+        send(client, draft, &hand_over).await
     }
 
     #[tokio::test]
@@ -142,7 +129,10 @@ mod tests {
             .with_principal(MailboxPrincipal::user("shared@example.test").unwrap());
         let err = send_unrecorded(&bound, &draft()).await.unwrap_err();
         assert_eq!(err.class(), FailureClass::Permanent);
-        assert!(err.detail().contains("shared@example.test"), "{err}");
+        assert!(
+            !err.detail().contains("example.test") && !err.detail().contains("outlook.com"),
+            "no address in the error: {err}"
+        );
 
         // Sending *as* the bound mailbox is what it is for, in any case.
         let mut as_shared = draft();
@@ -162,7 +152,6 @@ mod tests {
         let receipt = send(
             &client,
             &draft(),
-            &Categories::default(),
             &engine_provider::HandOver::new(&engine_provider::Unrecorded),
         )
         .await
@@ -176,23 +165,29 @@ mod tests {
         assert_eq!(receipt.message_id.as_str(), "graph-send-0001@test.local");
     }
 
-    /// Graph keeps a keyword only as a named category, so a draft asking for one with no
-    /// name registered is still sent and filed, and the receipt says it was not kept.
+    /// The send answers as soon as `sendMail` accepts the message: it does not wait for the
+    /// copy to be filed, and keeps none of the draft's keywords itself. The outbox's follow-up
+    /// edit keeps them (`crate::categories`).
     #[tokio::test]
-    async fn a_keyword_without_a_name_is_reported_not_kept() {
-        let client = fake_client_fallible(vec![("/sendMail", Ok(serde_json::Value::Null))]);
+    async fn a_send_answers_without_looking_for_its_copy() {
+        let (client, _, requests) = crate::test_support::fake_client_logged(vec![(
+            "/sendMail",
+            Ok(serde_json::Value::Null),
+        )]);
         let draft =
             draft().with_sent_copy_keyword(engine_core::mail::Keyword::new("project-x").unwrap());
-        let receipt = send(
-            &client,
-            &draft,
-            &Categories::default(),
-            &engine_provider::HandOver::new(&engine_provider::Unrecorded),
-        )
-        .await
-        .unwrap();
+        let receipt = send_unrecorded(&client, &draft).await.unwrap();
         assert!(receipt.sent_copy.is_filed());
-        assert!(receipt.sent_copy_keywords.is_empty());
+        assert!(receipt.sent_copy_kept.keywords.is_empty());
+        assert_eq!(
+            receipt.email_key.as_str(),
+            "sent:graph-send-0001@test.local"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "sendMail and nothing else"
+        );
     }
 
     #[tokio::test]
@@ -206,7 +201,6 @@ mod tests {
         let err = send(
             &client,
             &draft(),
-            &Categories::default(),
             &engine_provider::HandOver::new(&engine_provider::Unrecorded),
         )
         .await
@@ -225,7 +219,6 @@ mod tests {
         let err = send(
             &client,
             &poisoned,
-            &Categories::default(),
             &engine_provider::HandOver::new(&engine_provider::Unrecorded),
         )
         .await
@@ -261,7 +254,6 @@ mod tests {
         let receipt = send(
             &client,
             &draft,
-            &Categories::default(),
             &engine_provider::HandOver::new(&engine_provider::Unrecorded),
         )
         .await

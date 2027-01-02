@@ -55,10 +55,12 @@
 //! that has sat through a laptop suspend or a phone's radio change looks open and is not. A
 //! failed check discards that connection and tries the next. One handed back moments ago is not
 //! checked — a sync pass makes many calls in quick succession, and a `NOOP` before each would
-//! double their round trips to learn what the previous call just proved. The two ways a young
-//! connection can still be dead are covered elsewhere: a call that fails does not park its
-//! connection ([`PooledConnection::settle`]), and a host that sees the network change drops every
-//! resting connection at once ([`ImapPool::invalidate`]).
+//! double their round trips to learn what the previous call just proved. The ways a young
+//! connection can still be unusable are covered elsewhere: a call that fails does not park its
+//! connection ([`PooledConnection::settle`]; a folder pass does after a plain refusal,
+//! [`PooledConnection::end_failed`]), nor does one dropped before the server's reply was read
+//! ([`Connection::mid_exchange`]), and a host that sees the network change drops every resting
+//! connection at once ([`ImapPool::invalidate`]).
 //!
 //! # A dial refused beside connections that work
 //!
@@ -161,6 +163,15 @@ pub(crate) struct ImapPool<S> {
     /// See [`VALIDATE_AFTER_REST`]; a parameter so the tests can make every reuse a checked one.
     validate_after: Duration,
     generation: AtomicU64,
+    /// Callers inside [`acquire_worker`](Self::acquire_worker), dialling or waiting: a pool with
+    /// demand is not shed, or its shelf would be emptied under the caller about to take from it.
+    demand: AtomicUsize,
+    /// When a connection was last taken from or given back to this pool, so the endpoint sheds
+    /// the pool used longest ago.
+    last_used: Mutex<tokio::time::Instant>,
+    /// Signalled when a connection comes to rest here, for a dial of the endpoint waiting on a
+    /// socket (`crate::registry`).
+    rest: std::sync::OnceLock<Arc<Notify>>,
 }
 
 impl<S> core::fmt::Debug for ImapPool<S> {
@@ -198,6 +209,9 @@ impl<S> ImapPool<S> {
             returned: Notify::new(),
             validate_after,
             generation: AtomicU64::new(0),
+            demand: AtomicUsize::new(0),
+            last_used: Mutex::new(tokio::time::Instant::now()),
+            rest: std::sync::OnceLock::new(),
         })
     }
 
@@ -282,9 +296,10 @@ impl<S> ImapPool<S> {
                 .map_or(true, |rested| rested >= self.validate_after)
     }
 
-    /// Returns a connection to the pool, or drops it if the generation has moved on.
+    /// Returns a connection to the pool, or closes it if the generation has moved on or the next
+    /// borrower would read a reply that is not its own ([`Connection::mid_exchange`]).
     fn park(&self, connection: Connection<S>, generation: u64) {
-        if generation < self.generation.load(Ordering::SeqCst) {
+        if connection.mid_exchange || generation < self.generation.load(Ordering::SeqCst) {
             return;
         }
         self.parked
@@ -304,7 +319,9 @@ impl<S> ImapPool<S> {
             self.park(connection, generation);
         }
         self.workers.fetch_sub(1, Ordering::SeqCst);
+        self.touch();
         self.returned.notify_waiters();
+        self.signal_rest();
     }
 
     /// Returns a watch's slot to the workers.
@@ -327,8 +344,11 @@ impl<S> ImapPool<S> {
 fn refuses_sessions(err: &ImapError) -> bool {
     matches!(
         err,
-        ImapError::Auth(_) | ImapError::RateLimited(_) | ImapError::Bye(_)
-    ) || matches!(err, ImapError::No(detail) if opens_with_temporary_code(detail))
+        ImapError::Auth(_)
+            | ImapError::AuthUnsupported(_)
+            | ImapError::RateLimited(_)
+            | ImapError::Bye(_)
+    ) || matches!(err, ImapError::No(reply) if opens_with_temporary_code(reply))
 }
 
 /// The two operations that actually touch a connection, so they carry the stream bound the
@@ -380,6 +400,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ImapPool<S> {
         mailbox: Option<&str>,
         always_check: bool,
     ) -> Result<PooledConnection<S>, ImapError> {
+        let _demand = shed::Demand::new(self);
+        self.touch();
         loop {
             let permit = Arc::clone(&self.permits)
                 .acquire_owned()
@@ -455,8 +477,18 @@ mod tests;
 #[path = "pool_refusal_tests.rs"]
 mod refusal_tests;
 
+#[cfg(test)]
+#[path = "pool_cancel_tests.rs"]
+mod cancel_tests;
+
 #[path = "pool_spare.rs"]
 mod spare;
 
 #[path = "pool_watch.rs"]
 mod watch;
+
+#[path = "pool_shed.rs"]
+mod shed;
+
+#[path = "pool_other.rs"]
+pub(crate) mod other;

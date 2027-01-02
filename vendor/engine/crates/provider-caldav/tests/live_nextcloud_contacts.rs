@@ -15,9 +15,9 @@ use engine_core::{
     },
     ids::{AccountId, ContactId},
     membership::Memberships,
-    sync::SyncUpdate,
+    sync::{SyncState, SyncUpdate},
 };
-use engine_provider::{ContactSourceSync, ContactsProvider};
+use engine_provider::{ContactSourceSync, ContactsProvider, ScopeSync};
 use provider_caldav::{CardDavConfig, CardDavProvider, Credentials};
 
 /// The seeded, writable address book.
@@ -120,6 +120,80 @@ async fn nextcloud_a_read_only_book_is_no_destination() {
     );
 }
 
+/// The recently contacted book does no `sync-collection` and says so with a `415`: it is read
+/// through its CTag, and its cards are read-only.
+#[tokio::test]
+async fn nextcloud_reads_the_recently_contacted_book_through_its_ctag() {
+    let Some(provider) = connect(
+        "nextcloud_reads_the_recently_contacted_book_through_its_ctag",
+        "z-app-generated--contactsinteraction--recent",
+    )
+    .await
+    else {
+        return;
+    };
+    let account = AccountId::try_from("nextcloud-contacts-live").unwrap();
+    let first = synced(&provider, &account, None).await;
+    assert!(
+        first.next_cursor.as_str().starts_with("dav1:ctag:"),
+        "read through its CTag: {:?}",
+        first.next_cursor
+    );
+    assert!(matches!(first.update, SyncUpdate::Snapshot { .. }));
+
+    let second = synced(&provider, &account, Some(&first.next_cursor)).await;
+    let SyncUpdate::Delta {
+        changed, removed, ..
+    } = second.update
+    else {
+        panic!("an unmoved CTag is an empty delta");
+    };
+    assert!(changed.is_empty() && removed.is_empty());
+}
+
+/// The example contact Nextcloud puts in a new account's book names one picture inline and has
+/// two `PHOTO` lines with no value: the card has the one picture, and it is served.
+#[tokio::test]
+async fn nextcloud_example_contact_shows_its_picture() {
+    let Some(provider) = connect("nextcloud_example_contact_shows_its_picture", "contacts").await
+    else {
+        return;
+    };
+    let account = AccountId::try_from("nextcloud-contacts-live").unwrap();
+    let SyncUpdate::Snapshot { objects, .. } = synced(&provider, &account, None).await.update
+    else {
+        panic!("a first pass is a snapshot");
+    };
+    let card = objects
+        .iter()
+        .find(|card| card.id.as_str().ends_with("/contacts/default"))
+        .expect("the example contact");
+    let media: Vec<_> = card.media.values().collect();
+    assert_eq!(media.len(), 1, "a line with no value is no picture");
+    let photo = provider
+        .fetch_contact_photo(&account, card, &media[0].value)
+        .await
+        .expect("the picture is read")
+        .expect("and there is one");
+    assert!(photo.as_bytes().starts_with(b"\x89PNG"));
+}
+
+/// One contact pass over the bound book, which the harness serves.
+async fn synced(
+    provider: &CardDavProvider,
+    account: &AccountId,
+    cursor: Option<&SyncState>,
+) -> ScopeSync<ContactCard> {
+    match provider
+        .sync_contacts(account, cursor)
+        .await
+        .expect("the book is read")
+    {
+        ContactSourceSync::Available { sync, .. } => sync,
+        ContactSourceSync::Unavailable(reason) => panic!("unavailable: {reason:?}"),
+    }
+}
+
 /// Create, read back, patch, read back and delete a card in the seeded book.
 #[tokio::test]
 async fn nextcloud_contact_write_round_trip() {
@@ -137,13 +211,16 @@ async fn nextcloud_contact_write_round_trip() {
     );
     // A fresh uid per run: a create is `If-None-Match: *`, so a run that aborted before its
     // cleanup would otherwise leave a card that refuses every later run.
-    card.uid = Some(format!(
-        "live-nextcloud-{}@test.local",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("a clock after 1970")
-            .as_nanos()
-    ));
+    card.uid = Some(
+        engine_core::ids::Uid::new(format!(
+            "live-nextcloud-{}@test.local",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after 1970")
+                .as_nanos()
+        ))
+        .unwrap(),
+    );
     card.kind = ContactKind::Individual;
     card.name = Some(ContactName {
         full: Some("Ada Lovelace".into()),
@@ -208,4 +285,38 @@ async fn nextcloud_contact_write_round_trip() {
         .delete_contact(&account, &patched)
         .await
         .expect("clean up");
+}
+
+#[path = "contacts/uid_less_create.rs"]
+mod uid_less_create;
+
+/// A card created with no `UID` against Nextcloud (`contacts/uid_less_create.rs`).
+#[tokio::test]
+async fn nextcloud_a_card_without_a_uid_is_created_with_the_one_minted() {
+    let Some(provider) = connect("nextcloud_a_card_without_a_uid", BOOK).await else {
+        return;
+    };
+    let account = AccountId::try_from("nextcloud-contacts-live").unwrap();
+    uid_less_create::uid_less_create_round_trip(&provider, &account).await;
+}
+
+#[cfg(feature = "import")]
+#[path = "contacts/import.rs"]
+mod contact_import;
+
+/// Contact import against Nextcloud (`contacts/import.rs`).
+#[cfg(feature = "import")]
+#[tokio::test]
+async fn nextcloud_contact_import_round_trip() {
+    let Some(provider) = connect("nextcloud_contact_import_round_trip", BOOK).await else {
+        return;
+    };
+    let server = contact_import::DavServer {
+        base: format!("http://{}", std::env::var("NEXTCLOUD_HTTP_ADDR").unwrap()),
+        user: std::env::var("NEXTCLOUD_USER").unwrap_or_else(|_| "alice".to_owned()),
+        pass: std::env::var("NEXTCLOUD_PASS").unwrap_or_else(|_| "nextcloud-alice-pw".to_owned()),
+        refuses_second_uid: true,
+    };
+    let account = AccountId::try_from("nextcloud-contact-import").unwrap();
+    contact_import::import_round_trip(&provider, &account, &server).await;
 }

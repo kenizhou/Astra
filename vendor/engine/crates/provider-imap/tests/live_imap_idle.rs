@@ -7,7 +7,7 @@
 //! [`WatchEvent::Changed`]. This proves the end-to-end push path (negotiate IDLE,
 //! `EXAMINE`, `IDLE`/continuation, classify the notification) against a real server.
 //!
-//! Operates only on `Idle` (seeded by `docker/stalwart/seed.sh` with one INBOX copy),
+//! Operates only on `Idle` (seeded by `docker/stalwart/seed.sh` with its own APPENDed message),
 //! so it never disturbs the count-asserted INBOX/Archive/Projects or the `QResync`
 //! mailbox the QRESYNC delta test mutates. Skips with no `STALWART_IMAP_ADDR`. The
 //! watcher and the mutator are deliberately distinct connections — push needs the
@@ -16,8 +16,8 @@
 use std::time::Duration;
 
 use engine_core::ids::{AccountId, MailboxId};
-use engine_provider::{MailEdit, Provider, WatchEvent};
-use provider_imap::{Credentials, ImapAccount, ImapConfig, ImapProvider};
+use engine_provider::{Credential, MailEdit, Provider, WatchEvent};
+use provider_imap::{ImapAccount, ImapConfig, ImapProvider};
 use stalwart_harness::Harness;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -35,7 +35,7 @@ fn config_for(harness: &Harness) -> ImapConfig {
     ImapConfig::new(
         harness.imap_addr.as_str(),
         host,
-        Credentials::password(harness.account.as_str(), harness.password.as_str()),
+        Credential::password(harness.account.as_str(), harness.password.as_str()),
     )
 }
 

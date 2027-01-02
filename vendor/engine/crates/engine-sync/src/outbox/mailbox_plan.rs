@@ -14,7 +14,7 @@
 
 use engine_core::{
     ids::MailboxId,
-    mail::{Mailbox, MailboxRole},
+    mail::{Mailbox, MailboxNameError, MailboxRole, validate_mailbox_name},
 };
 use engine_provider::{MailboxEdit, ProviderError};
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,48 @@ pub enum MailboxChange {
 }
 
 impl MailboxChange {
+    /// The folder the change is to, or `None` for a create.
+    #[must_use]
+    pub fn target(&self) -> Option<&MailboxId> {
+        match self {
+            Self::Create { .. } => None,
+            Self::Update { target, .. } | Self::Trash { target, .. } | Self::Delete { target } => {
+                Some(target)
+            }
+        }
+    }
+
+    /// This change with what the waiting changes to its folder that it takes the place of,
+    /// `older` (oldest first), asked for besides: a rename keeps a move's destination, and a move
+    /// a rename's name.
+    ///
+    /// A name or a parent that is as the folder was seen is one its user left alone. Where both
+    /// are, the change takes back what was asked for before it.
+    pub(crate) fn over<'a>(&'a self, older: impl IntoIterator<Item = &'a Self>) -> Self {
+        let Self::Update { target, seen, .. } = self else {
+            return self.clone();
+        };
+        let mut place = seen.clone();
+        for change in older.into_iter().chain([self]) {
+            let Self::Update { name, parent, .. } = change else {
+                continue;
+            };
+            let (renamed, moved) = (*name != seen.name, *parent != seen.parent);
+            if renamed || !moved {
+                place.name.clone_from(name);
+            }
+            if moved || !renamed {
+                place.parent.clone_from(parent);
+            }
+        }
+        Self::Update {
+            target: target.clone(),
+            seen: seen.clone(),
+            name: place.name,
+            parent: place.parent,
+        }
+    }
+
     /// Checks the names this change would give a folder, before it is queued.
     ///
     /// # Errors
@@ -91,48 +133,6 @@ impl MailboxChange {
             Self::Trash { .. } | Self::Delete { .. } => Ok(()),
         }
     }
-}
-
-/// Why a folder name cannot be used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum MailboxNameError {
-    /// The name is empty, or only whitespace.
-    #[error("a folder name cannot be empty")]
-    Empty,
-    /// The name starts or ends with whitespace, which no two servers treat alike.
-    #[error("a folder name cannot start or end with a space")]
-    Surrounded,
-    /// The name carries a control character.
-    #[error("a folder name cannot contain a control character")]
-    Control,
-    /// The name carries `/`, which Gmail and most IMAP servers read as a level of the tree.
-    #[error("a folder name cannot contain '/'")]
-    Separator,
-}
-
-/// Checks a folder's own name against the rules every transport shares.
-///
-/// Not every rule a server has: an IMAP server whose hierarchy separator is `.` refuses a
-/// name containing one, and says so when asked. What this catches is what no transport
-/// accepts, so a host can say it while the user is still typing.
-///
-/// # Errors
-///
-/// Returns the [`MailboxNameError`] the name breaks.
-pub fn validate_mailbox_name(name: &str) -> Result<(), MailboxNameError> {
-    if name.trim().is_empty() {
-        return Err(MailboxNameError::Empty);
-    }
-    if name.trim() != name {
-        return Err(MailboxNameError::Surrounded);
-    }
-    if name.chars().any(char::is_control) {
-        return Err(MailboxNameError::Control);
-    }
-    if name.contains('/') {
-        return Err(MailboxNameError::Separator);
-    }
-    Ok(())
 }
 
 /// What a queued change comes to against the current folder list.
@@ -167,10 +167,7 @@ pub(crate) fn plan(change: &MailboxChange, current: &[Mailbox]) -> Result<Plan, 
             }
             Ok(match sibling_named(current, parent.as_ref(), name, None) {
                 Some(existing) => Plan::Done(Some(existing.id.clone())),
-                None => Plan::Send(MailboxEdit::Create {
-                    name: name.clone(),
-                    parent: parent.clone(),
-                }),
+                None => Plan::Send(MailboxEdit::create(name.clone(), parent.clone())),
             })
         }
         MailboxChange::Update {

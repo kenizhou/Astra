@@ -1,14 +1,9 @@
-use engine_core::{
-    contact::{ContactCard, ContactEmail, ContactName, ContactProperty, PropertyId},
-    ids::{AddressBookId, ContactId},
-    membership::Memberships,
-};
 use engine_provider::{ContactsProvider, IgnoreConnectSteps, Provider};
 use engine_tls::TlsClientConfig;
 
 use crate::{
     CardDavConfig, CardDavProvider, Credentials,
-    carddav_ops::{bind_collection, decode_data_uri, discover_home, encode_segment, stable_suffix},
+    carddav_ops::{bind_collection, decode_data_uri, discover_home},
     test_support::{Replay, ok, options},
     transport::HttpResponse,
 };
@@ -37,36 +32,24 @@ async fn public_config_builders_and_invalid_connect_are_explicit() {
 
 #[test]
 fn collection_uri_and_stable_resource_helpers_cover_edge_input() {
+    let cx = engine_core::dav_href::HrefContext::unbound();
     assert_eq!(
-        bind_collection("/dav/books/alice/", "team")
+        bind_collection("/dav/books/alice/", "team", &cx)
             .unwrap()
+            .href()
             .as_str(),
         "/dav/books/alice/team/"
     );
     assert_eq!(
-        bind_collection("/ignored/", "/dav/books/alice/team/")
+        bind_collection("/ignored/", "/dav/books/alice/team/", &cx)
             .unwrap()
+            .href()
             .as_str(),
         "/dav/books/alice/team/"
     );
-    assert_eq!(encode_segment("Ada + Zoë"), "Ada%20%2B%20Zo%C3%AB");
+    // A multiget names a member as the listing did, XML-escaped.
     let report = crate::request::addressbook_multiget_report(&["/book/a&b.vcf".to_owned()]);
     assert!(report.contains("/book/a&amp;b.vcf"));
-
-    let book = AddressBookId::try_from("/book/").unwrap();
-    let mut card = ContactCard::new(
-        ContactId::try_from("/book/ada.vcf").unwrap(),
-        Memberships::of_one(book),
-    );
-    card.name = Some(ContactName {
-        full: Some("Ada".into()),
-        ..ContactName::default()
-    });
-    card.emails.insert(
-        PropertyId::new("email").unwrap(),
-        ContactProperty::new(ContactEmail::new("ada@example.test")),
-    );
-    assert!(stable_suffix(&card).starts_with("contact-"));
 
     assert_eq!(decode_data_uri("image/png;base64,AQID").unwrap(), [1, 2, 3]);
     assert!(decode_data_uri("image/png;base64").is_err());
@@ -186,4 +169,20 @@ async fn a_relative_redirect_after_an_origin_change_stays_on_the_new_origin() {
     let seen = exec.seen();
     assert_eq!(seen[1].1, "https://dav.example.net/principals/u/");
     assert_eq!(seen[2].1, "https://dav.example.net/books/u/");
+}
+
+#[test]
+fn a_card_removed_then_listed_again_is_not_tombstoned() {
+    // The same Stalwart report shape as for events (#340): a 404, then a 200 for one href.
+    let body = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/dav/books/alice/team/a.vcf</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response><D:response><D:href>/dav/books/alice/team/a.vcf</D:href><D:propstat><D:prop><D:getetag>\"v2\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:response><D:href>/dav/books/alice/team/b.vcf</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response></D:multistatus>";
+    let report = crate::test_support::located(body);
+    let book =
+        crate::dav_ids::DavAddressBookId::from(crate::test_support::dav("/dav/books/alice/team/"));
+    let update = crate::carddav_ops::contact_update(&report, &book, true, false);
+    let removed: Vec<&str> = update
+        .removed()
+        .iter()
+        .map(engine_core::ids::ProviderKey::as_str)
+        .collect();
+    assert_eq!(removed, ["/dav/books/alice/team/b.vcf"]);
 }

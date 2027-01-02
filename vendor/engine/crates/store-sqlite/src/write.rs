@@ -7,23 +7,28 @@
 use async_trait::async_trait;
 use engine_core::{
     ids::AccountId,
+    mail::Label,
     sync::{ObjectKind, SyncObject, SyncScope, SyncState},
     time::ExpansionWindow,
     write::{PendingOp, PendingOpId, PendingOutcome},
 };
 use engine_store::{
-    ApplyBatch, Confirmation, DerivedWrite, LeaseRequest, LeasedPendingOp, OpLease, OpRejection,
-    PendingOpClaim, Result, Store, SyncApplied, SyncClaim, SyncLease,
+    ApplyBatch, Confirmation, DerivedWrite, LeaseRequest, LeasedPendingOp, MailWatcher, OpLease,
+    OpRejection, PendingOpClaim, Result, Store, SyncApplied, SyncClaim, SyncLease,
 };
 use serde::Serialize;
 
 use crate::{
-    Clock, SqliteStore, convert::expiry_after, outbox_ops, purge, scope_key, scope_ops,
-    scope_ops::OwnedUpdate, scope_renew, window_ops,
+    Clock, SqliteStore, convert::expiry_after, label_ops, outbox_ops, purge, scope_key, scope_ops,
+    scope_ops::OwnedUpdate, scope_renew, window_ops, window_ops::CursorRecord,
 };
 
 #[async_trait]
 impl<C: Clock> Store for SqliteStore<C> {
+    fn watch_mail(&self, watcher: MailWatcher) {
+        self.watch.watchers.add(watcher);
+    }
+
     async fn load_sync_state(
         &self,
         _account: AccountId,
@@ -66,8 +71,15 @@ impl<C: Clock> Store for SqliteStore<C> {
         let contact_scope = lease.scope().object_kind() == Some(ObjectKind::ContactCard);
         // `None` (a streaming page) leaves the cursor unchanged.
         let next_state = batch.next_state.map(|s| s.as_str().to_owned());
-        let collection_tag = batch.collection_tag.map(|tag| tag.as_str().to_owned());
-        let observed_from = batch.observed_from;
+        let next_state = next_state.map(|cursor| CursorRecord {
+            cursor,
+            collection_tag: batch.collection_tag.map(|tag| tag.as_str().to_owned()),
+            fetch_window: batch.fetch_window,
+        });
+        let pass = crate::state_edits::PassRead {
+            observed_from: batch.observed_from,
+            ends: batch.ends_pass,
+        };
         let now = self.clock.now();
         self.call(move |conn| {
             scope_ops::apply(
@@ -79,10 +91,8 @@ impl<C: Clock> Store for SqliteStore<C> {
                 &reconcile,
                 &observations,
                 contact_scope,
-                next_state
-                    .as_deref()
-                    .map(|state| (state, collection_tag.as_deref())),
-                observed_from,
+                next_state.as_ref(),
+                pass,
                 now,
             )
         })
@@ -93,7 +103,8 @@ impl<C: Clock> Store for SqliteStore<C> {
         let key = scope_key(lease.scope());
         let token = lease.token().get();
         let derived = derived.clone();
-        self.call(move |conn| scope_ops::maintenance(conn, &key, token, &derived))
+        let now = self.clock.now();
+        self.call(move |conn| scope_ops::maintenance(conn, &key, token, &derived, now))
             .await
     }
 
@@ -165,8 +176,7 @@ impl<C: Clock> Store for SqliteStore<C> {
     ) -> Result<PendingOpClaim> {
         let now = self.clock.now();
         let expiry = expiry_after(now, req.ttl)?;
-        let owner = req.owner;
-        self.call(move |conn| outbox_ops::claim_one(conn, &account, op, &owner, now, expiry))
+        self.call(move |conn| outbox_ops::claim_one(conn, &account, op, &req, now, expiry))
             .await
     }
 
@@ -228,6 +238,24 @@ impl<C: Clock> Store for SqliteStore<C> {
     ) -> Result<Option<OpRejection>> {
         let now = self.clock.now();
         self.call(move |conn| outbox_ops::confirm(conn, &account, op, now, confirmation))
+            .await
+    }
+
+    async fn rewrite_account_label(
+        &self,
+        account: &AccountId,
+        rewrite: &engine_store::LabelRewrite,
+    ) -> Result<()> {
+        let account = account.clone();
+        let rewrite = rewrite.clone();
+        self.call(move |conn| label_ops::rewrite(conn, &account, &rewrite))
+            .await
+    }
+
+    async fn replace_account_labels(&self, account: &AccountId, labels: &[Label]) -> Result<()> {
+        let account = account.clone();
+        let labels = labels.to_vec();
+        self.call(move |conn| label_ops::replace(conn, &account, &labels))
             .await
     }
 }

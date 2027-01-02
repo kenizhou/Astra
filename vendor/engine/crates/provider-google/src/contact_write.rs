@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use engine_core::contact::{
     Anniversary, ContactAddress, ContactCard, ContactDraft, ContactEmail, ContactField,
     ContactName, ContactNickname, ContactNote, ContactPatch, ContactPhone, ContactProperty,
-    ContactRelation, ContactResource, FieldPatch, Organization, PropertyId, Title,
+    ContactRelation, ContactResource, FieldPatch, NameComponentKind, Organization, PropertyId,
+    Title,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -36,7 +37,7 @@ pub(crate) fn patch_body(base: &ContactCard, patch: &ContactPatch) -> Result<Vec
             ContactField::Titles => apply_map(edit, &mut titles)?,
             _ => {
                 let key = field_name(*field).ok_or_else(|| {
-                    GoogleError::protocol(format!("unsupported Google contact field {field:?}"))
+                    GoogleError::protocol("unsupported Google contact field".to_owned())
                 })?;
                 let value = match edit {
                     FieldPatch::Set(value) => field_value(*field, value)?,
@@ -64,9 +65,11 @@ pub(crate) fn update_fields(patch: &ContactPatch) -> Result<String, GoogleError>
     validate_kind(patch)?;
     let mut fields = BTreeSet::new();
     for field in patch.fields.keys().copied() {
-        fields.insert(field_name(field).ok_or_else(|| {
-            GoogleError::protocol(format!("unsupported Google contact field {field:?}"))
-        })?);
+        fields.insert(
+            field_name(field).ok_or_else(|| {
+                GoogleError::protocol("unsupported Google contact field".to_owned())
+            })?,
+        );
     }
     Ok(fields.into_iter().collect::<Vec<_>>().join(","))
 }
@@ -122,26 +125,52 @@ fn field_value(field: ContactField, value: &Value) -> Result<Value, GoogleError>
         ContactField::Relations => relation_values(&decode(value)?),
         ContactField::Keywords => keyword_values(&decode(value)?),
         _ => {
-            return Err(GoogleError::protocol(format!(
-                "unsupported Google contact field {field:?}"
-            )));
+            return Err(GoogleError::protocol(
+                "unsupported Google contact field".to_owned(),
+            ));
         }
     })
 }
+
+/// A People `name`'s fields: each name part, its phonetic form, and the component it is.
+pub(crate) const NAME_FIELDS: [(&str, &str, NameComponentKind); 5] = [
+    (
+        "honorificPrefix",
+        "phoneticHonorificPrefix",
+        NameComponentKind::Prefix,
+    ),
+    ("givenName", "phoneticGivenName", NameComponentKind::Given),
+    (
+        "middleName",
+        "phoneticMiddleName",
+        NameComponentKind::Middle,
+    ),
+    (
+        "familyName",
+        "phoneticFamilyName",
+        NameComponentKind::Surname,
+    ),
+    (
+        "honorificSuffix",
+        "phoneticHonorificSuffix",
+        NameComponentKind::Suffix,
+    ),
+];
 
 fn name_values(name: &ContactName) -> Value {
     let mut item = Map::new();
     item.insert("displayName".into(), json!(name.display()));
     for component in &name.components {
-        let key = match component.kind {
-            engine_core::contact::NameComponentKind::Prefix => "honorificPrefix",
-            engine_core::contact::NameComponentKind::Given => "givenName",
-            engine_core::contact::NameComponentKind::Middle => "middleName",
-            engine_core::contact::NameComponentKind::Surname => "familyName",
-            engine_core::contact::NameComponentKind::Suffix => "honorificSuffix",
-            _ => continue,
+        let Some((key, phonetic, _)) = NAME_FIELDS
+            .into_iter()
+            .find(|(_, _, kind)| *kind == component.kind)
+        else {
+            continue;
         };
         item.insert(key.into(), json!(component.value));
+        if let Some(form) = &component.phonetic {
+            item.insert(phonetic.into(), json!(form));
+        }
     }
     Value::Array(vec![Value::Object(item)])
 }

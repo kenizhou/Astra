@@ -6,32 +6,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use engine_core::{
     contact::{ContactCard, ContactDraft, ContactKind, ContactPatch, ContactSourceClass},
     ids::{AccountId, AddressBookId, ContactId, PersonId},
-    people::{CanonicalEmail, Person, PersonSource, PersonSourceId},
+    people::{CanonicalEmail, Person},
     recipient::{RecipientCoverage, RecipientSuggestion, rank_recipient_suggestions},
     sync::ObjectKind,
 };
 use engine_provider::{ContactDestination, ContactsProvider};
 use engine_store::{ContactStore, StoreRead};
-use engine_sync::{
-    ContactReconcileReport, ContactWriteOutcome, create_contact, delete_contact, patch_contact,
-    reconcile_contact_card, reconcile_contact_deletion,
-};
+use engine_sync::{create_contact, delete_contact, patch_contact};
 use serde::{Deserialize, Serialize};
 
 use super::{
     LEASE_TTL,
+    contact_outcomes::{ContactDelete, ContactReconciled, ContactWrite},
     contact_query::{
-        PeopleCursor, decode_cursor, display_key, encode_cursor, person_key, person_matches,
-        query_signature,
+        PeopleCursor, PeopleMatcher, decode_cursor, display_key, encode_cursor, person_key,
+        query_signature, sources_by_id,
     },
     map_sync_error, worker,
 };
 use crate::{ApiError, Engine};
 
-/// Filters and keyset cursor for one people page.
+/// Which people a read admits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct PeopleQuery {
+pub struct PeopleFilter {
     /// Name/email/phone/organization/title text.
     pub query: String,
     /// Account filter.
@@ -46,6 +44,15 @@ pub struct PeopleQuery {
     pub group: Option<ContactId>,
     /// Writable-source filter.
     pub writable: Option<bool>,
+}
+
+/// Filters and keyset cursor for one people page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeopleQuery {
+    /// Which people the page admits.
+    #[serde(flatten)]
+    pub filter: PeopleFilter,
     /// Opaque cursor returned by the previous page.
     pub cursor: Option<String>,
     /// Page size. Zero uses 50; maximum 200.
@@ -72,35 +79,6 @@ pub struct RecipientSuggestions {
     pub coverage: Vec<RecipientCoverage>,
 }
 
-/// A landed contact write and post-write store reconciliation.
-#[derive(Debug)]
-pub struct ContactWrite {
-    /// Durable outbox outcome.
-    pub write: ContactWriteOutcome,
-    /// Whether the store now contains the server-canonical card.
-    pub reconciled: ContactReconciled,
-}
-
-/// A landed contact deletion and post-write tombstone reconciliation.
-#[derive(Debug)]
-pub struct ContactDelete {
-    /// Durable outbox operation.
-    pub op: engine_core::write::PendingOpId,
-    /// Whether the source row and people index were reconciled.
-    pub reconciled: ContactReconciled,
-}
-
-/// Post-write contact reconciliation state.
-#[derive(Debug)]
-pub enum ContactReconciled {
-    /// Source row and people generation updated.
-    Applied(ContactReconcileReport),
-    /// The contact sync scope was already leased.
-    Busy,
-    /// The provider write landed but local reconciliation failed.
-    Failed(Box<ApiError>),
-}
-
 impl Engine {
     /// Returns matching unified people under a generation-bound keyset cursor.
     ///
@@ -111,11 +89,7 @@ impl Engine {
     pub async fn people_page(&self, query: &PeopleQuery) -> Result<PeoplePage, ApiError> {
         let source_snapshot = self.store.contact_sources().await?;
         let people = self.store.people_snapshot().await?;
-        let sources: BTreeMap<PersonSourceId, PersonSource> = source_snapshot
-            .sources
-            .into_iter()
-            .map(|source| (source.id.clone(), source))
-            .collect();
+        let sources = sources_by_id(source_snapshot.sources);
         let signature = query_signature(query);
         let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
         if let Some(cursor) = &after
@@ -125,11 +99,11 @@ impl Engine {
                 "people cursor does not match this query or generation".into(),
             ));
         }
-        let needle = query.query.trim().to_lowercase();
+        let admits = PeopleMatcher::new(&sources, &query.filter);
         let mut matches: Vec<Person> = people
             .people
             .into_iter()
-            .filter(|person| person_matches(person, &sources, query, &needle))
+            .filter(|person| admits.matches(person))
             .filter(|person| {
                 after.as_ref().is_none_or(|cursor| {
                     person_key(person) > (cursor.display.clone(), cursor.person)
@@ -174,9 +148,9 @@ impl Engine {
 
     /// Reads one stored source card.
     ///
-    /// A [`Person`] carries [`PersonSourceId`]s, not cards, so this is how a host
-    /// gets from a person it resolved to the provider record behind them — and the
-    /// card is what the photo API takes, since a photo belongs to a source record
+    /// A [`Person`] carries [`PersonSourceId`](engine_core::people::PersonSourceId)s, not cards, so
+    /// this is how a host gets from a person it resolved to the provider record behind them — and
+    /// the card is what the photo API takes, since a photo belongs to a source record
     /// rather than to the merged person.
     ///
     /// `None` when no synced source in `account` holds that contact.
@@ -305,6 +279,11 @@ impl Engine {
 
     /// Creates a contact through the outbox and refetches the canonical card.
     ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime with its timer enabled: a reconcile that finds
+    /// its scope held pauses between attempts.
+    ///
     /// # Errors
     ///
     /// Returns [`ApiError::InvalidInput`] for an unsupported destination/field,
@@ -335,6 +314,11 @@ impl Engine {
     }
 
     /// Patches one explicit source card through the outbox.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime with its timer enabled: a reconcile that finds
+    /// its scope held pauses between attempts.
     ///
     /// # Errors
     ///
@@ -382,6 +366,11 @@ impl Engine {
 
     /// Deletes one explicit source card through the outbox.
     ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime with its timer enabled: a reconcile that finds
+    /// its scope held pauses between attempts.
+    ///
     /// # Errors
     ///
     /// Returns [`ApiError::InvalidInput`] for a read-only source, or the
@@ -421,14 +410,10 @@ impl Engine {
         contact: &engine_core::ids::ContactId,
         deleted: bool,
     ) -> ContactReconciled {
-        let result = if deleted {
-            reconcile_contact_deletion(provider, &self.store, account, contact, worker(), LEASE_TTL)
-                .await
-        } else {
-            reconcile_contact_card(provider, &self.store, account, contact, worker(), LEASE_TTL)
-                .await
-        };
-        match result.map_err(map_sync_error) {
+        match self
+            .reconcile_written_card(provider, account, contact, deleted)
+            .await
+        {
             Ok(report) => ContactReconciled::Applied(report),
             Err(ApiError::Busy) => ContactReconciled::Busy,
             Err(error) => ContactReconciled::Failed(Box::new(error)),

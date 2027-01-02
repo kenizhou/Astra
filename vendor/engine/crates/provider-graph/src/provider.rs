@@ -13,22 +13,25 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use engine_core::{
-    error::FailureClass,
     ids::{AccountId, MailboxId, ProviderKey},
-    mail::{Mailbox, Message},
+    mail::{Mailbox, Message, MessageMetadata},
     raw::RawMime,
-    sync::{SyncScope, SyncState, SyncUpdate, SyncWindow},
+    sync::{MailboxWindows, SyncScope, SyncState, SyncUpdate, SyncWindow},
     time::CalendarDate,
 };
 use engine_provider::{
-    CalendarWrites, Capabilities, ConnectionInfo, Draft, EmailChunk, EmailStream, IdentityControls,
-    KeywordName, MailEdit, MailEditReceipt, MailboxEdit, MailboxEditReceipt, MailboxWrites,
-    PageToken, PassMode, Provider, ProviderResult, ReportControls, ReportEvidence, ReportVerdicts,
-    ScopeSync, SenderIdentity, SharedAccount, SharedAccounts, SubmissionReceipt, SyncKind,
-    split_page,
+    CalendarSync, CalendarWrites, Capabilities, ConnectionInfo, Draft, DraftReceipt, EmailStream,
+    IdentityControls, KeywordName, MailEdit, MailEditReceipt, MailboxEdit, MailboxEditReceipt,
+    MailboxWrites, MessageDetail, Provider, ProviderResult, ReportControls, ReportEvidence,
+    ReportVerdicts, ScopeSync, SenderIdentity, SharedAccount, SharedAccounts, SubmissionReceipt,
 };
 
-use crate::{categories::Categories, fetch, transport::GraphClient};
+use crate::{
+    categories::Categories,
+    fetch,
+    readable::{Reading, Unreadable},
+    transport::GraphClient,
+};
 
 /// The folder list is re-discovered as a snapshot each pass (`GET /me/mailFolders`),
 /// so it carries no provider cursor of its own — like IMAP's folder list.
@@ -38,8 +41,8 @@ const FOLDER_LIST_CURSOR: &str = "graph-folders";
 ///
 /// Construct one with [`GraphProvider::new`] from a connected
 /// [`GraphClient`](crate::GraphClient) and the folder to bind. It advertises mail
-/// read/sync, mutating writes (mark-read/flag, move, delete), and submission; calendar
-/// is a separate provider.
+/// read/sync, a message's source, mutating writes (mark-read/flag, move, delete), and
+/// submission; calendar is a separate provider.
 pub struct GraphProvider {
     client: GraphClient,
     folder: MailboxId,
@@ -51,7 +54,11 @@ pub struct GraphProvider {
     /// per call instead.
     since: Option<CalendarDate>,
     /// The keywords kept as categories ([`GraphProvider::with_keyword_names`]).
-    categories: Categories,
+    pub(crate) categories: Categories,
+    /// How much of each message a listing reads ([`GraphProvider::with_message_detail`]).
+    detail: MessageDetail,
+    /// Who the account belongs to, asked once and kept (`crate::free_busy`).
+    pub(crate) affiliation: tokio::sync::OnceCell<engine_core::affiliation::Affiliation>,
 }
 
 impl core::fmt::Debug for GraphProvider {
@@ -76,8 +83,11 @@ impl GraphProvider {
             client,
             folder,
             capabilities: Capabilities::none()
+                .with_changes_recorded()
                 .with_mail()
                 .with_mail_writes()
+                // A message's whole RFC 5322 source, from `/messages/{id}/$value` (`crate::fetch`).
+                .with_message_source()
                 // Create, rename, move, trash and delete a folder (`crate::mailbox_write`).
                 .with_mailbox_writes()
                 // A draft is created from the same MIME `/sendMail` takes, into the
@@ -107,6 +117,8 @@ impl GraphProvider {
                 .with_shared_accounts(SharedAccounts::ByAddress),
             since: None,
             categories: Categories::default(),
+            detail: MessageDetail::Full,
+            affiliation: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -120,20 +132,54 @@ impl GraphProvider {
         self
     }
 
+    /// Reads `detail` of each message in a listing. A delta link remembers the fields it was
+    /// opened with, so a cursor taken at one detail keeps answering that detail.
+    #[must_use]
+    pub fn with_message_detail(mut self, detail: MessageDetail) -> Self {
+        self.detail = detail;
+        self
+    }
+
     /// Keeps each of `names`' keywords as an Outlook category under one of its names.
     ///
     /// Graph stores no free-form keyword, so a keyword a draft asks for on its filed copy
-    /// ([`Draft::sent_copy_keywords`]) is kept only when it has a name here, and sync reports
+    /// ([`Draft::sent_copy_metadata`]) is kept only when it has a name here, and sync reports
     /// a message carrying any of a keyword's names as carrying the keyword. With at least one
     /// name, the adapter advertises
-    /// [`sent_copy_keywords`](Capabilities::sent_copy_keywords).
+    /// [`sent_copy_keywords`](Capabilities::sent_copy_keywords), kept after the send rather
+    /// than within it ([`sent_copy_keywords_deferred`](Capabilities::sent_copy_keywords_deferred)),
+    /// and a [`MailEdit::SetKeywords`] can set or clear such a keyword on any message. A stored
+    /// draft keeps them the same way ([`draft_keywords`](Capabilities::draft_keywords)).
     #[must_use]
     pub fn with_keyword_names(mut self, names: Vec<KeywordName>) -> Self {
         if !names.is_empty() {
-            self.capabilities = self.capabilities.with_sent_copy_keywords();
+            self.capabilities = self
+                .capabilities
+                .with_sent_copy_keywords()
+                .with_sent_copy_keywords_deferred()
+                .with_draft_keywords();
         }
         self.categories = Categories::new(names);
         self
+    }
+
+    /// The client every request goes through.
+    pub(crate) fn client(&self) -> &GraphClient {
+        &self.client
+    }
+
+    /// The folder it is bound to.
+    pub(crate) fn folder(&self) -> &MailboxId {
+        &self.folder
+    }
+
+    /// How its listings read a message.
+    pub(crate) fn reading(&self) -> Reading<'_> {
+        Reading {
+            detail: self.detail,
+            names: self.categories.names(),
+            unreadable: Unreadable::Fails,
+        }
     }
 }
 
@@ -225,99 +271,16 @@ impl Provider for GraphProvider {
         &'a self,
         _account: &'a AccountId,
         cursor: Option<&'a SyncState>,
-        window: SyncWindow,
-        // Graph consumer `messages/delta` page size is server-controlled (`graph.md`),
-        // so the fetch-batch knob has no lever here; each server page is drained whole.
-        _fetch_batch: usize,
+        window: MailboxWindows,
+        // Asked for as each delta page's `odata.maxpagesize` (`fetch::page_size_prefer`).
+        fetch_batch: usize,
         chunk_size: usize,
     ) -> EmailStream<'a> {
-        // A sync-depth window bounds a snapshot via a `receivedDateTime` `$filter`. A
-        // delta cannot carry one (the `deltaLink` is opaque), so a message moved into the
-        // folder is reported however old it is; the engine drops it on apply
-        // (`SyncWindow::admits`), which is where the delta's bound holds for every adapter.
-        // The snapshot's bound is this `$filter`, and is not re-checked there.
-        let floor = window.floor();
-        Box::pin(async_stream::try_stream! {
-            // Each Graph page is fetched whole over HTTP and re-chunked for incremental
-            // commit; intermediate chunks hold the cursor and a final marker advances it
-            // (a delta is not cheaply resumable mid-pass).
-            let mut page_token: Option<PageToken> = None;
-            let mut mode: Option<PassMode> = None;
-            let mut total: Option<usize> = None;
-            // Shadowed, so an aged-out deltaLink can be dropped and the pass restarted below.
-            let mut cursor = cursor;
-            let final_cursor = loop {
-                let page = match fetch::messages_page(
-                    &self.client,
-                    &self.folder,
-                    cursor,
-                    page_token.as_ref(),
-                    floor,
-                    self.categories.names(),
-                )
-                .await
-                {
-                    Ok(page) => page,
-                    // Graph has expired the stored deltaLink (`410 SyncStateNotFound`): it cannot
-                    // produce a delta from that cursor again, ever. Drop it and restart the pass
-                    // as a full snapshot. Without this the folder is wedged for good — every pass
-                    // replays the same dead cursor, upserts nothing, and no new mail is delivered
-                    // again.
-                    //
-                    // It restarts the *pass*, not just this one call, and that distinction is
-                    // load-bearing: `cursor` is what decides each page's `SyncKind`, and a
-                    // reconciling pass tombstones against the `present` set that *every* page
-                    // contributes. Re-fetching only this page without the cursor, while later
-                    // pages still carried it, would leave those pages `Delta` — contributing
-                    // nothing to `present` — and the reconcile would then tombstone every message
-                    // they returned. Hence only before the first page is committed; after that
-                    // the mode is already fixed and a restart would drop what was yielded.
-                    Err(err)
-                        if cursor.is_some()
-                            && page_token.is_none()
-                            && err.failure_class() == FailureClass::NeedsResync =>
-                    {
-                        cursor = None;
-                        continue;
-                    }
-                    Err(err) => Err(err)?,
-                };
-                total = total.or(page.total);
-                // Decide the pass mode once, from the first page: a snapshot (first sync)
-                // reconciles — its present set tombstones absent rows; a delta is additive.
-                let pass_mode = *mode.get_or_insert(match page.kind {
-                    SyncKind::Snapshot => PassMode::Reconcile,
-                    SyncKind::Delta => PassMode::Additive,
-                });
-                let is_last = page.next_page.is_none();
-                let next_cursor = page.next_cursor.clone();
-                for chunk in split_page(
-                    pass_mode,
-                    page.changed,
-                    page.patched,
-                    page.removed,
-                    page.present,
-                    total,
-                    chunk_size,
-                ) {
-                    yield chunk;
-                }
-                if is_last {
-                    break next_cursor;
-                }
-                page_token = page.next_page;
-            };
-            // The final marker carries the cursor (and, for reconcile, tombstones against
-            // the accumulated present set).
-            yield match mode.unwrap_or(PassMode::Additive) {
-                PassMode::Additive => {
-                    EmailChunk::additive(Vec::new(), Vec::new(), total, final_cursor)
-                }
-                PassMode::Reconcile => {
-                    EmailChunk::reconcile_last(Vec::new(), Vec::new(), total, final_cursor)
-                }
-            };
-        })
+        stream::email(self, cursor, &window, fetch_batch, chunk_size)
+    }
+
+    fn message_rebuilder(&self) -> Option<&dyn engine_provider::MessageRebuilder> {
+        Some(self)
     }
 
     async fn fetch_message_source(
@@ -328,7 +291,13 @@ impl Provider for GraphProvider {
         // Graph streams a message's full RFC 822 MIME from `/messages/{id}/$value`;
         // the message's provider key is that immutable id. One credential (the bound
         // client's token) backs the fetch, like every other call on this provider.
-        Ok(fetch::message_source(&self.client, message.id.key()).await?)
+        let raw = fetch::message_source(&self.client, message.id.key()).await?;
+        if fetch::is_not_mail(raw.as_bytes()) {
+            return Err(engine_provider::ProviderError::not_a_message(
+                "the item's source is a vCard or iCalendar object, not a message",
+            ));
+        }
+        Ok(raw)
     }
 
     /// Sends `draft` via `POST /me/sendMail` in MIME format (`submit`), so the caller's
@@ -340,22 +309,27 @@ impl Provider for GraphProvider {
         draft: &Draft,
         hand_over: &engine_provider::HandOver<'_>,
     ) -> ProviderResult<SubmissionReceipt> {
-        crate::submit::send(&self.client, draft, &self.categories, hand_over).await
+        crate::submit::send(&self.client, draft, hand_over).await
     }
 
     /// Applies a [`MailEdit`] to an already-synced message: mark-read/flag (a `PATCH` of
     /// `isRead`/`flag`), move (`POST …/move`), or permanent delete (`POST …/permanentDelete`).
     ///
-    /// Stores a draft (`POST /me/messages` in MIME format), removing the message it
-    /// supersedes. Graph has no MIME update, so a re-save creates and deletes, and the
-    /// key moves (`crate::drafts`).
+    /// Stores a draft (`POST /me/messages` in MIME format, or a `PATCH` of the stored one;
+    /// `crate::drafts`), then sets its keywords as categories (`crate::categories`).
     async fn put_draft(
         &self,
         _account: &AccountId,
         draft: &Draft,
         replacing: Option<&ProviderKey>,
-    ) -> ProviderResult<ProviderKey> {
-        crate::drafts::put_draft(&self.client, draft, replacing).await
+        metadata: &MessageMetadata,
+    ) -> ProviderResult<DraftReceipt> {
+        let (key, held) = crate::drafts::put_draft(&self.client, draft, replacing).await?;
+        let kept = (self.categories)
+            .keep_on_draft(&self.client, &key, held, &metadata.keywords)
+            .await;
+        // Graph stamps a draft's arrival time itself, so only the keywords are kept.
+        Ok(DraftReceipt::stored(key).with_kept(MessageMetadata::default().with_keywords(kept)))
     }
 
     /// Removes a stored draft (`DELETE /me/messages/{id}`), reporting one that is already
@@ -372,7 +346,7 @@ impl Provider for GraphProvider {
         _account: &AccountId,
         edit: &MailEdit,
     ) -> ProviderResult<MailEditReceipt> {
-        crate::mutate::edit_mail(&self.client, edit).await
+        crate::mutate::edit_mail(&self.client, &self.categories, edit).await
     }
 
     async fn sender_identities(&self, _account: &AccountId) -> ProviderResult<Vec<SenderIdentity>> {
@@ -394,7 +368,37 @@ impl Provider for GraphProvider {
     async fn resolve_shared_account(&self, address: &str) -> ProviderResult<SharedAccount> {
         crate::shared::resolve(&self.client, address).await
     }
+
+    /// The inbox rules (`crate::rules`), on every Graph mailbox: whether the credential may read
+    /// them is known only by asking, and a `403` says it may not.
+    fn mail_rules(&self) -> Option<&dyn engine_provider::MailRules> {
+        Some(self)
+    }
+
+    /// The automatic replies (`crate::vacation`), as for the rules.
+    fn vacation(&self) -> Option<&dyn engine_provider::Vacation> {
+        Some(self)
+    }
+
+    /// The master category list (`crate::labels`), on every Graph mailbox: whether the credential
+    /// may read it is known only by asking, and a `403` says it may not.
+    fn mail_labels(&self) -> Option<&dyn engine_provider::MailLabels> {
+        Some(self)
+    }
+
+    /// Free/busy (`crate::free_busy`), on every Graph mailbox: whether the account can be asked
+    /// is known only by asking, and a personal Microsoft account says it cannot.
+    fn free_busy(&self) -> Option<&dyn engine_provider::FreeBusy> {
+        Some(self)
+    }
+
+    /// The rooms (`crate::rooms`), as for free/busy.
+    fn rooms(&self) -> Option<&dyn engine_provider::Rooms> {
+        Some(self)
+    }
 }
+
+impl CalendarSync for GraphProvider {}
 
 /// Folder changes are account-level, like submission: any of an account's folder-bound
 /// providers can make one (`crate::mailbox_write`).
@@ -405,10 +409,16 @@ impl MailboxWrites for GraphProvider {
         _account: &AccountId,
         edit: &MailboxEdit,
     ) -> ProviderResult<MailboxEditReceipt> {
+        // No create gives a folder a role here (`crate::mailbox_write`); the capability says so,
+        // and the gate is that capability.
+        edit.role_as(&self.connection_info().capabilities, |_| None)?;
         crate::mailbox_write::edit_mailbox(&self.client, edit).await
     }
 }
 impl CalendarWrites for GraphProvider {}
+
+#[path = "provider_stream.rs"]
+mod stream;
 
 #[cfg(test)]
 #[path = "provider_tests.rs"]

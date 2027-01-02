@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use super::{EmailBodyPart, Envelope, Keyword, SystemKeyword, ThreadRef};
+use super::{
+    Category, EmailBodyPart, Envelope, Keyword, MessageMetadata, SystemKeyword, ThreadRef,
+};
 use crate::{
     attachment::Attachment,
     extended::ExtendedProperties,
@@ -61,11 +63,24 @@ pub struct Message {
     /// re-sending the object, and their home is the message row plus the membership junction.
     #[serde(default)]
     pub keywords: BTreeSet<Keyword>,
+    /// The categories the message carries; empty where the provider keeps none.
+    ///
+    /// **Not carried by the stored payload**, for the same reason as
+    /// [`keywords`](Message::keywords): its home is the membership junction.
+    #[serde(default)]
+    pub categories: BTreeSet<Category>,
     /// The size of the raw message in octets, if known.
     pub size: Option<u64>,
-    /// The delivery/internal date (IMAP internal date, JMAP `receivedAt`).
+    /// The delivery/internal date (IMAP internal date, JMAP `receivedAt`): when the message
+    /// arrived.
+    ///
+    /// `None` from a provider means the server gave none, or none that can be read. A message read
+    /// back from a store then carries the instant this device first stored it
+    /// ([`StoredState::arrived`](super::StoredState::arrived)).
     pub received_at: Option<UtcDateTime>,
-    /// The instant from the `Date` header (JMAP `sentAt`), normalized to UTC.
+    /// The instant from the `Date` header (JMAP `sentAt`), normalized to UTC; `None` when the
+    /// header is absent or does not parse. A message read over IMAP before `NORMALIZER_VERSION`
+    /// 17 has none until the re-snapshot re-reads it (`modeling.md` maps each transport).
     pub sent_at: Option<UtcDateTime>,
     /// When the object was last modified at the provider.
     ///
@@ -109,6 +124,7 @@ impl Message {
             thread: None,
             mailboxes,
             keywords: BTreeSet::new(),
+            categories: BTreeSet::new(),
             size: None,
             received_at: None,
             sent_at: None,
@@ -156,6 +172,22 @@ impl Message {
     pub fn is_unread(&self) -> bool {
         !self.has_system_keyword(SystemKeyword::Seen) && !self.is_draft()
     }
+
+    /// What this message carries beside its bytes and placement, as a write asks for it: the
+    /// one mapping from a message read at a source to the metadata stored with it at a target
+    /// ([`MessageMetadata`]).
+    ///
+    /// ⚠️ Call it on a message a **provider** returned. One read back from a store may carry this
+    /// device's date as its [`received_at`](Self::received_at), where the server gave none, and a
+    /// target would keep that as when the message arrived.
+    #[must_use]
+    pub fn metadata(&self) -> MessageMetadata {
+        let metadata = MessageMetadata::default().with_keywords(self.keywords.clone());
+        match self.received_at {
+            Some(at) => metadata.with_received_at(at),
+            None => metadata,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +199,23 @@ mod tests {
             MessageId::try_from(id).unwrap(),
             Memberships::of_one(MailboxId::try_from(mailbox).unwrap()),
         )
+    }
+
+    #[test]
+    fn a_message_hands_over_its_keywords_and_arrival_time_as_metadata() {
+        let mut read = message("m1", "inbox");
+        assert!(read.metadata().is_empty());
+
+        read.keywords
+            .insert(Keyword::system(SystemKeyword::Flagged));
+        read.received_at = Some("2019-02-03T04:05:06Z".parse().unwrap());
+
+        assert_eq!(
+            read.metadata(),
+            MessageMetadata::default()
+                .with_keyword(Keyword::system(SystemKeyword::Flagged))
+                .with_received_at("2019-02-03T04:05:06Z".parse().unwrap())
+        );
     }
 
     #[test]

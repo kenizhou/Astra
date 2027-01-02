@@ -118,3 +118,108 @@ async fn body_search_ignores_a_tombstoned_message_and_other_accounts() {
     );
     assert_eq!(hits.keys()[0].as_str(), "m1");
 }
+
+/// A message found through its body still has to meet the query's `subject:` and `location:`
+/// terms: the body source holds no subject, so those terms are checked on the message's own
+/// fields. Without that, `planning subject:quarterly` listed every message whose body mentions a
+/// plan, whatever its subject.
+#[tokio::test]
+async fn a_body_match_still_has_to_meet_the_subject_terms() {
+    let store = store();
+    let scope = mail_scope();
+    ingest_mail(
+        &store,
+        &scope,
+        vec![
+            message("quarterly", "Quarterly planning", "a@example.com", "inbox"),
+            message("move", "Office move", "a@example.com", "inbox"),
+        ],
+    )
+    .await;
+    for (key, text) in [
+        ("quarterly", "Agenda attached."),
+        ("move", "The plan, week by week."),
+    ] {
+        let body = MessageBody::new(Some(text.to_owned()), None);
+        store
+            .put_message_body(&account(), &ProviderKey::new(key).unwrap(), &body)
+            .await
+            .unwrap();
+    }
+    let keys = |query: &'static str| {
+        let store = &store;
+        let scope = scope.clone();
+        async move {
+            let mut keys: Vec<String> = store
+                .search_mail(std::slice::from_ref(&scope), &parse_mail(query), 10)
+                .await
+                .unwrap()
+                .keys()
+                .iter()
+                .map(|key| key.as_str().to_owned())
+                .collect();
+            keys.sort();
+            keys
+        }
+    };
+
+    // "planning" stems to "plan", which the office move's body holds.
+    assert_eq!(keys("planning").await, ["move", "quarterly"]);
+    assert_eq!(keys("planning subject:quarterly").await, ["quarterly"]);
+    assert_eq!(keys("week subject:quarterly").await, Vec::<String>::new());
+    // A body word and a subject word together, each in its own source.
+    assert_eq!(keys("week subject:office").await, ["move"]);
+}
+
+/// Each word of a search may be met by a different part of the message: one in the subject or the
+/// people on it, another in the body. A word met nowhere in the message still keeps it out.
+#[tokio::test]
+async fn the_words_of_a_search_may_be_split_between_subject_and_body() {
+    let store = store();
+    let scope = mail_scope();
+    ingest_mail(
+        &store,
+        &scope,
+        vec![
+            message("quarterly", "Quarterly planning", "a@example.com", "inbox"),
+            message("move", "Office move", "b@example.com", "inbox"),
+        ],
+    )
+    .await;
+    for (key, text) in [
+        ("quarterly", "Agenda attached."),
+        ("move", "The plan, week by week."),
+    ] {
+        let body = MessageBody::new(Some(text.to_owned()), None);
+        store
+            .put_message_body(&account(), &ProviderKey::new(key).unwrap(), &body)
+            .await
+            .unwrap();
+    }
+    let keys = |query: &'static str| {
+        let store = &store;
+        let scope = scope.clone();
+        async move {
+            let mut keys: Vec<String> = store
+                .search_mail(std::slice::from_ref(&scope), &parse_mail(query), 10)
+                .await
+                .unwrap()
+                .keys()
+                .iter()
+                .map(|key| key.as_str().to_owned())
+                .collect();
+            keys.sort();
+            keys
+        }
+    };
+
+    // A subject word and a body word.
+    assert_eq!(keys("office week").await, ["move"]);
+    assert_eq!(keys("agenda quarterly").await, ["quarterly"]);
+    // A sender's address and a body word.
+    assert_eq!(keys("week b@example").await, ["move"]);
+    // Each word in a different message: neither message holds both.
+    assert_eq!(keys("office agenda").await, Vec::<String>::new());
+    // A word met nowhere in the message.
+    assert_eq!(keys("week harbour").await, Vec::<String>::new());
+}

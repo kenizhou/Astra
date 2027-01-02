@@ -74,7 +74,7 @@ fn a_category_chat_or_superstar_label_is_no_membership() {
     assert_eq!(places, ["INBOX", "Label_1"]);
     assert!(filed.has_system_keyword(SystemKeyword::Flagged));
 
-    // Archived from a tab, it keeps its category and is in All Mail, as Gmail shows it.
+    // Archived from a tab, it keeps its category and is archived.
     let archived = message_from_json(&serde_json::json!({
         "id": "m", "threadId": "t", "labelIds": ["CATEGORY_SOCIAL", "CHAT", "RED_BANG"]
     }))
@@ -90,10 +90,11 @@ fn keyword_only_labels_are_not_mailboxes() {
     let all = labels();
     assert!(!all.iter().any(|m| m.id.as_str() == "UNREAD"));
     assert!(!all.iter().any(|m| m.id.as_str() == "STARRED"));
-    // The synthetic All Mail home carries the All role.
-    let all_mail = all_mail_mailbox();
-    assert_eq!(all_mail.id.as_str(), "ALL_MAIL");
-    assert_eq!(all_mail.role, Some(MailboxRole::All));
+    // The synthetic home is presented as Gmail's archive, not as its All Mail view.
+    let archive = all_mail_mailbox();
+    assert_eq!(archive.id.as_str(), "ALL_MAIL");
+    assert_eq!(archive.name, "Archive");
+    assert_eq!(archive.role, Some(MailboxRole::Archive));
 }
 
 #[test]
@@ -191,7 +192,7 @@ fn full_format_detects_no_attachment_on_a_plain_text_message() {
 #[test]
 fn an_archived_uncategorized_message_falls_back_to_all_mail() {
     // A message whose only labels are keyword-only ones has no folder-like membership;
-    // it falls back to the synthetic All Mail so the non-empty invariant holds.
+    // it falls back to the synthetic archive home so the non-empty invariant holds.
     let json = serde_json::json!({
         "id": "m", "threadId": "t", "labelIds": ["STARRED"]
     });
@@ -273,13 +274,27 @@ fn malformed_messages_are_protocol_errors_not_panics() {
     assert!(message_from_json(&serde_json::json!({ "threadId": "t" })).is_err());
     // No threadId.
     assert!(message_from_json(&serde_json::json!({ "id": "m" })).is_err());
-    // A non-numeric internalDate surfaces as a protocol error.
-    assert!(
-        message_from_json(&serde_json::json!({
-            "id": "m", "threadId": "t", "labelIds": ["INBOX"], "internalDate": "not-a-number"
+}
+
+/// One property nobody can read degrades alone: not a number, and past the last instant there is.
+#[test]
+fn an_unreadable_date_or_message_id_is_left_out_and_the_rest_is_read() {
+    for internal_date in ["not-a-number", "9223372036854775807"] {
+        let message = message_from_json(&serde_json::json!({
+            "id": "m",
+            "threadId": "t",
+            "labelIds": ["INBOX"],
+            "internalDate": internal_date,
+            "payload": { "headers": [
+                { "name": "Subject", "value": "Hello" },
+                { "name": "Message-Id", "value": format!("<{}@example.com>", "x".repeat(2000)) },
+            ] },
         }))
-        .is_err()
-    );
+        .unwrap();
+        assert_eq!(message.received_at, None);
+        assert_eq!(message.envelope.message_id, []);
+        assert_eq!(message.envelope.subject.as_deref(), Some("Hello"));
+    }
 }
 
 #[test]
@@ -323,7 +338,7 @@ fn a_label_whose_parent_does_not_exist_keeps_its_whole_name() {
 
 #[test]
 fn a_system_label_belongs_to_no_parent() {
-    // `CATEGORY_PERSONAL` and friends carry no slash, and All Mail is ours rather than the
+    // `CATEGORY_PERSONAL` and friends carry no slash, and the archive home is ours rather than the
     // account's, so neither the categories nor the synthetic home acquire a parent.
     let mut all = labels();
     all.push(all_mail_mailbox());
@@ -345,6 +360,22 @@ fn the_nearest_existing_ancestor_is_the_parent() {
     nest_labels(&mut labels);
     assert_eq!(labels[1].parent.as_ref().unwrap().as_str(), "Label_A");
     assert_eq!(labels[1].name, "B/C");
+}
+
+#[test]
+fn only_a_user_label_is_a_label_and_every_other_is_a_place() {
+    let mut all = labels();
+    all.push(all_mail_mailbox());
+    for label in &all {
+        let user = label.id.as_str().starts_with("Label_");
+        let kind = if user {
+            MailboxKind::Label
+        } else {
+            MailboxKind::Folder
+        };
+        assert_eq!(label.kind, kind, "{}", label.id.as_str());
+    }
+    assert!(all.iter().any(|label| label.kind == MailboxKind::Label));
 }
 
 #[test]
@@ -373,6 +404,7 @@ fn a_label_carries_an_unread_count_only_where_the_api_returns_one() {
     .unwrap()
     .unwrap();
     assert_eq!(detailed.unread_count, Some(7));
+    assert_eq!(detailed.total_count, Some(90));
 
     // …`users.labels.list`, the call the folder sync makes, does not. Absent rather
     // than zero, so a host shows no badge instead of a wrong one.
@@ -382,4 +414,82 @@ fn a_label_carries_an_unread_count_only_where_the_api_returns_one() {
     .unwrap()
     .unwrap();
     assert_eq!(listed.unread_count, None);
+    assert_eq!(listed.total_count, None);
+}
+
+#[test]
+fn importance_is_read_from_the_metadata_headers() {
+    let importance = |headers: serde_json::Value| {
+        let json = serde_json::json!({
+            "id": "m", "threadId": "t", "labelIds": ["INBOX"],
+            "payload": { "headers": headers }
+        });
+        message_from_json(&json).unwrap().envelope.importance
+    };
+    assert_eq!(
+        importance(serde_json::json!([{ "name": "Importance", "value": "High" }])),
+        Importance::High
+    );
+    assert_eq!(
+        importance(serde_json::json!([{ "name": "X-Priority", "value": "5 (Lowest)" }])),
+        Importance::Low
+    );
+    assert_eq!(importance(serde_json::json!([])), Importance::Normal);
+    // A header the rule reads but the metadata read does not name is not returned at all.
+    for header in Importance::HEADERS {
+        assert!(METADATA_HEADERS.contains(&header), "{header}");
+    }
+    // A header carried twice reads by its last occurrence, as on every other transport.
+    assert_eq!(
+        importance(serde_json::json!([
+            { "name": "Importance", "value": "low" },
+            { "name": "importance", "value": "high" }
+        ])),
+        Importance::High
+    );
+    assert_eq!(
+        importance(serde_json::json!([{ "name": "X-MSMail-Priority", "value": "Low" }])),
+        Importance::Low
+    );
+}
+
+/// A draft carrying `Importance` and `X-Priority`, read with the metadata fetch's own
+/// `metadataHeaders`: Gmail returns both, in the order the message carries them.
+#[test]
+fn the_metadata_read_returns_the_importance_headers() {
+    let message = message(include_str!(
+        "../tests/fixtures/mail/message_metadata_importance.json"
+    ));
+    assert_eq!(message.envelope.importance, Importance::High);
+}
+
+/// `Importance: low`, `X-MSMail-Priority: Low`, `Importance: high`: Gmail returns every occurrence
+/// in the message's order, and the last `Importance` decides, as on every other transport.
+#[test]
+fn the_metadata_read_returns_every_occurrence_and_the_last_importance_decides() {
+    let message = message(include_str!(
+        "../tests/fixtures/mail/message_metadata_importance_twice.json"
+    ));
+    assert_eq!(message.envelope.importance, Importance::High);
+}
+
+/// A `Sender` different from `From` (a message sent on someone's behalf) is read into the
+/// envelope's sender; the metadata read asks for the header.
+#[test]
+fn the_metadata_read_fills_the_sender_when_it_differs_from_from() {
+    assert!(METADATA_HEADERS.contains(&"Sender"));
+    let message = message(include_str!(
+        "../tests/fixtures/mail/message_metadata_sender.json"
+    ));
+    assert_eq!(message.envelope.from[0].email, "author@example.test");
+    assert_eq!(message.envelope.sender.len(), 1);
+    assert_eq!(message.envelope.sender[0].email, "secretary@example.test");
+}
+
+#[test]
+fn a_message_without_a_sender_header_leaves_the_sender_empty() {
+    let message = message(include_str!(
+        "../tests/fixtures/mail/message_metadata_importance.json"
+    ));
+    assert_eq!(message.envelope.sender.len(), 0);
 }

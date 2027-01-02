@@ -44,16 +44,16 @@ pub(super) fn seed(
     .expect("message");
     for mailbox in mailboxes {
         conn.execute(
-            "INSERT INTO membership (scope_key, provider_key, kind, value)
-             VALUES (?1, ?2, 'mailbox', ?3)",
-            (scope, key, *mailbox),
+            "INSERT INTO membership (scope_key, provider_key, kind, value, date_utc)
+             VALUES (?1, ?2, 'mailbox', ?3, ?4)",
+            (scope, key, *mailbox, date),
         )
         .expect("membership");
     }
 }
 
 /// The `detail` column of every step of a query's plan, joined.
-fn plan(conn: &Connection, sql: &str, params: &[Value]) -> String {
+pub(super) fn plan(conn: &Connection, sql: &str, params: &[Value]) -> String {
     crate::sql::query_all(
         conn,
         &format!("EXPLAIN QUERY PLAN {sql}"),

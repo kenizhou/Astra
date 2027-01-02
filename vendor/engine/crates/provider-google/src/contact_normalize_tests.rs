@@ -17,6 +17,8 @@ fn comprehensive_person_normalizes_losslessly() {
                 "displayName": "Dr Ada M Lovelace PhD",
                 "honorificPrefix": "Dr",
                 "givenName": "Ada",
+                "phoneticGivenName": "Eida",
+                "phoneticFamilyName": "Lavuleisu",
                 "middleName": "M",
                 "familyName": "Lovelace",
                 "honorificSuffix": "PhD"
@@ -64,8 +66,23 @@ fn comprehensive_person_normalizes_losslessly() {
         true,
     )
     .unwrap();
-    assert_eq!(card.uid.as_deref(), Some("people/c1"));
+    // The People API carries no vCard `UID`: the resource name is the card's id, never its UID.
+    assert_eq!(card.id.as_str(), "people/c1");
+    assert_eq!(card.uid, None);
     assert_eq!(card.name.as_ref().unwrap().components.len(), 5);
+    let phonetic: Vec<_> = card
+        .name
+        .as_ref()
+        .unwrap()
+        .components
+        .iter()
+        .filter_map(|part| Some((part.value.as_str(), part.phonetic.as_deref()?)))
+        .collect();
+    assert_eq!(phonetic, [("Ada", "Eida"), ("Lovelace", "Lavuleisu")]);
+    assert_eq!(
+        card.name.as_ref().unwrap().phonetic_system.as_deref(),
+        Some("script")
+    );
     assert_eq!(
         card.name.as_ref().unwrap().components[0].kind,
         NameComponentKind::Prefix

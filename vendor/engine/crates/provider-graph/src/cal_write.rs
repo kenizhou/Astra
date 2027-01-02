@@ -24,9 +24,10 @@ use crate::{
     cal_invite::{draft_attendees, merge_attendees},
     cal_normalize::cross_system_uid,
     cal_recur_render::render_recurrence,
-    error::{GraphError, unread_answer},
+    error::GraphError,
     json::opt_str,
     transport::GraphClient,
+    write_outcome::unread_answer,
 };
 
 /// Creates `draft` in the bound `calendar_path` (`/me/calendars/{id}`) via `POST …/events`.
@@ -74,6 +75,17 @@ pub(crate) async fn patch_event(
         ));
     }
     edit.refuse_conference_on_occurrence()?;
+    // A series read in UTC for want of its zone ([`crate::cal_utc`]) would be given UTC times
+    // and rules in the user's own series.
+    if base.source_zone.is_some()
+        && (edit.patch.start_edit().is_some()
+            || edit.patch.end_edit().is_some()
+            || edit.patch.recurrence_edit().is_some())
+    {
+        return Err(ProviderError::invalid_state(
+            "a series read in UTC for want of its time zone cannot have its time or rule changed",
+        ));
+    }
     // An empty patch changes nothing; skip the round trip and report the current revision.
     if edit.patch.is_empty() {
         return Ok(EventWriteReceipt::new(
@@ -183,7 +195,7 @@ fn build_rsvp(rsvp: &EventRsvp) -> Value {
 }
 
 /// Deletes `deletion.event` via `DELETE /me/events/{id}`, guarded by the ETag it was read
-/// at. An event that is **already gone** (`404`) is success — the delete is idempotent.
+/// at. An event that is **already gone** ([`GraphError::says_item_gone`]) is deleted.
 ///
 /// One **occurrence** is deleted the same way, at a *derived* id: Graph addresses an
 /// occurrence as `OID.<seriesMasterId>.<local date>`, the shape it uses itself in the
@@ -215,8 +227,8 @@ pub(crate) async fn delete_event(
         .delete(&client.url(&format!("/events/{id}")), guard)
         .await
     {
-        // A `404` — already deleted (or moved) — is idempotent success, like a clean delete.
-        Ok(()) | Err(GraphError::Status { status: 404, .. }) => Ok(()),
+        Ok(()) => Ok(()),
+        Err(gone) if gone.says_item_gone() => Ok(()),
         Err(other) => Err(other.into_write_error()),
     }
 }
@@ -435,3 +447,7 @@ mod invite_tests;
 #[cfg(test)]
 #[path = "cal_conference_write_tests.rs"]
 mod conference_write_tests;
+
+#[cfg(test)]
+#[path = "cal_write_utc_tests.rs"]
+mod utc_tests;

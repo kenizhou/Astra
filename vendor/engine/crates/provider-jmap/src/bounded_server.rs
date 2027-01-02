@@ -22,7 +22,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     error::JmapError,
     executor::Executor,
-    request::{Request, Response},
+    request::Request,
+    response::Response,
     session::{Session, SessionUrlPolicy},
 };
 
@@ -61,6 +62,12 @@ impl TypeStore {
         }
     }
 
+    /// Drops the log: no `/changes` from before now can be calculated.
+    pub(crate) fn forget_log(&mut self) {
+        self.floor += self.log.len();
+        self.log.clear();
+    }
+
     /// Removes the object `id` and logs it.
     pub(crate) fn destroy(&mut self, id: &str) {
         self.objects.remove(id);
@@ -76,9 +83,16 @@ pub(crate) struct BoundedServer {
     query_cap: Option<usize>,
     order_by: Option<&'static str>,
     query_state: bool,
+    fixed_walks: bool,
+    overcount: bool,
+    first_state: Option<String>,
+    /// The requests (0-based) whose queries answer with no ids, whatever they count.
+    no_ids: Mutex<Vec<usize>>,
     stores: Mutex<HashMap<String, TypeStore>>,
     /// Changes applied right after the request with that index (0-based) was answered.
     between: Mutex<Vec<(usize, Mutation)>>,
+    /// Changes applied within a request, right after its first call of the named method.
+    within: Mutex<Vec<(&'static str, Mutation)>>,
     pub(crate) requests: Mutex<Vec<Value>>,
 }
 
@@ -108,8 +122,13 @@ impl BoundedServer {
             query_cap: None,
             order_by: None,
             query_state: true,
+            fixed_walks: false,
+            overcount: false,
+            first_state: None,
+            no_ids: Mutex::new(Vec::new()),
             stores: Mutex::new(HashMap::new()),
             between: Mutex::new(Vec::new()),
+            within: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -134,6 +153,30 @@ impl BoundedServer {
         self
     }
 
+    /// Fixes where a paged `Foo/changes` walk ends when its first page is asked for, and answers
+    /// `hasMoreChanges: false` there whatever has changed since, as Stalwart does.
+    pub(crate) fn with_fixed_walks(mut self) -> Self {
+        self.fixed_walks = true;
+        self
+    }
+
+    /// Knows the state its log begins at by `state` too, as the server a cursor was recorded from.
+    pub(crate) fn with_first_state(mut self, state: &str) -> Self {
+        self.first_state = Some(state.to_owned());
+        self
+    }
+
+    /// Counts one more in `total` than it ever lists.
+    pub(crate) fn with_overcount(mut self) -> Self {
+        self.overcount = true;
+        self
+    }
+
+    /// Answers the queries of request number `index` (0-based) with no ids.
+    pub(crate) fn answer_no_ids(&self, index: usize) {
+        self.no_ids.lock().unwrap().push(index);
+    }
+
     /// Seeds `objects` of `type_name` as the store's starting state, with no logged changes.
     pub(crate) fn seed(&self, type_name: &str, objects: impl IntoIterator<Item = Value>) {
         let mut stores = self.stores.lock().unwrap();
@@ -141,8 +184,7 @@ impl BoundedServer {
         for object in objects {
             store.upsert(object);
         }
-        store.floor += store.log.len();
-        store.log.clear();
+        store.forget_log();
     }
 
     /// Changes `type_name`'s store now, as another client would.
@@ -165,6 +207,21 @@ impl BoundedServer {
     ) {
         self.between.lock().unwrap().push((
             index,
+            Box::new(move |stores| change(stores.entry(type_name.to_owned()).or_default())),
+        ));
+    }
+
+    /// Changes `type_name`'s store right after the next call of `method` is answered, before the
+    /// next call of the same request: a server runs a request's calls in order, and no other
+    /// client waits for the last.
+    pub(crate) fn change_within(
+        &self,
+        method: &'static str,
+        type_name: &'static str,
+        change: impl FnOnce(&mut TypeStore) + Send + 'static,
+    ) {
+        self.within.lock().unwrap().push((
+            method,
             Box::new(move |stores| change(stores.entry(type_name.to_owned()).or_default())),
         ));
     }
@@ -193,13 +250,17 @@ impl BoundedServer {
             let result = match verb {
                 "query" => self.query(store, &args),
                 "get" => self.get(store, &args),
-                "changes" => changes(store, &args),
+                "changes" => changes(store, &args, self),
                 _ => Err("unknownMethod"),
             };
             responses.push(match result {
                 Ok(result) => json!([method, result, id]),
                 Err(error_type) => json!(["error", { "type": error_type }, id]),
             });
+            let mut within = self.within.lock().unwrap();
+            if let Some(at) = within.iter().position(|(after, _)| *after == method) {
+                (within.remove(at).1)(&mut stores);
+            }
         }
         json!({ "methodResponses": responses, "sessionState": "s" })
     }
@@ -225,10 +286,15 @@ impl BoundedServer {
             (Some(asked), Some(cap)) => Some(asked.min(cap)),
             (asked, cap) => asked.or(cap),
         };
+        let left_out = self.no_ids.lock().unwrap().contains(&self.request_count());
         let ids: Vec<&String> = ordered
             .into_iter()
             .skip(position)
-            .take(limit.unwrap_or(usize::MAX))
+            .take(if left_out {
+                0
+            } else {
+                limit.unwrap_or(usize::MAX)
+            })
             .collect();
         let mut result = json!({
             "accountId": args["accountId"],
@@ -241,7 +307,7 @@ impl BoundedServer {
             result.as_object_mut().unwrap().remove("queryState");
         }
         if args["calculateTotal"].as_bool() == Some(true) {
-            result["total"] = json!(store.objects.len());
+            result["total"] = json!(store.objects.len() + usize::from(self.overcount));
         }
         if let Some(limit) = limit.filter(|&limit| Some(limit) != asked) {
             result["limit"] = json!(limit);
@@ -274,13 +340,21 @@ impl BoundedServer {
     }
 }
 
-fn changes(store: &TypeStore, args: &Value) -> Result<Value, &'static str> {
-    let since: usize = args["sinceState"]
-        .as_str()
-        .and_then(|state| state.parse().ok())
-        .filter(|&state| state >= store.floor && state <= store.state())
-        .ok_or("cannotCalculateChanges")?;
-    let pending = &store.log[since - store.floor..];
+/// A page of `store`'s log. With fixed walks, a page with more to come names the walk's end in
+/// its state, `<state>..<end>`.
+fn changes(store: &TypeStore, args: &Value, server: &BoundedServer) -> Result<Value, &'static str> {
+    let asked = args["sinceState"].as_str().unwrap_or_default();
+    let (since, end) = asked.split_once("..").unwrap_or((asked, ""));
+    let since: usize = if server.first_state.as_deref() == Some(since) {
+        store.floor
+    } else {
+        since.parse().map_err(|_| "cannotCalculateChanges")?
+    };
+    let end = end.parse().unwrap_or(store.state());
+    if since < store.floor || since > end || end > store.state() {
+        return Err("cannotCalculateChanges");
+    }
+    let pending = &store.log[since - store.floor..end - store.floor];
     let max = args["maxChanges"].as_u64().map_or(usize::MAX, as_count);
     let taken = &pending[..pending.len().min(max)];
     let (mut created, mut updated, mut destroyed) = (Vec::new(), Vec::new(), Vec::new());
@@ -291,11 +365,16 @@ fn changes(store: &TypeStore, args: &Value) -> Result<Value, &'static str> {
             Change::Destroyed(id) => destroyed.push(id),
         }
     }
+    let more = taken.len() < pending.len();
+    let mut new_state = (since + taken.len()).to_string();
+    if more && server.fixed_walks {
+        new_state = format!("{new_state}..{end}");
+    }
     Ok(json!({
         "accountId": args["accountId"],
-        "oldState": since.to_string(),
-        "newState": (since + taken.len()).to_string(),
-        "hasMoreChanges": taken.len() < pending.len(),
+        "oldState": asked,
+        "newState": new_state,
+        "hasMoreChanges": more,
         "created": created,
         "updated": updated,
         "destroyed": destroyed,
@@ -351,7 +430,12 @@ impl Executor for Arc<BoundedServer> {
         Err(JmapError::status(404, "no blobs here"))
     }
 
-    async fn upload(&self, _url: &str, _media: &str, _bytes: &[u8]) -> Result<String, JmapError> {
+    async fn upload(
+        &self,
+        _url: &str,
+        _media: &str,
+        _bytes: &[u8],
+    ) -> Result<engine_core::ids::BlobId, JmapError> {
         Err(JmapError::status(404, "no uploads here"))
     }
 

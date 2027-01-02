@@ -9,14 +9,19 @@
 
 use std::time::Duration;
 
+use engine_provider::CredentialFailure;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 use crate::{
     capability::Negotiated,
     deadline::{self, BOUNDS},
     error::{ImapError, ImapResult},
+    message_limit::{cut_off, says_cut_off},
     parse::{self, FetchRow, ListRow},
-    transport_command::{ListReturn, list_command, quote},
+    parse_qresync::{Changed, parse_enabled, parse_vanished},
+    secret_line::{Part, secret_line},
+    transport_command::{ListReturn, list_command},
+    transport_select::bye_in,
 };
 
 /// A connected IMAP session over a generic async byte stream.
@@ -38,8 +43,23 @@ pub(crate) struct Connection<S> {
     /// [`Connection::command`] drains the leftover response to this tag before issuing
     /// its own, so the connection self-heals rather than desyncing.
     pub(crate) pending_tag: Option<String>,
+    /// Whether the server's bytes are, or may be, out of step with this client: a command went
+    /// out, whole or in part, and its tagged completion has not been read
+    /// ([`completion`](Self::completion)), or a read was dropped inside a line. A future dropped
+    /// part way leaves it set, and so does a line that belongs to no command: then nothing can say
+    /// where the next reply starts, and the pool closes the connection
+    /// ([`ImapPool`](crate::pool::ImapPool)). A streamed fetch dropped between two rows leaves
+    /// [`pending_tag`](Self::pending_tag) and not this, unless what is left of it is bodies
+    /// ([`bodies_remain`](Self::bodies_remain)).
+    pub(crate) mid_exchange: bool,
     /// The mailbox this session has open, if any ([`crate::transport_select`]).
     pub(crate) selected: Option<crate::transport_select::Selection>,
+    /// The process-wide socket this connection stands for, held until it is dropped
+    /// ([`crate::endpoint`]): a connection parked, borrowed or watching counts against the
+    /// endpoint's ceiling for as long as it lives.
+    pub(crate) socket: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The messages the server holds and did not give the pass under way ([`crate::withheld`]).
+    pub(crate) withheld: Vec<engine_core::ids::ProviderKey>,
 }
 
 impl<S> core::fmt::Debug for Connection<S> {
@@ -48,6 +68,14 @@ impl<S> core::fmt::Debug for Connection<S> {
             .field("tag", &self.tag)
             .field("negotiated", &self.negotiated)
             .finish_non_exhaustive()
+    }
+}
+
+impl<S> Connection<S> {
+    /// This connection, standing for `socket` of the endpoint's ceiling until it is dropped.
+    pub(crate) fn holding(mut self, socket: tokio::sync::OwnedSemaphorePermit) -> Self {
+        self.socket = Some(socket);
+        self
     }
 }
 
@@ -65,7 +93,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             tag: 0,
             negotiated: Negotiated::default(),
             pending_tag: None,
+            mid_exchange: false,
             selected: None,
+            socket: None,
+            withheld: Vec::new(),
         };
         connection.read_greeting().await?;
         Ok(connection)
@@ -87,11 +118,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         if text.starts_with("* OK") || text.starts_with("* PREAUTH") {
             Ok(())
         } else if text.starts_with("* BYE") {
-            Err(ImapError::bye(text.trim().to_owned()))
+            Err(ImapError::bye(text.trim()))
         } else {
             Err(ImapError::protocol(format!(
                 "unexpected greeting: {}",
-                text.trim()
+                crate::error_cause::echoed(text.trim())
             )))
         }
     }
@@ -108,8 +139,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// issue `<tag> IDLE\r\n` and the bare `DONE\r\n` continuation
     /// ([`crate::idle`]), which fall outside [`command`](Self::command)'s tagged
     /// request/response shape. Every write here goes through it, a piece at a time
-    /// ([`deadline::write`]), so a server that stops reading cannot hold one.
+    /// ([`deadline::write`]), so a server that stops reading cannot hold one. From here to the
+    /// tagged completion the connection is [`mid_exchange`](Connection::mid_exchange).
     pub(crate) async fn send_raw(&mut self, bytes: &[u8]) -> ImapResult<()> {
+        self.mid_exchange = true;
         Ok(deadline::write(&mut self.inner, bytes).await?)
     }
 
@@ -134,14 +167,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     }
 
     /// Reads untagged responses until this command's tagged completion, each line bounded by
-    /// [`Deadlines::reply`](engine_provider::Deadlines::reply).
+    /// [`Deadlines::reply`](engine_provider::Deadlines::reply). A failure after a `BYE` is the
+    /// server closing the session, whichever way it did.
     pub(crate) async fn read_response(&mut self, tag: &str) -> ImapResult<Response> {
         self.read_response_within(tag, BOUNDS.reply()).await
     }
 
-    async fn read_response_within(&mut self, tag: &str, stall: Duration) -> ImapResult<Response> {
+    pub(crate) async fn read_response_within(
+        &mut self,
+        tag: &str,
+        stall: Duration,
+    ) -> ImapResult<Response> {
         let mut untagged = Vec::new();
-        let prefix = format!("{tag} ");
+        let read = self.read_to_completion(tag, stall, &mut untagged).await;
+        match (read, bye_in(&untagged)) {
+            (Ok(detail), _) => Ok(Response { untagged, detail }),
+            (Err(_), Some(bye)) => Err(bye),
+            (Err(err), None) => Err(err),
+        }
+    }
+
+    async fn read_to_completion(
+        &mut self,
+        tag: &str,
+        stall: Duration,
+        untagged: &mut Vec<Vec<u8>>,
+    ) -> ImapResult<String> {
         loop {
             let line = self.read_line_within(Some(stall)).await?;
             if let Some(body) = strip_ascii_prefix(&line, b"* ") {
@@ -154,31 +205,65 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 return Err(ImapError::protocol("unexpected continuation request"));
             }
             let text = String::from_utf8_lossy(&line);
-            let Some(rest) = text.strip_prefix(&prefix) else {
+            let Some(rest) = self.completion(&text, tag) else {
                 return Err(ImapError::protocol(format!(
                     "unexpected line: {}",
-                    text.trim()
+                    crate::error_cause::echoed(text.trim())
                 )));
             };
             let mut parts = rest.trim_end().splitn(2, ' ');
             let status = parts.next().unwrap_or_default();
             let detail = parts.next().unwrap_or_default().to_owned();
             return match status.to_ascii_uppercase().as_str() {
-                "OK" => Ok(Response { untagged, detail }),
-                "NO" => Err(ImapError::no(detail)),
-                "BAD" => Err(ImapError::bad(detail)),
-                other => Err(ImapError::protocol(format!("unknown completion {other}"))),
+                "OK" => Ok(detail),
+                "NO" => Err(ImapError::no(&detail)),
+                "BAD" => Err(ImapError::bad(&detail)),
+                other => Err(ImapError::protocol(format!(
+                    "unknown completion {}",
+                    crate::error_cause::echoed(other)
+                ))),
             };
         }
     }
 
     /// `LOGIN user password`. A `NO` here is classed as a sign-in refusal
     /// ([`ImapError::refused_sign_in`]), not as a generic invalid-state error.
+    ///
+    /// Not sent through [`command`](Self::command), whose `format!` would copy the password:
+    /// the line is built once, at its final length, and zeroed when dropped
+    /// ([`crate::secret_line`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ImapError::Credential`] (`Permanent`, [`CredentialFailure::unpresentable`]) before
+    /// anything is written, for a username or password holding CR, LF or NUL: a quoted string
+    /// cannot carry them (RFC 3501 §9, RFC 9051 §9), and a CRLF would end the line early and
+    /// send the rest as a command of its own.
     pub(crate) async fn login(&mut self, user: &str, password: &str) -> ImapResult<()> {
-        let command = format!("LOGIN {} {}", quote(user), quote(password));
-        match self.command(&command).await {
+        if [user, password]
+            .iter()
+            .any(|part| part.contains(['\r', '\n', '\0']))
+        {
+            return Err(CredentialFailure::unpresentable(
+                "a LOGIN credential holds CR, LF or NUL, which a quoted string cannot carry",
+            )
+            .into());
+        }
+        self.drain_pending().await?;
+        let tag = self.next_tag();
+        let line = secret_line(&[
+            Part::Text(&tag),
+            Part::Text(" LOGIN "),
+            Part::Quoted(user),
+            Part::Text(" "),
+            Part::Quoted(password),
+            Part::Text("\r\n"),
+        ]);
+        self.send_raw(line.as_bytes()).await?;
+        drop(line);
+        match self.read_response(&tag).await {
             Ok(_) => Ok(()),
-            Err(ImapError::No(detail)) => Err(ImapError::refused_sign_in(detail)),
+            Err(ImapError::No(reply)) => Err(ImapError::refused_sign_in(reply)),
             Err(other) => Err(other),
         }
     }
@@ -214,7 +299,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             .await
         {
             Ok(response) => {
-                let enabled = crate::parse_qresync::parse_enabled(response.untagged());
+                let enabled = parse_enabled(response.untagged());
                 self.negotiated.confirm_enabled(&enabled);
             }
             Err(ImapError::No(_) | ImapError::Bad(_)) => {}
@@ -224,8 +309,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     }
 
     /// `UID FETCH <set> (<items>)`, returning the parsed rows.
+    ///
+    /// # Errors
+    ///
+    /// Those of the command, [`ImapError::Renumbered`], and [`ImapError::Protocol`] when the
+    /// server says it read only part of `set` ([`crate::message_limit`]): `set` names no more than
+    /// the limit it states.
     pub(crate) async fn uid_fetch(&mut self, set: &str, items: &str) -> ImapResult<Vec<FetchRow>> {
+        self.note_read();
         let response = self.command(&format!("UID FETCH {set} ({items})")).await?;
+        self.check_numbering(&response.untagged)?;
+        if says_cut_off(&response) {
+            return Err(cut_off());
+        }
         parse::parse_fetch(&response.untagged)
     }
 
@@ -233,22 +329,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// incremental delta (RFC 7162 §3.1.4.1, §3.2.5). The server returns a `FETCH` for
     /// every message whose mod-sequence is greater than `modseq` (new arrivals *and*
     /// flag changes, with full metadata) and a `* VANISHED (EARLIER) <set>` listing the
-    /// UIDs expunged since `modseq`. Returns the changed rows paired with the expanded
-    /// vanished UIDs, both read from the one command's untagged responses.
+    /// UIDs expunged since `modseq`. Returns both, read from the one command's untagged
+    /// responses, whether the server says it cut them off, and whether a row named no message.
     pub(crate) async fn uid_fetch_changedsince(
         &mut self,
         set: &str,
         items: &str,
         modseq: u64,
-    ) -> ImapResult<(Vec<FetchRow>, Vec<u32>)> {
+    ) -> ImapResult<Changed> {
         let response = self
             .command(&format!(
                 "UID FETCH {set} ({items}) (CHANGEDSINCE {modseq} VANISHED)"
             ))
             .await?;
-        let rows = parse::parse_fetch(&response.untagged)?;
-        let vanished = crate::parse_qresync::parse_vanished(&response.untagged);
-        Ok((rows, vanished))
+        self.check_numbering(&response.untagged)?;
+        Ok(Changed {
+            rows: parse::parse_fetch(&response.untagged)?,
+            vanished: parse_vanished(&response.untagged),
+            cut: says_cut_off(&response),
+            unplaced: parse::names_no_uid(&response.untagged),
+        })
     }
 
     /// `UID FETCH <set> (<items>) (CHANGEDSINCE <modseq>)` — the CONDSTORE form (RFC 7162
@@ -266,16 +366,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 "UID FETCH {set} ({items}) (CHANGEDSINCE {modseq})"
             ))
             .await?;
+        self.check_numbering(&response.untagged)?;
+        if says_cut_off(&response) {
+            return Err(cut_off());
+        }
         parse::parse_fetch(&response.untagged)
-    }
-
-    /// `UID SEARCH <criteria>` in the selected mailbox — the matched UIDs (empty if none
-    /// match), tolerating both the classic `* SEARCH` and the extended `* ESEARCH` reply.
-    /// `criteria` is already-formed search syntax; a caller composing in a non-literal value
-    /// quotes it ([`quote`]) first.
-    pub(crate) async fn uid_search(&mut self, criteria: &str) -> ImapResult<Vec<u32>> {
-        let response = self.command(&format!("UID SEARCH {criteria}")).await?;
-        Ok(parse::parse_search(&response.untagged))
     }
 
     /// `UID FETCH <uid> (BODY.PEEK[])`, returning the raw RFC 5322 bytes of the
@@ -290,7 +385,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let response = self
             .command_within(&format!("UID FETCH {uid} (BODY.PEEK[])"), BOUNDS.stall())
             .await?;
-        Ok(crate::parse_body::parse_fetch_body(&response.untagged, uid))
+        crate::parse_body::parse_fetch_body(&response.untagged, uid)
     }
 
     /// `LIST "" <pattern>`, returning the mailboxes it matches — asking for their
@@ -308,32 +403,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             ))
             .await?;
         parse::parse_list(response.untagged())
-    }
-
-    /// `UID STORE <set> <item>` — alters the flags of the named UIDs, where `item`
-    /// is e.g. `+FLAGS.SILENT (\Seen)` or `-FLAGS.SILENT (\Flagged)` (RFC 9051
-    /// §6.4.6). The `.SILENT` suffix suppresses the per-message `FETCH` echo, so no
-    /// response parsing is needed — a tagged `OK` is success, a `NO`/`BAD` an error.
-    pub(crate) async fn uid_store(&mut self, set: &str, item: &str) -> ImapResult<()> {
-        self.command(&format!("UID STORE {set} {item}")).await?;
-        Ok(())
-    }
-
-    /// `UID MOVE <set> <mailbox>` — moves the named UIDs to `dest` (RFC 6851), so
-    /// the move is atomic server-side (copy + `\Deleted` + expunge in one command,
-    /// where supported). The destination is a quoted string.
-    pub(crate) async fn uid_move(&mut self, set: &str, dest: &str) -> ImapResult<()> {
-        self.command(&format!("UID MOVE {set} {}", self.quoted_name(dest)))
-            .await?;
-        Ok(())
-    }
-
-    /// `UID EXPUNGE <set>` — permanently removes only the named `\Deleted` UIDs
-    /// (UIDPLUS, RFC 4315), so a concurrent `\Deleted` mark elsewhere in the mailbox
-    /// is not collaterally expunged.
-    pub(crate) async fn uid_expunge(&mut self, set: &str) -> ImapResult<()> {
-        self.command(&format!("UID EXPUNGE {set}")).await?;
-        Ok(())
     }
 }
 

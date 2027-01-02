@@ -93,7 +93,12 @@ async fn the_submission_identity_is_the_one_for_the_drafts_from() {
     // An address no identity covers is refused before anything is created: sending it
     // under some other identity would break RFC 8621 §6's MUST on the client's side.
     let refused = identity_sent_for(context(), "stranger@example.test").await;
-    assert!(refused.unwrap_err().contains("may send as"));
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("may send as"));
+    assert!(
+        !refused.contains("stranger"),
+        "no address in the error: {refused}"
+    );
 }
 
 #[tokio::test]
@@ -233,13 +238,41 @@ async fn edit_mail_marks_seen_through_the_real_set_flow() {
 }
 
 #[tokio::test]
+async fn a_move_keeps_the_key_and_says_so() {
+    use engine_core::ids::{MailboxId, ProviderKey};
+    use engine_provider::MailEdit;
+
+    // The harness's answer to a move, before and after which the message has the same id.
+    let answer = json!({ "accountId": "e", "oldState": "svzjq", "newState": "sv0jq",
+        "updated": { "v1uaaafpv": null } });
+    let p = provider(vec![
+        json!({ "methodResponses": [["Email/set", answer.clone(), "0"]] }),
+        json!({ "methodResponses": [["Email/set", answer, "0"]] }),
+    ]);
+    let key = ProviderKey::new("v1uaaafpv").unwrap();
+    let to = MailEdit::move_to(key.clone(), MailboxId::try_from("b12").unwrap());
+    let moved = p.edit_mail(&account(), &to).await.unwrap();
+    assert_eq!(moved.moved_key, Some(key.clone()));
+    let read = MailEdit::mark_seen(key, true);
+    let marked = p.edit_mail(&account(), &read).await.unwrap();
+    assert_eq!(marked.moved_key, None, "not a move");
+}
+
+#[tokio::test]
 async fn edit_mail_delete_destroys_via_set() {
     use engine_core::ids::ProviderKey;
     use engine_provider::MailEdit;
 
-    let p = provider(vec![json!({
+    let trash = json!([{ "id": "b", "name": "Trash", "role": "trash" }]);
+    let filed = json!([{ "id": "eaaaaab", "mailboxIds": { "b": true } }]);
+    let read = json!({ "methodResponses": [
+        ["Mailbox/get", { "state": "s1", "list": trash }, "0"],
+        ["Email/get", { "state": "s1", "list": filed }, "1"],
+    ] });
+    let destroyed = json!({
         "methodResponses": [["Email/set", { "destroyed": ["eaaaaab"] }, "0"]]
-    })]);
+    });
+    let p = provider(vec![read, destroyed]);
     let key = ProviderKey::new("eaaaaab").unwrap();
     let receipt = p
         .edit_mail(&account(), &MailEdit::delete(key.clone()))
@@ -303,7 +336,7 @@ async fn submit_email_sets_the_sent_copy_keywords_on_the_filed_copy() {
     .await
     .unwrap();
 
-    assert_eq!(receipt.sent_copy_keywords, [keyword].into());
+    assert_eq!(receipt.sent_copy_kept.keywords, [keyword].into());
     // A third request, after the send, addressed to the email the send created.
     let requests = exec.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
@@ -342,6 +375,6 @@ async fn a_send_without_sent_copy_keywords_makes_no_third_request() {
     .await
     .unwrap();
 
-    assert!(receipt.sent_copy_keywords.is_empty());
+    assert!(receipt.sent_copy_kept.keywords.is_empty());
     assert_eq!(exec.requests.lock().unwrap().len(), 2);
 }

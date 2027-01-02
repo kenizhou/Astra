@@ -181,16 +181,16 @@ async fn a_pass_that_fails_mid_stream_does_not_park_its_connection() {
     use futures_util::StreamExt;
 
     let (account, recorded) =
-        account_over(&["a3 NO SELECT refused\r\n", "a4 OK LIST done\r\n"]).await;
+        account_over(&["stray\r\na3 OK SELECT done\r\n", "a4 OK LIST done\r\n"]).await;
     let inbox = account.provider(mailbox("INBOX"));
 
     let items: Vec<_> = inbox
-        .stream_email(&account_id(), None, SyncWindow::full(), 50, 0)
+        .stream_email(&account_id(), None, SyncWindow::full().into(), 50, 0)
         .collect()
         .await;
     assert!(
         items.iter().any(Result::is_err),
-        "the refused SELECT surfaces"
+        "the unreadable answer surfaces"
     );
 
     // The stream held its connection for the whole pass; failing, it must not hand it back.
@@ -229,16 +229,11 @@ async fn a_send_with_no_connection_to_file_on_still_delivers_and_says_so() {
         "221 bye\r\n",
     ]));
 
-    let draft = sent_draft();
-    let sub = crate::wrap::prepare_submission(&draft, None)
-        .await
-        .expect("the draft prepares");
     let receipt = account
         .provider(mailbox("INBOX"))
         .submit_over(
             smtp,
-            &sub,
-            &draft,
+            &sent_draft(),
             None,
             &engine_provider::HandOver::new(&engine_provider::Unrecorded),
         )
@@ -276,5 +271,10 @@ async fn an_account_and_its_folders_can_be_logged() {
     let logged = format!("{account:?} {:?}", account.provider(mailbox("Archive")));
 
     assert!(logged.contains("ImapAccount") && logged.contains("max_connections"));
-    assert!(logged.contains("ImapProvider") && logged.contains("Archive"));
+    // The folder as its id's own `Debug` shows it, which names it only in a debug build.
+    assert!(logged.contains("ImapProvider"));
+    assert!(
+        logged.contains(&format!("{:?}", mailbox("Archive"))),
+        "{logged}"
+    );
 }

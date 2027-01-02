@@ -23,8 +23,9 @@ use crate::{
     Credentials, JmapConfig, JmapProvider,
     error::JmapError,
     executor::Executor,
-    provider::provider_test_support::{FakeExecutor, account, provider},
-    request::{Request, Response},
+    provider::provider_test_support::{FakeExecutor, account, provider, recording},
+    request::Request,
+    response::Response,
     session::Session,
 };
 
@@ -135,7 +136,12 @@ impl Executor for Refused {
         unreachable!("a create downloads nothing")
     }
 
-    async fn upload(&self, _url: &str, _type: &str, _bytes: &[u8]) -> Result<String, JmapError> {
+    async fn upload(
+        &self,
+        _url: &str,
+        _type: &str,
+        _bytes: &[u8],
+    ) -> Result<engine_core::ids::BlobId, JmapError> {
         unreachable!("a create uploads nothing")
     }
 
@@ -156,17 +162,22 @@ async fn a_set_that_never_reached_the_server_was_not_applied() {
     assert!(!err.requires_confirmation(), "{err}");
 }
 
-/// A gateway's `502`/`504` says the server behind it gave no answer, and a `200` nobody can
-/// read is no answer either; every other status is the server's own refusal.
+/// A server error says nothing about what was done before it, and a `200` nobody can read says
+/// nothing at all. A `4xx` is the server's own refusal, and so is a request-level problem type,
+/// which RFC 8620 §3.6.1 gives before any method runs.
 #[tokio::test]
-async fn only_an_answer_nobody_gave_leaves_a_set_unconfirmed() {
+async fn only_an_answer_that_refuses_says_a_set_was_not_applied() {
+    let over_limit = r#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxCallsInRequest"}"#;
     for (status, body, unconfirmed) in [
         ("502 Bad Gateway", "{}", true),
         ("504 Gateway Timeout", "{}", true),
         ("200 OK", "not json", true),
         ("200 OK", r#"{"methodResponses":[]}"#, true),
-        ("500 Internal Server Error", "{}", false),
-        ("503 Service Unavailable", "{}", false),
+        ("500 Internal Server Error", "{}", true),
+        ("503 Service Unavailable", "{}", true),
+        ("503 Service Unavailable", over_limit, false),
+        ("408 Request Timeout", "{}", true),
+        ("303 See Other", "{}", true),
         ("403 Forbidden", "{}", false),
     ] {
         let server = session_then(&[reply(status, "application/json", body)]).await;
@@ -373,3 +384,7 @@ async fn an_event_change_the_answer_never_names_is_unconfirmed() {
         assert!(err.requires_confirmation(), "{arguments}: {err}");
     }
 }
+
+// A create refused for its `uid`: held, or not.
+#[path = "write_uid_tests.rs"]
+mod uid;

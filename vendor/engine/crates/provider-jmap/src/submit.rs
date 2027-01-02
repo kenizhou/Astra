@@ -16,17 +16,18 @@ use std::collections::{BTreeSet, HashSet};
 
 use engine_core::{
     ids::{MessageIdHeader, ProviderKey},
-    mail::{EmailAddress, Keyword, Mailbox, MailboxRole},
+    mail::{EmailAddress, Keyword, Mailbox, MailboxRole, MessageMetadata},
 };
 use engine_provider::{Draft, HandOver, HandedOver, ProviderResult, SubmissionReceipt};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    error::JmapError,
+    error::{JmapError, set_refusal},
     executor::Executor,
-    mail::mailbox_from_json,
+    mail::{IMPORTANCE_HEADER, X_PRIORITY_HEADER, mailbox_from_json},
     mutate::keyword_pointer,
-    request::{Request, capability},
+    request::{CallId, Request, capability},
+    response::Response,
     submit_body::body,
     sync_ops::objects,
 };
@@ -44,8 +45,8 @@ struct SubmitContext {
 /// The request that submits is the point of no return, and the only one: the context read
 /// and the attachment uploads before it send nothing, so `hand_over` is committed before the
 /// end of its body and nowhere earlier. Once it may have reached the server, the message may
-/// have been sent, so a failure there needs confirming rather than retrying
-/// ([`JmapError::into_submission_error`]), and so does an answer that cannot be read.
+/// have been sent, so a failure there needs confirming rather than retrying, and so does an
+/// answer that neither accepts nor refuses it ([`JmapError::into_submission_error`]).
 pub(crate) async fn send(
     executor: &dyn Executor,
     mail_account: &str,
@@ -91,9 +92,28 @@ pub(crate) async fn send(
         &draft.message_id,
         &handed_over,
     )
-    .map_err(JmapError::into_answer_error)?;
+    .map_err(JmapError::into_submission_error);
+    let receipt = match receipt {
+        Err(refused) if !refused.requires_confirmation() => {
+            if let Created::As(unsent) = created(&resp, &email_set, "draft") {
+                remove_unsent(executor, mail_account, unsent).await;
+            }
+            return Err(refused);
+        }
+        other => other?,
+    };
     let kept = tag_sent_copy(executor, mail_account, receipt.email_key.as_str(), draft).await;
-    Ok(receipt.with_sent_copy_keywords(kept))
+    Ok(receipt.with_sent_copy_kept(MessageMetadata::default().with_keywords(kept)))
+}
+
+/// Destroys the message a refused submission left in Drafts: the outbox keeps the send, so its next
+/// attempt creates the message anew and one left here would be a draft nobody wrote. The send's own
+/// refusal is what the caller needs, so a failure here only leaves that draft.
+async fn remove_unsent(executor: &dyn Executor, mail_account: &str, email_id: &str) {
+    let mut req = Request::new([capability::CORE, capability::MAIL]);
+    let destroy = json!({ "accountId": mail_account, "destroy": [email_id] });
+    req.invoke("Email/set", destroy);
+    let _ = executor.execute(&req).await;
 }
 
 /// Uploads every draft attachment's bytes, returning the `blobId`s in attachment
@@ -111,17 +131,18 @@ pub(crate) async fn upload_attachments(
     if draft.attachments.is_empty() {
         return Ok(Vec::new());
     }
-    let url = executor
+    let template = executor
         .session()
         .upload_url()
-        .ok_or_else(|| JmapError::session("server advertised no uploadUrl; cannot attach"))?
-        .replace("{accountId}", mail_account);
+        .ok_or_else(|| JmapError::session("server advertised no uploadUrl; cannot attach"))?;
+    let url = crate::blob::fill_upload(template, mail_account);
     let mut blob_ids = Vec::with_capacity(draft.attachments.len());
     for attachment in &draft.attachments {
         blob_ids.push(
             executor
                 .upload(&url, &attachment.media_type, &attachment.content)
-                .await?,
+                .await?
+                .to_string(),
         );
     }
     Ok(blob_ids)
@@ -199,10 +220,7 @@ fn identity_for(result: &Value, from: &EmailAddress) -> Result<String, JmapError
         })
         .map(|(id, _)| (*id).to_owned())
         .ok_or_else(|| {
-            JmapError::Refused(format!(
-                "no identity on this account may send as {:?}",
-                from.email
-            ))
+            JmapError::Refused("no identity on this account may send as this address".to_owned())
         })
 }
 
@@ -238,6 +256,11 @@ pub(crate) fn build_draft(drafts_mailbox: &str, draft: &Draft, blob_ids: &[Strin
             .iter()
             .map(MessageIdHeader::as_str)
             .collect();
+    }
+    // Normal is stated by carrying neither header, as on every other transport.
+    if let Some(x_priority) = draft.importance.x_priority() {
+        create[IMPORTANCE_HEADER] = json!(draft.importance.as_str());
+        create[X_PRIORITY_HEADER] = json!(x_priority);
     }
     create
 }
@@ -278,8 +301,8 @@ fn envelope_recipients(draft: &Draft) -> Vec<Value> {
         .collect()
 }
 
-/// Sets `draft.sent_copy_keywords` on the filed copy `email_id`, returning the ones it
-/// carries. Asks nothing, and costs no request, when the draft wants none.
+/// Sets the keywords of `draft.sent_copy_metadata` on the filed copy `email_id`, returning the ones
+/// it carries. Asks nothing, and costs no request, when the draft wants none.
 ///
 /// A request of its own after the send, rather than part of the create or of
 /// `onSuccessUpdateEmail`: the create is also a saved draft's, which must not carry them, and
@@ -304,14 +327,15 @@ async fn tag_sent_copy(
     }
 }
 
-/// The `Email/set` that puts `draft.sent_copy_keywords` on `email_id`, or `None` when the
-/// draft asks for none.
+/// The `Email/set` that puts the keywords of `draft.sent_copy_metadata` on `email_id`, or `None`
+/// when the draft asks for none.
 fn keyword_update(mail_account: &str, email_id: &str, draft: &Draft) -> Option<Value> {
-    if draft.sent_copy_keywords.is_empty() {
+    if draft.sent_copy_metadata.keywords.is_empty() {
         return None;
     }
     let patch: Map<String, Value> = draft
-        .sent_copy_keywords
+        .sent_copy_metadata
+        .keywords
         .iter()
         .map(|keyword| (keyword_pointer(keyword.as_str()), Value::Bool(true)))
         .collect();
@@ -334,7 +358,7 @@ fn kept_keywords(result: Result<&Value, JmapError>, draft: &Draft) -> BTreeSet<K
                 .is_none_or(Map::is_empty)
     });
     if applied {
-        draft.sent_copy_keywords.clone()
+        draft.sent_copy_metadata.keywords.clone()
     } else {
         BTreeSet::new()
     }
@@ -348,35 +372,62 @@ fn address(addr: &EmailAddress) -> Value {
     }
 }
 
-/// Reads the submission's answer into a receipt.
-fn answer(
-    resp: &crate::request::Response,
-    email_set: &str,
-    submission_set: &str,
-    message_id: &MessageIdHeader,
-    handed_over: &HandedOver,
-) -> Result<SubmissionReceipt, JmapError> {
-    parse_receipt(
-        resp.result(email_set)?,
-        resp.result(submission_set)?,
-        message_id,
-        handed_over,
-    )
+/// What the answer to a `/set` says of the one object it was to create.
+pub(crate) enum Created<'a> {
+    /// It was created, under this id.
+    As(&'a str),
+    /// The server refused it, or the whole call: it was not created.
+    Refused(JmapError),
+    /// It may have been: the call was left out or partly done, or its answer names the object
+    /// in neither map, or without its id (RFC 8620 §5.3 requires both).
+    Unsaid(JmapError),
 }
 
-/// Extracts the sent email's key, mapping a `SetError` on either create into a
-/// classified [`JmapError`].
-fn parse_receipt(
-    email_result: &Value,
-    submission_result: &Value,
+pub(crate) fn created<'a>(resp: &'a Response, call: &CallId, creation: &str) -> Created<'a> {
+    let result = match resp.result(call) {
+        Ok(result) => result,
+        Err(err @ JmapError::Method { .. }) if !err.may_have_been_applied() => {
+            return Created::Refused(err);
+        }
+        Err(err) => return Created::Unsaid(err),
+    };
+    if let Some(id) = created_id(result, creation) {
+        Created::As(id)
+    } else if let Some(refusal) = set_refusal(result, "notCreated", creation) {
+        Created::Refused(JmapError::refused_create(creation, refusal))
+    } else {
+        Created::Unsaid(JmapError::protocol(format!(
+            "the answer gave '{creation}' neither an id nor a refusal"
+        )))
+    }
+}
+
+/// Reads the submission's answer into a receipt.
+///
+/// # Errors
+///
+/// A refusal where the server states one of either object: without the draft there was nothing
+/// to submit. Otherwise an error [`JmapError::into_submission_error`] reads as unknown.
+fn answer(
+    resp: &Response,
+    email_set: &CallId,
+    submission_set: &CallId,
     message_id: &MessageIdHeader,
     handed_over: &HandedOver,
 ) -> Result<SubmissionReceipt, JmapError> {
-    let email_id = created_id(email_result, "draft")
-        .ok_or_else(|| set_error(email_result, "draft", "Email/set"))?;
-    if created_id(submission_result, "sub").is_none() {
-        return Err(set_error(submission_result, "sub", "EmailSubmission/set"));
-    }
+    let draft = created(resp, email_set, "draft");
+    let email_id = match (draft, created(resp, submission_set, "sub")) {
+        (Created::As(id), Created::As(_)) => id,
+        // Submitted, under an id the answer does not give.
+        (Created::Refused(_), Created::As(_)) => {
+            return Err(JmapError::protocol(
+                "the answer submitted a message it did not create",
+            ));
+        }
+        (Created::Refused(err), _)
+        | (_, Created::Refused(err) | Created::Unsaid(err))
+        | (Created::Unsaid(err), Created::As(_)) => return Err(err),
+    };
     let key = ProviderKey::new(email_id)
         .map_err(|e| JmapError::protocol(format!("bad created email id: {e}")))?;
     // Filing is the server's own `onSuccessUpdateEmail`, in the same request that submitted
@@ -402,21 +453,10 @@ pub(crate) fn created_id<'a>(result: &'a Value, creation_id: &str) -> Option<&'a
         .and_then(Value::as_str)
 }
 
-/// Turns a `notCreated` `SetError` (RFC 8620 §5.3) into a classified method error.
-pub(crate) fn set_error(result: &Value, creation_id: &str, method: &str) -> JmapError {
-    let error_type = result
-        .get("notCreated")
-        .and_then(|nc| nc.get(creation_id))
-        .and_then(|err| err.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
-    JmapError::Method {
-        call_id: method.to_owned(),
-        error_type,
-    }
-}
-
 #[cfg(test)]
 #[path = "submit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "send_outcome_tests.rs"]
+mod outcome_tests;

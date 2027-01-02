@@ -54,6 +54,7 @@ mod delete;
 mod invitation;
 mod meeting_text;
 mod patch;
+mod rekey;
 mod rsvp;
 mod writes;
 
@@ -72,6 +73,7 @@ pub use invitation::{
 };
 pub use meeting_text::{MeetingText, meeting_text};
 pub use patch::{EventEdit, EventPatch, PatchTarget, RecurrenceEdit, TextEdit};
+pub use rekey::respell_pending_payload;
 pub use rsvp::{EventRsvp, ReplyDelivery, RsvpResponse};
 use serde::{Deserialize, Serialize};
 pub use writes::CalendarWrites;
@@ -311,6 +313,10 @@ impl EventWrite {
     /// `SEQUENCE` intact — [`EventDraft`] carries none of those, so a create through the
     /// neutral spine would store a plain appointment with no `ATTENDEE` line to answer on
     /// afterwards.
+    ///
+    /// `event` comes from
+    /// [`CalendarWrites::new_event_id`](crate::CalendarWrites::new_event_id), the adapter's own
+    /// naming rule; a host never mints it.
     #[must_use]
     pub fn creating(event: EventId, uid: Uid, ical: RawIcal) -> Self {
         Self {

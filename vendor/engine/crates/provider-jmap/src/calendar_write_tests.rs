@@ -166,7 +166,7 @@ async fn a_refused_create_names_the_properties_the_server_rejected() {
     assert_eq!(err.class(), FailureClass::Permanent);
     let text = err.to_string();
     assert!(text.contains("invalidProperties"), "{text}");
-    assert!(text.contains("recurrenceRule, locations/l1/name"), "{text}");
+    assert!(text.contains("recurrenceRule, locations"), "{text}");
     assert!(
         !text.contains("server text"),
         "a server's own words stay out: {text}"
@@ -197,10 +197,7 @@ async fn destroy_removes_the_event() {
 
 #[tokio::test]
 async fn destroying_an_already_gone_event_is_idempotent_success() {
-    // The desired end state already holds. Treating `notFound` as a failure here would make
-    // a retry of a delete whose response was lost report a hard error — and the outbox's
-    // "a recovery retry is safe" promise depends on this, exactly as CalDAV's does on
-    // treating a `404`/`410` as success.
+    // The state asked for already holds, as with a `404`/`410` on CalDAV: another client was first.
     let p = provider(vec![set_response(
         &json!({ "notDestroyed": { EVENT: { "type": "notFound" } } }),
     )]);

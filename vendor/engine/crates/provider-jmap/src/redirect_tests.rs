@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use engine_provider::{ConnectObserver, ConnectStep};
 
 use super::*;
+use crate::{Credentials, JmapClient, JmapConfig};
 
 /// A single-shot mock serving `http_responses` in order, one per connection.
 fn mock_server(http_responses: Vec<String>) -> String {
@@ -172,4 +173,21 @@ async fn an_unresolvable_redirect_location_is_reported() {
         err.to_string().contains("not followed"),
         "unexpected error: {err}"
     );
+}
+
+/// A redirect from HTTPS to plaintext on another host or port is not followed: the server led the
+/// credential off TLS. One that does not resolve is the server's malformed answer, and no
+/// credential failure.
+#[test]
+fn a_redirect_off_tls_is_led_to_insecure_and_an_unresolvable_one_is_no_credential_failure() {
+    let off_tls = super::refused_redirect(
+        "https://example.com/.well-known/jmap",
+        "http://x.example.net/",
+    );
+    assert_eq!(
+        engine_provider::ProviderError::from(off_tls).credential_failure(),
+        Some(engine_provider::CredentialFailureKind::LedToInsecure)
+    );
+    let malformed = super::refused_redirect("https://example.com/", "http://[::bad");
+    assert!(!engine_provider::ProviderError::from(malformed).is_credential_failure());
 }

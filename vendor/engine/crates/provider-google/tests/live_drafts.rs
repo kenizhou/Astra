@@ -20,8 +20,8 @@
 //! ```
 
 use engine_core::{
-    ids::{AccountId, MessageIdHeader},
-    mail::{EmailAddress, MailboxRole, Message, SystemKeyword},
+    ids::{AccountId, MessageIdHeader, ProviderKey},
+    mail::{EmailAddress, MailboxRole, Message, MessageMetadata, SystemKeyword},
     sync::SyncUpdate,
 };
 use engine_provider::{Draft, Provider};
@@ -115,8 +115,14 @@ async fn live_gmail_replacing_a_draft_keeps_its_draft_id() {
     let message_id = &format!("live-gmail-draft-{run}@test.local");
 
     let first = p
-        .put_draft(&account(), &draft(message_id, first_subject), None)
+        .put_draft(
+            &account(),
+            &draft(message_id, first_subject),
+            None,
+            &MessageMetadata::default(),
+        )
         .await
+        .map(|stored| stored.key)
         .expect("first save");
     println!("gmail draft id: {}", first.as_str());
     let after_first = snapshot(&p).await;
@@ -137,8 +143,14 @@ async fn live_gmail_replacing_a_draft_keeps_its_draft_id() {
     );
 
     let second = p
-        .put_draft(&account(), &draft(message_id, second_subject), Some(&first))
+        .put_draft(
+            &account(),
+            &draft(message_id, second_subject),
+            Some(&first),
+            &MessageMetadata::default(),
+        )
         .await
+        .map(|stored| stored.key)
         .expect("second save");
 
     // The one adapter here whose key survives a re-save: `drafts.update` replaces the
@@ -167,6 +179,67 @@ async fn live_gmail_replacing_a_draft_keeps_its_draft_id() {
         .expect("a second discard is done, not an error");
 }
 
+/// An IMAP mailbox lists a draft by its message id, which a host then hands back as the key
+/// to replace or discard. Gmail's `drafts.update` and `drafts.delete` name the draft, so the
+/// adapter has to find the draft holding that message.
+#[tokio::test]
+async fn live_gmail_a_message_id_replaces_and_discards_its_draft() {
+    let Some(token) = token() else {
+        eprintln!(
+            "skipping live_gmail_a_message_id_replaces_and_discards_its_draft: GOOGLE_ACCESS_TOKEN unset"
+        );
+        return;
+    };
+    let p = provider(token);
+    let run = unique_run_id();
+    let first_subject = &format!("Live draft {run}: listed version");
+    let second_subject = &format!("Live draft {run}: resumed version");
+    let message_id = &format!("live-gmail-draft-{run}@test.local");
+
+    let draft_id = p
+        .put_draft(
+            &account(),
+            &draft(message_id, first_subject),
+            None,
+            &MessageMetadata::default(),
+        )
+        .await
+        .map(|stored| stored.key)
+        .expect("first save");
+    let listed = snapshot(&p).await;
+    let message_key = ProviderKey::new(titled(&listed, first_subject)[0].id.as_str()).unwrap();
+    assert_ne!(message_key, draft_id, "a draft id is not its message id");
+
+    let resumed = p
+        .put_draft(
+            &account(),
+            &draft(message_id, second_subject),
+            Some(&message_key),
+            &MessageMetadata::default(),
+        )
+        .await
+        .map(|stored| stored.key)
+        .expect("a save over the message id replaces its draft");
+    assert_eq!(resumed, draft_id, "the same draft was updated");
+
+    // The update gave the draft a new message, so discard through that one's id.
+    let after = snapshot(&p).await;
+    assert!(
+        titled(&after, first_subject).is_empty(),
+        "the first version is still stored"
+    );
+    let second_key = ProviderKey::new(titled(&after, second_subject)[0].id.as_str()).unwrap();
+    p.delete_draft(&account(), &second_key)
+        .await
+        .expect("discard by message id");
+
+    let gone = snapshot(&p).await;
+    assert!(
+        titled(&gone, second_subject).is_empty(),
+        "the discard by message id left the draft behind"
+    );
+}
+
 /// A draft saved before anyone is addressed: Gmail refused the empty `To` group a Bcc-only send
 /// carries ("Invalid To header"), so a stored draft writes no `To` at all.
 #[tokio::test]
@@ -186,8 +259,9 @@ async fn live_gmail_a_draft_with_no_recipients_is_stored() {
     );
 
     let key = p
-        .put_draft(&account(), &unaddressed, None)
+        .put_draft(&account(), &unaddressed, None, &MessageMetadata::default())
         .await
+        .map(|stored| stored.key)
         .expect("a draft with no recipients is stored");
     p.delete_draft(&account(), &key).await.expect("discard");
 }
@@ -204,8 +278,14 @@ async fn live_gmail_a_saved_draft_is_labelled_a_draft() {
     let message_id = &format!("live-gmail-draft-label-{run}@test.local");
 
     let key = p
-        .put_draft(&account(), &draft(message_id, subject), None)
+        .put_draft(
+            &account(),
+            &draft(message_id, subject),
+            None,
+            &MessageMetadata::default(),
+        )
         .await
+        .map(|stored| stored.key)
         .expect("save");
 
     // `drafts.create` puts the message under the DRAFT label by Gmail's own behaviour:
